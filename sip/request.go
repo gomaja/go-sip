@@ -81,21 +81,10 @@ func (req *Request) String() string {
 }
 
 func (req *Request) StringWrite(buffer io.StringWriter) {
-	// 	The start-line, each message-header line, and the empty line MUST be
-	//  terminated by a carriage-return line-feed sequence (CRLF).  Note that
-	//  the empty line MUST be present even if the message-body is not.
-	req.StartLineWrite(buffer)
-	_, _ = buffer.WriteString("\r\n")
-	// Write the headers.
-	req.headers.StringWrite(buffer)
-	// Empty line
-	_, _ = buffer.WriteString("\r\n")
-	// message body
-	if req.body != nil {
-		_, _ = buffer.WriteString(string(req.body))
-		return
+	data, err := req.Marshal()
+	if err == nil {
+		_, _ = buffer.WriteString(string(data))
 	}
-	// buffer.WriteString("\r\n")
 }
 
 // Clone performs shallow clone, that is clones everything except Body

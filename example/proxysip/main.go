@@ -2,8 +2,6 @@ package main
 
 import (
 	"context"
-	"crypto/tls"
-	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -30,7 +28,11 @@ import (
 )
 
 func main() {
-	defer pprof.Lookup("goroutine").WriteTo(os.Stdout, 1)
+	defer func() {
+		if err := pprof.Lookup("goroutine").WriteTo(os.Stdout, 1); err != nil {
+			slog.Error("Write goroutine profile failed", "error", err)
+		}
+	}()
 
 	pprof := flag.Bool("pprof", false, "Full profile")
 	extIP := flag.String("ip", "127.0.0.1:5060", "My exernal ip")
@@ -77,7 +79,9 @@ func httpServer(address string) {
 	http.Handle("/metrics", promhttp.Handler())
 	http.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(200)
-		w.Write([]byte("Alive"))
+		if _, err := w.Write([]byte("Alive")); err != nil {
+			slog.Error("Write health response failed", "error", err)
+		}
 	})
 
 	http.HandleFunc("/mem", func(w http.ResponseWriter, r *http.Request) {
@@ -86,12 +90,19 @@ func httpServer(address string) {
 		runtime.ReadMemStats(stats)
 		data, _ := json.MarshalIndent(stats, "", "  ")
 		w.WriteHeader(200)
-		w.Write(data)
+		if _, err := w.Write(data); err != nil {
+			slog.Error("Write memory response failed", "error", err)
+		}
 	})
-	statsviz.Register(http.DefaultServeMux)
+	if err := statsviz.Register(http.DefaultServeMux); err != nil {
+		slog.Error("Register metrics handlers failed", "error", err)
+		return
+	}
 
 	slog.Info("Http server started", "address", address)
-	http.ListenAndServe(address, nil)
+	if err := http.ListenAndServe(address, nil); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		slog.Error("HTTP server stopped", "error", err)
+	}
 }
 
 func setupSipProxy(proxydst string, ip string) *gosip.Server {
@@ -150,9 +161,12 @@ func setupSipProxy(proxydst string, ip string) *gosip.Server {
 
 		ctx := context.Background()
 
-		req.SetDestination(dst)
-		// Start client transaction and relay our request
-		clTx, err := client.TransactionRequest(ctx, req, gosip.ClientRequestAddVia, gosip.ClientRequestAddRecordRoute)
+		// The server transaction retains the inbound request for automatic responses.
+		// RFC 3261 §16.6: apply forwarding changes to a separate outgoing request.
+		forwarded := req.Clone()
+		forwarded.SetDestination(dst)
+		// Start client transaction and relay our request.
+		clTx, err := client.TransactionRequest(ctx, forwarded, gosip.ClientRequestAddVia, gosip.ClientRequestAddRecordRoute)
 		if err != nil {
 			log.Error("RequestWithContext  failed", "error", err)
 			reply(tx, req, 500, "")
@@ -170,6 +184,7 @@ func setupSipProxy(proxydst string, ip string) *gosip.Server {
 					return
 				}
 
+				res = res.Clone()
 				res.SetDestination(req.Source())
 
 				// https://datatracker.ietf.org/doc/html/rfc3261#section-16.7
@@ -198,8 +213,11 @@ func setupSipProxy(proxydst string, ip string) *gosip.Server {
 			case m := <-tx.Acks():
 				// Acks can not be send directly trough destination
 				log.Info("Proxing ACK", "req", req.Method.String(), "dst", dst)
+				m = m.Clone()
 				m.SetDestination(dst)
-				client.WriteRequest(m)
+				if err := client.WriteRequest(m); err != nil {
+					log.Error("Forward ACK failed", "error", err)
+				}
 
 			case <-tx.Done():
 				if err := tx.Err(); err != nil {
@@ -207,7 +225,7 @@ func setupSipProxy(proxydst string, ip string) *gosip.Server {
 						// Cancel other side. This is only on INVITE needed
 						// We need now new transaction
 						if req.IsInvite() {
-							r := newCancelRequest(req)
+							r := newCancelRequest(forwarded)
 							res, err := client.Do(ctx, r)
 							if err != nil {
 								log.Error("Canceling transaction failed", "error", err, "req", req.Method.String())
@@ -276,8 +294,9 @@ func setupSipProxy(proxydst string, ip string) *gosip.Server {
 		if dst == "" {
 			return
 		}
-		req.SetDestination(dst)
-		if err := client.WriteRequest(req, gosip.ClientRequestAddVia); err != nil {
+		forwarded := req.Clone()
+		forwarded.SetDestination(dst)
+		if err := client.WriteRequest(forwarded, gosip.ClientRequestAddVia); err != nil {
 			log.Error("Send failed", "error", err)
 			reply(tx, req, 500, "")
 		}
@@ -309,26 +328,4 @@ func newCancelRequest(inviteRequest *sip.Request) *sip.Request {
 	cancelReq.SetSource(inviteRequest.Source())
 	cancelReq.SetDestination(inviteRequest.Destination())
 	return cancelReq
-}
-
-func generateTLSConfig(certFile string, keyFile string, rootPems []byte) (*tls.Config, error) {
-	roots := x509.NewCertPool()
-	if rootPems != nil {
-		ok := roots.AppendCertsFromPEM(rootPems)
-		if !ok {
-			return nil, fmt.Errorf("failed to parse root certificate")
-		}
-	}
-
-	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
-	if err != nil {
-		return nil, fmt.Errorf("fail to load cert. err=%w", err)
-	}
-
-	conf := &tls.Config{
-		Certificates: []tls.Certificate{cert},
-		RootCAs:      roots,
-	}
-
-	return conf, nil
 }

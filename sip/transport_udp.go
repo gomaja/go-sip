@@ -333,18 +333,16 @@ func (c *UDPConnection) WriteTo(b []byte, addr net.Addr) (n int, err error) {
 }
 
 func (c *UDPConnection) WriteMsg(msg Message) error {
-	buf := bufPool.Get().(*bytes.Buffer)
-	defer bufPool.Put(buf)
-	buf.Reset()
-	msg.StringWrite(buf)
-	data := buf.Bytes()
+	data, err := msg.Marshal()
+	if err != nil {
+		return err
+	}
 
 	if len(data) > UDPMTUSize-200 {
 		return ErrUDPMTUCongestion
 	}
 
 	var n int
-	var err error
 
 	a := msg.remoteAddress() // Destination should be already resolved by transport layer
 	if a.IP == nil {

@@ -31,12 +31,12 @@ var (
 	defaultParser = NewParser()
 )
 
-var (
+const (
 	ParseMaxMessageLength = 65535
 
-	// ParseMaxHeaderParams limits parameters parsed in a header or URI parameter
-	// section. Set it before parsing. A non-positive value disables the limit.
-	ParseMaxHeaderParams = 100
+	// ParseMaxHeaderParams is the immutable default parameter budget.
+	// Use WithMaxHeaderParams to configure a parser instance.
+	ParseMaxHeaderParams = 64
 )
 
 func ParseMessage(msgData []byte) (Message, error) {
@@ -50,6 +50,9 @@ type Parser struct {
 	headersParsers HeadersParser
 
 	MaxMessageLength int
+	MaxHeaderBytes   int
+	MaxHeaders       int
+	MaxHeaderParams  int
 }
 
 // ParserOption are addition option for NewParser. Check WithParser...
@@ -59,7 +62,10 @@ type ParserOption func(p *Parser)
 func NewParser(options ...ParserOption) *Parser {
 	p := &Parser{
 		headersParsers:   DefaultHeadersParser(),
-		MaxMessageLength: ParseMaxMessageLength,
+		MaxMessageLength: 65535,
+		MaxHeaderBytes:   16384,
+		MaxHeaders:       128,
+		MaxHeaderParams:  64,
 	}
 
 	for _, o := range options {
@@ -128,8 +134,11 @@ func (p *Parser) parseStartLine(data []byte, stream bool) (Message, int, error) 
 		return nil, total, err
 	}
 	total += n
+	if total > p.MaxMessageLength {
+		return nil, total, ErrMessageTooLarge
+	}
 
-	msg, err := parseLine(string(startLine))
+	msg, err := parseLineLimit(string(startLine), p.MaxHeaderParams)
 	if err != nil {
 		return nil, total, err
 	}
@@ -162,6 +171,13 @@ func (p *Parser) parseNextHeader(out []Header, data []byte) ([]Header, int, erro
 		}
 	}
 
+	// RFC 3261 §§7.3.1, 25.1, Verified Errata 7529: the next byte decides folding.
+	if n == len(data) {
+		return out, 0, io.ErrUnexpectedEOF
+	}
+	if err := checkParameterBudget(string(line), p.MaxHeaderParams); err != nil {
+		return out, n, err
+	}
 	out, err = p.headersParsers.ParseHeader(out, line)
 	if err != nil {
 		// We might not need to return n here?
@@ -227,14 +243,23 @@ func (p *Parser) parseHeadersOnly(msg Message, data []byte) (*ContentLengthHeade
 		headerBuf     []Header
 		contentLength *ContentLengthHeader
 		err           error
+		count         int
 	)
 	for {
 		headerBuf, n, err = p.parseNextHeader(headerBuf[:0], data)
 		data = data[n:]
 		total += n
+		count += len(headerBuf)
+		if total > p.MaxHeaderBytes || count > p.MaxHeaders {
+			return contentLength, total, ErrHeaderBudget
+		}
 		for _, h := range headerBuf {
 			switch h := h.(type) {
 			case *ContentLengthHeader:
+				// RFC 3261 §§7.3.1,20.14: one framing value, including compact l.
+				if contentLength != nil {
+					return contentLength, total, ErrDuplicateContentLength
+				}
 				contentLength = h
 			}
 			msg.AppendHeader(h)
@@ -243,6 +268,9 @@ func (p *Parser) parseHeadersOnly(msg Message, data []byte) (*ContentLengthHeade
 			return contentLength, total, nil
 		}
 		if err != nil {
+			if total+len(data) > p.MaxHeaderBytes {
+				return contentLength, total, ErrHeaderBudget
+			}
 			return contentLength, total, err
 		}
 	}
@@ -315,11 +343,13 @@ func (p *Parser) NewSIPStream() *ParserStream {
 	}
 }
 
-func parseLine(startLine string) (msg Message, err error) {
+func parseLine(startLine string) (Message, error) { return parseLineLimit(startLine, 64) }
+
+func parseLineLimit(startLine string, limit int) (msg Message, err error) {
 	if parts, ok := split3(startLine); ok {
 		if isRequest(parts) {
 			recipient := Uri{}
-			method, sipVersion, err := parseRequestLine(parts, &recipient)
+			method, sipVersion, err := parseRequestLineLimit(parts, &recipient, limit)
 			if err != nil {
 				return nil, err
 			}
@@ -356,10 +386,10 @@ func nextLine(data []byte) ([]byte, int, error) {
 	// terminated by a carriage-return line-feed sequence (CRLF).  Note that
 	// the empty line MUST be present even if the message-body is not.
 
-	// Lines could be multiline as well so this is also acceptable
-	// TO :\n
-	// sip:vivekg@chair-dnrc.example.com ;   tag    = 1918181833n
 	i := bytes.IndexByte(data, '\r')
+	if lf := bytes.IndexByte(data, '\n'); lf >= 0 && (i < 0 || lf < i) {
+		return nil, 0, ErrParseLineNoCRLF
+	}
 	if i < 0 {
 		return data, len(data), io.ErrUnexpectedEOF
 	}
@@ -417,12 +447,23 @@ func split3(s string) (parts [3]string, ok bool) {
 // Parse the first line of a SIP request, e.g:
 //
 //	INVITE bob@example.com SIP/2.0
-//	REGISTER jane@telco.com SIP/1.0
-func parseRequestLine(parts [3]string, recipient *Uri) (method RequestMethod, sipVersion string, err error) {
-	method = RequestMethod(strings.ToUpper(parts[0]))
-	err = ParseUri(parts[1], recipient)
+//	REGISTER sip:jane@telco.com SIP/2.0
+func parseRequestLineLimit(parts [3]string, recipient *Uri, limit int) (method RequestMethod, sipVersion string, err error) {
+	// RFC 3261 §§7.1,25.1: methods are case-sensitive tokens.
+	method = RequestMethod(parts[0])
+	if !validToken(parts[0]) || len(parts[2]) != 7 || !strings.EqualFold(parts[2], "SIP/2.0") {
+		err = errors.New("invalid request method or SIP version")
+		return
+	}
+	err = parseURI(parts[1], recipient, limit, false)
 	sipVersion = parts[2]
 
+	// RFC 3261 §8.1.1.1; RFC 4475 §3.1.2.11: URI headers are not
+	// permitted in the Request-URI, though they remain valid in other URIs.
+	if len(recipient.Headers) > 0 {
+		err = errors.New("URI headers not permitted in Request-URI")
+		return
+	}
 	if recipient.Wildcard {
 		err = fmt.Errorf("wildcard URI '*' not permitted in request line")
 		return
@@ -434,9 +475,14 @@ func parseRequestLine(parts [3]string, recipient *Uri) (method RequestMethod, si
 // Parse the first line of a SIP response, e.g:
 //
 //	SIP/2.0 200 OK
-//	SIP/1.0 403 Forbidden
+//	SIP/2.0 403 Forbidden
 func parseStatusLine(parts [3]string) (sipVersion string, statusCode int, reasonPhrase string, err error) {
 	sipVersion = parts[0]
+	// RFC 3261 §§7.2,25.1: a three-digit response code is in 100..699.
+	if len(sipVersion) != 7 || !strings.EqualFold(sipVersion, "SIP/2.0") || len(parts[1]) != 3 || parts[1][0] < '1' || parts[1][0] > '6' || invalidWireText(parts[2]) {
+		err = errors.New("invalid status line")
+		return
+	}
 	statusCodeRaw, err := strconv.ParseUint(parts[1], 10, 16)
 	statusCode = int(statusCodeRaw)
 	reasonPhrase = parts[2]

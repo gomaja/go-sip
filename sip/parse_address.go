@@ -1,190 +1,126 @@
 package sip
 
 import (
-	"errors"
 	"fmt"
 	"strings"
 )
 
-type nameAddress struct {
-	displayName  string
-	uri          *Uri
-	headerParams *HeaderParams
+// ParseAddressValue parses RFC 3261 §§20.10, 25.1 name-addr or addr-spec.
+// The public entry point bounds each parameter section to 64 parameters.
+func ParseAddressValue(s string, uri *Uri, params *HeaderParams) (string, error) {
+	return parseAddressValueLimit(s, uri, params, 64)
 }
 
-type addressFSM func(dispName *nameAddress, s string) (addressFSM, string, error)
-
-// ParseAddressValue parses an address - such as from a From, To, or
-// Contact header. It returns:
-// See RFC 3261 section 20.10 for details on parsing an address.
-func ParseAddressValue(addressText string, uri *Uri, headerParams *HeaderParams) (displayName string, err error) {
-	if len(addressText) == 0 {
-		return "", errors.New("empty Address")
-	}
-
-	// adds alloc but easier to maintain
-	a := nameAddress{
-		uri:          uri,
-		headerParams: headerParams,
-	}
-
-	err = parseNameAddress(addressText, &a)
-	displayName = a.displayName
-	return
+func parseAddressValueUnlimited(s string, uri *Uri, params *HeaderParams) (string, error) {
+	return parseAddressValueLimit(s, uri, params, 0)
 }
 
-// parseNameAddress
-// name-addr      =  [ display-name ] LAQUOT addr-spec RAQUOT
-// addr-spec      =  SIP-URI / SIPS-URI / absoluteURI
-func parseNameAddress(addressText string, a *nameAddress) (err error) {
-	state := addressStateDisplayName
-	str := addressText
-	for state != nil {
-		state, str, err = state(a, str)
+func parseAddressValueLimit(s string, uri *Uri, params *HeaderParams, limit int) (string, error) {
+	if uri == nil {
+		return "", fmt.Errorf("nil address URI")
+	}
+	if params != nil {
+		*params = nil
+	}
+	s = strings.Trim(s, " \t")
+	if s == "" || strings.ContainsAny(s, "\r\n\x00") {
+		return "", fmt.Errorf("empty or invalid address")
+	}
+	var display, rawURI, rawParams string
+	var left int
+	if s[0] == '"' {
+		escaped := false
+		end := -1
+		for i := 1; i < len(s); i++ {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if s[i] == '\\' {
+				escaped = true
+				continue
+			}
+			if s[i] == '"' {
+				end = i
+				break
+			}
+		}
+		if end < 0 {
+			return "", fmt.Errorf("unterminated address display name")
+		}
+		var err error
+		display, err = unquoteString(s[:end+1])
 		if err != nil {
-			return
+			return "", err
 		}
-	}
-	return nil
-}
-
-func addressStateDisplayName(a *nameAddress, s string) (addressFSM, string, error) {
-	for i, c := range s {
-		if c == '"' {
-			return addressStateDisplayNameQuoted, s[i+1:], nil
+		rest := trimSWS(s[end+1:])
+		if !strings.HasPrefix(rest, "<") {
+			return "", fmt.Errorf("name-addr requires URI brackets")
 		}
-
-		// https://datatracker.ietf.org/doc/html/rfc3261#section-20.10
-		// When the header field value contains a display name, the URI
-		// including all URI parameters is enclosed in "<" and ">".  If no "<"
-		// and ">" are present, all parameters after the URI are header
-		// parameters, not URI parameters.
-		if c == '<' {
-			a.displayName = strings.TrimSpace(s[:i])
-			return addressStateUriBracket, s[i+1:], nil
-		}
-
-		if c == ';' {
-			// detect early
-			// uri can be without <> in that case there all after ; are header params
-			return addressStateUri, s, nil
-		}
-	}
-
-	// No DisplayName found
-	return addressStateUri, s, nil
-}
-
-func addressStateDisplayNameQuoted(a *nameAddress, s string) (addressFSM, string, error) {
-	var escaped bool
-	for i, c := range s {
-		if c == '\\' {
-			// https://datatracker.ietf.org/doc/html/rfc3261#section-25.1
-			// The backslash character ("\") MAY be used as a single-character
-			// quoting mechanism only within quoted-string and comment constructs.
-			escaped = !escaped
-			continue
-		}
-
-		if escaped {
-			if c == 0xA || c == 0x0D {
-				// quoted-pair  =  "\" (%x00-09 / %x0B-0C / %x0E-7F)
-				return nil, s, fmt.Errorf("invalid display name, not allowed to escape '0x%02X' in '%s'", c, s)
-			}
-			escaped = false
-			continue
-		}
-
-		if c == '"' {
-			a.displayName = s[:i]
-			s = s[i+1:]
-			for i, c := range s {
-				if c == '<' {
-					return addressStateUriBracket, s[i+1:], nil
-				}
-
-				if c == ';' {
-					return addressStateUri, s[i+1:], nil
+		s = rest
+		left = 0
+	} else {
+		left = strings.IndexByte(s, '<')
+		if left >= 0 {
+			display = strings.Trim(s[:left], " \t")
+			// RFC 3261 §25.1: an unquoted display-name consists of token words
+			// separated by LWS. Punctuation and UTF-8 require quoted-string.
+			for _, word := range strings.FieldsFunc(display, func(r rune) bool { return r == ' ' || r == '\t' }) {
+				if !validToken(word) {
+					return "", fmt.Errorf("invalid unquoted display name")
 				}
 			}
-			return nil, s, fmt.Errorf("no uri after display name")
 		}
 	}
-
-	return nil, s, fmt.Errorf("invalid uri display name inside quotes")
+	if left >= 0 {
+		if display == "" {
+			display = trimSWS(s[:left])
+		}
+		closeRel := strings.IndexByte(s[left+1:], '>')
+		if closeRel < 0 {
+			return "", fmt.Errorf("unterminated address URI")
+		}
+		closeAt := left + 1 + closeRel
+		rawURI = s[left+1 : closeAt]
+		rest := trimSWS(s[closeAt+1:])
+		if rest != "" && !strings.HasPrefix(rest, ";") {
+			return "", fmt.Errorf("trailing data after address URI")
+		}
+		rawParams = strings.TrimPrefix(rest, ";")
+	} else {
+		rawURI, rawParams, _ = strings.Cut(s, ";")
+		// RFC 8217 §3: a URI containing a comma, semicolon or question mark
+		// uses name-addr; semicolons here already delimit header parameters.
+		if strings.ContainsAny(rawURI, ",?") {
+			return "", fmt.Errorf("address URI requires angle brackets")
+		}
+		rawURI = trimSWS(rawURI)
+	}
+	if strings.ContainsAny(display, "\"<>\r\n\x00") && !strings.HasPrefix(trimSWS(s), "<") {
+		return "", fmt.Errorf("invalid address display name")
+	}
+	if err := parseURI(rawURI, uri, limit, false); err != nil {
+		return "", err
+	}
+	if _, err := unmarshalHeaderParamsLimit(rawParams, ';', 0, params, limit); err != nil {
+		return "", err
+	}
+	return display, nil
 }
 
-func addressStateUriBracket(a *nameAddress, s string) (addressFSM, string, error) {
-	if len(s) == 0 {
-		return nil, s, errors.New("no URI present")
+func firstAddressValue(s string) (string, int, error) {
+	values, err := splitQuoted(s, ',')
+	if err != nil {
+		return "", -1, err
 	}
-
-	for i, c := range s {
-		if c == '>' {
-			err := ParseUri(s[:i], a.uri)
-			return addressStateHeaderParams, s[i+1:], err
-		}
+	if len(values) == 0 || trimSWS(values[0]) == "" {
+		return "", -1, fmt.Errorf("empty address list entry")
 	}
-	return nil, s, fmt.Errorf("invalid uri, missing end bracket")
-}
-
-func addressStateUri(a *nameAddress, s string) (addressFSM, string, error) {
-	if len(s) == 0 {
-		return nil, s, errors.New("no URI present")
+	boundary := -1
+	if len(values) > 1 {
+		boundary = len(values[0])
 	}
-
-	for i, c := range s {
-		if c == ';' {
-			err := ParseUri(s[:i], a.uri)
-			return addressStateHeaderParams, s[i+1:], err
-		}
-	}
-
-	// No header params detected
-	err := ParseUri(s, a.uri)
-	return nil, s, err
-}
-
-func addressStateHeaderParams(a *nameAddress, s string) (addressFSM, string, error) {
-
-	addParam := func(equal int, s string) {
-
-		if equal > 0 {
-			name := s[:equal]
-			val := s[equal+1:]
-			if a.headerParams != nil {
-				a.headerParams.Add(name, val)
-			}
-			return
-		}
-
-		if len(s) == 0 {
-			// could be just ;
-			return
-		}
-
-		// Case when we have key name but not value. ex ;+siptag;
-		name := s[:]
-		if a.headerParams != nil {
-			a.headerParams.Add(name, "")
-		}
-	}
-
-	equal := -1
-	for i, c := range s {
-		if c == '=' {
-			equal = i
-			continue
-		}
-
-		if c == ';' {
-			addParam(equal, s[:i])
-			return addressStateHeaderParams, s[i+1:], nil
-		}
-	}
-
-	addParam(equal, s)
-	return nil, s, nil
+	return values[0], boundary, nil
 }
 
 // headerParserTo generates ToHeader
@@ -197,7 +133,7 @@ func parseToHeader(headerText string, h *ToHeader) error {
 	var err error
 
 	h.Params = nil
-	h.DisplayName, err = ParseAddressValue(headerText, &h.Address, &h.Params)
+	h.DisplayName, err = parseAddressValueUnlimited(headerText, &h.Address, &h.Params)
 	if err != nil {
 		return err
 	}
@@ -223,8 +159,8 @@ func parseFromHeader(headerText string, h *FromHeader) error {
 	var err error
 
 	h.Params = nil
-	h.DisplayName, err = ParseAddressValue(headerText, &h.Address, &h.Params)
-	// h.DisplayName, h.Address, h.Params, err = ParseAddressValue(headerText)
+	h.DisplayName, err = parseAddressValueUnlimited(headerText, &h.Address, &h.Params)
+	// h.DisplayName, h.Address, h.Params, err = parseAddressValueUnlimited(headerText)
 	if err != nil {
 		return err
 	}
@@ -247,43 +183,19 @@ func headerParserContact(headerName []byte, headerText string) (header Header, e
 
 // parseContactHeader generates ContactHeader
 func parseContactHeader(headerText string, h *ContactHeader) error {
-	inBrackets := false
-	inQuotes := false
-
-	endInd := len(headerText)
-	end := endInd - 1
-
-	var err error
-	for idx, char := range headerText {
-		if char == '<' && !inQuotes {
-			inBrackets = true
-		} else if char == '>' && !inQuotes {
-			inBrackets = false
-		} else if char == '"' {
-			inQuotes = !inQuotes
-		} else if !inQuotes && !inBrackets {
-			switch {
-			case char == ',':
-				endInd = idx
-				err = errComaDetected(idx)
-			case idx == end:
-				endInd = idx + 1
-			default:
-				continue
-			}
-
-			break
-		}
+	value, boundary, err := firstAddressValue(headerText)
+	if err != nil {
+		return err
 	}
-
-	var e error
 	h.Params = nil
-	h.DisplayName, e = ParseAddressValue(headerText[:endInd], &h.Address, &h.Params)
-	if e != nil {
-		return e
+	h.DisplayName, err = parseAddressValueUnlimited(value, &h.Address, &h.Params)
+	if err != nil {
+		return err
 	}
-
-	return err
+	if boundary >= 0 {
+		return errComaDetected(boundary)
+	}
+	return nil
 }
 
 func headerParserRoute(headerName []byte, headerText string) (header Header, err error) {
@@ -328,7 +240,7 @@ func parseReferredByHeader(headerText string, h *ReferredByHeader) error {
 	var err error
 
 	h.Params = nil
-	h.DisplayName, err = ParseAddressValue(headerText, &h.Address, &h.Params)
+	h.DisplayName, err = parseAddressValueUnlimited(headerText, &h.Address, &h.Params)
 	if err != nil {
 		return err
 	}
@@ -344,37 +256,16 @@ func parseReferredByHeader(headerText string, h *ReferredByHeader) error {
 	return nil
 }
 
-func parseRouteAddress(headerText string, address *Uri) (err error) {
-	inBrackets := false
-	inQuotes := false
-	end := len(headerText) - 1
-	for idx, char := range headerText {
-		if char == '<' && !inQuotes {
-			inBrackets = true
-			continue
-		}
-		if char == '>' && !inQuotes {
-			inBrackets = false
-		} else if char == '"' {
-			inQuotes = !inQuotes
-		}
-
-		if !inQuotes && !inBrackets {
-			switch {
-			case char == ',':
-				err = errComaDetected(idx)
-			case idx == end:
-				idx = idx + 1
-			default:
-				continue
-			}
-
-			_, e := ParseAddressValue(headerText[:idx], address, nil)
-			if e != nil {
-				return e
-			}
-			break
-		}
+func parseRouteAddress(headerText string, address *Uri) error {
+	value, boundary, err := firstAddressValue(headerText)
+	if err != nil {
+		return err
 	}
-	return
+	if _, err = parseAddressValueUnlimited(value, address, nil); err != nil {
+		return err
+	}
+	if boundary >= 0 {
+		return errComaDetected(boundary)
+	}
+	return nil
 }

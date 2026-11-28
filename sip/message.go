@@ -1,7 +1,9 @@
 package sip
 
 import (
+	"bytes"
 	"io"
+	"slices"
 )
 
 type MessageHandler func(msg Message)
@@ -110,8 +112,41 @@ type Message interface {
 	// Content Length headers
 	ContentLength() *ContentLengthHeader
 
-	// Body returns message body.
+	Allow() *AllowHeader
+	Supported() *SupportedHeader
+	Require() *RequireHeader
+	ProxyRequire() *ProxyRequireHeader
+	Unsupported() *UnsupportedHeader
+	UserAgent() *UserAgentHeader
+	Server() *ServerHeader
+	SessionExpires() *SessionExpiresHeader
+	MinSE() *MinSEHeader
+	RSeq() *RSeqHeader
+	RAck() *RAckHeader
+	ReasonHeader() *ReasonHeader
+	InfoPackage() *InfoPackageHeader
+	RecvInfo() *RecvInfoHeader
+	ContentDisposition() *ContentDispositionHeader
+	ContentID() *ContentIDHeader
+	FeatureCaps() *FeatureCapsHeader
+	SessionID() *SessionIDHeader
+	PAssertedIdentity() *PAssertedIdentityHeader
+	PPreferredIdentity() *PPreferredIdentityHeader
+	PServedUser() *PServedUserHeader
+	PChargingVector() *PChargingVectorHeader
+	PChargingFunctionAddresses() *PChargingFunctionAddressesHeader
+	PAccessNetworkInfo() *PAccessNetworkInfoHeader
+	PVisitedNetworkID() *PVisitedNetworkIDHeader
+	PAssociatedURI() *PAssociatedURIHeader
+	PCalledPartyID() *PCalledPartyIDHeader
+	ServiceRoute() *ServiceRouteHeader
+	Path() *PathHeader
+
+	// Body returns an independent copy of message body.
 	Body() []byte
+	BodyReader() io.Reader
+	Validate() error
+	Marshal() ([]byte, error)
 	// SetBody sets message body.
 	SetBody(body []byte)
 
@@ -139,13 +174,13 @@ type MessageData struct {
 }
 
 func (msg *MessageData) Body() []byte {
-	return msg.body
+	return slices.Clone(msg.body)
 }
 
 // SetBody sets message body, calculates it length and add 'Content-Length' header.
 func (msg *MessageData) SetBody(body []byte) {
 	var length ContentLengthHeader
-	msg.body = body
+	msg.body = slices.Clone(body)
 
 	// The Content-Length header field value is used to locate the end of
 	//   each SIP message in a stream.  It will always be present when SIP
@@ -193,3 +228,6 @@ func (msg *MessageData) Destination() string {
 func (msg *MessageData) SetDestination(dest string) {
 	msg.dest = dest
 }
+
+// BodyReader returns an independent bounded reader over the body snapshot.
+func (msg *MessageData) BodyReader() io.Reader { return bytes.NewReader(slices.Clone(msg.body)) }

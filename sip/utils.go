@@ -6,6 +6,7 @@ import (
 	"io"
 	"math/rand"
 	"net"
+	"net/netip"
 	"reflect"
 	"runtime"
 	"strings"
@@ -39,32 +40,6 @@ func RandStringBytesMask(sb *strings.Builder, n int) string {
 
 func isASCII(c rune) bool {
 	return 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z'
-}
-
-func asciiToLower(s []byte) []byte {
-	// first check is ascii already low to avoid alloc
-	nonLowInd := -1
-	for i, c := range s {
-		if 'a' <= c && c <= 'z' {
-			continue
-		}
-		nonLowInd = i
-		break
-	}
-	if nonLowInd < 0 {
-		return s
-	}
-
-	b := make([]byte, len(s))
-	copy(b, s[:nonLowInd])
-	for i := nonLowInd; i < len(s); i++ {
-		c := s[i]
-		if 'A' <= c && c <= 'Z' {
-			c += 'a' - 'A'
-		}
-		b[i] = c
-	}
-	return b
 }
 
 // ASCIIToLower is faster than go version. It avoids one more loop
@@ -132,77 +107,6 @@ func ASCIIToUpper(s string) string {
 	return b.String()
 }
 
-var (
-	hdrVia           = []byte("via")
-	hdrFrom          = []byte("from")
-	hdrTo            = []byte("to")
-	hdrCallID        = []byte("call-id")
-	hdrContact       = []byte("contact")
-	hdrCSeq          = []byte("cseq")
-	hdrContentType   = []byte("content-type")
-	hdrContentLength = []byte("content-length")
-	hdrRoute         = []byte("route")
-	hdrRecordRoute   = []byte("record-route")
-	hdrMaxForwards   = []byte("max-forwards")
-	hdrTimestamp     = []byte("timestamp")
-)
-
-func headerToLower(s []byte) []byte {
-	if len(s) == 1 {
-		c := s[0]
-		if 'A' <= c && c <= 'Z' {
-			c += 'a' - 'A'
-		}
-		switch c {
-		case 't':
-			return hdrTo
-		case 'f':
-			return hdrFrom
-		case 'v':
-			return hdrVia
-		case 'i':
-			return hdrCallID
-		case 'l':
-			return hdrContentLength
-		case 'c':
-			return hdrContentType
-		case 'm':
-			return hdrContact
-		}
-	}
-	// Avoid allocations
-	switch string(s) {
-	case "Via", "via":
-		return hdrVia
-	case "From", "from":
-		return hdrFrom
-	case "To", "to":
-		return hdrTo
-	case "Call-ID", "call-id":
-		return hdrCallID
-	case "Contact", "contact":
-		return hdrContact
-	case "CSeq", "CSEQ", "cseq":
-		return hdrCSeq
-	case "Content-Type", "content-type":
-		return hdrContentType
-	case "Content-Length", "content-length":
-		return hdrContentLength
-	case "Route", "route":
-		return hdrRoute
-	case "Record-Route", "record-route":
-		return hdrRecordRoute
-	case "Max-Forwards":
-		return hdrMaxForwards
-	case "Timestamp", "timestamp":
-		return hdrTimestamp
-	}
-
-	// This creates one allocation if we really need to lower
-	return asciiToLower(s)
-}
-
-// HeaderToLower is fast ASCII lower string
 func HeaderToLower(s string) string {
 	// Avoid allocations
 	switch s {
@@ -238,19 +142,11 @@ func HeaderToLower(s string) string {
 
 // UriIsSIP reports whether the scheme is SIP.
 func UriIsSIP(s string) bool {
-	switch s {
-	case "sip", "SIP":
-		return true
-	}
-	return false
+	return strings.EqualFold(s, "sip")
 }
 
 func UriIsSIPS(s string) bool {
-	switch s {
-	case "sips", "SIPS":
-		return true
-	}
-	return false
+	return strings.EqualFold(s, "sips")
 }
 
 // ResolveInterfacesIP checks current interfaces and resolves an IP.
@@ -358,18 +254,9 @@ func compareFunctions(fsm1 any, fsm2 any) error {
 }
 
 func isIPV6(host string) bool {
-	// Quick reject (has dot)
-	for c := range host {
-		if c == '.' {
-			return false
-		}
-		if c == ':' {
-			break
-		}
-	}
-
-	ip := net.ParseIP(host)
-	return ip != nil && ip.To4() == nil
+	// RFC 5954 §3 includes IPv4-mapped addresses in IPv6reference.
+	addr, err := netip.ParseAddr(host)
+	return err == nil && addr.Is6() && addr.Zone() == ""
 }
 
 func uriIP(ip string) string {

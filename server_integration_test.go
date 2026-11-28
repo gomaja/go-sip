@@ -180,7 +180,7 @@ func TestIntegrationClientServer(t *testing.T) {
 				proto = "sips"
 			}
 
-			req, _, _ := createTestInvite(t, proto+":bob@"+tc.serverAddr, tc.transport, client.host)
+			req, _, _ := createTestInvite(t, proto+":bob@"+tc.serverAddr, tc.transport, ua.Hostname())
 			tx, err := client.TransactionRequest(ctx, req)
 			require.NoError(t, err)
 

@@ -119,51 +119,36 @@ func (hs *headers) setHeaderRef(header Header) {
 	}
 }
 
-func (hs *headers) unref(header Header) {
-	switch header.(type) {
-	case *ViaHeader:
-		hs.via = nil
-	case *FromHeader:
-		hs.from = nil
-	case *ToHeader:
-		hs.to = nil
-	case *CallIDHeader:
-		hs.callid = nil
-	case *CSeqHeader:
-		hs.cseq = nil
-	case *ContactHeader:
-		hs.contact = nil
-	case *RouteHeader:
-		hs.route = nil
-	case *RecordRouteHeader:
-		hs.recordRoute = nil
-	case *ContentLengthHeader:
-		hs.contentLength = nil
-	case *ContentTypeHeader:
-		hs.contentType = nil
-	case *MaxForwardsHeader:
-		hs.maxForwards = nil
+// rebuildHeaderRefs makes every cached pointer follow the first wire occurrence,
+// including a generic compact-form header preceding a typed long-form header.
+func (hs *headers) rebuildHeaderRefs() {
+	hs.via = nil
+	hs.from = nil
+	hs.to = nil
+	hs.callid = nil
+	hs.contact = nil
+	hs.cseq = nil
+	hs.contentLength = nil
+	hs.contentType = nil
+	hs.route = nil
+	hs.recordRoute = nil
+	hs.maxForwards = nil
+	seen := make(map[string]bool)
+	for _, h := range hs.headerOrder {
+		name := CanonicalHeaderName(h.Name())
+		if seen[name] {
+			continue
+		}
+		seen[name] = true
+		hs.setHeaderRef(h)
 	}
 }
 
 // AppendHeader adds header at end of header list
 func (hs *headers) AppendHeader(header Header) {
+	first := hs.getHeader(CanonicalHeaderName(header.Name())) == nil
 	hs.headerOrder = append(hs.headerOrder, header)
-	// update only if no multiple headers. TODO find this better
-	switch m := header.(type) {
-	case *ViaHeader:
-		if hs.via == nil {
-			hs.via = m
-		}
-	case *RouteHeader:
-		if hs.route == nil {
-			hs.route = m
-		}
-	case *RecordRouteHeader:
-		if hs.recordRoute == nil {
-			hs.recordRoute = m
-		}
-	default:
+	if first {
 		hs.setHeaderRef(header)
 	}
 }
@@ -173,7 +158,7 @@ func (hs *headers) AppendHeader(header Header) {
 func (hs *headers) AppendHeaderAfter(header Header, name string) {
 	ind := -1
 	for i, h := range hs.headerOrder {
-		if h.Name() == name {
+		if CanonicalHeaderName(h.Name()) == CanonicalHeaderName(name) {
 			ind = i
 		}
 	}
@@ -191,9 +176,9 @@ func (hs *headers) AppendHeaderAfter(header Header, name string) {
 	newOrder := make([]Header, len(hs.headerOrder)+1)
 	copy(newOrder, hs.headerOrder[:ind+1])
 	newOrder[ind+1] = header
-	hs.setHeaderRef(header)
 	copy(newOrder[ind+2:], hs.headerOrder[ind+1:])
 	hs.headerOrder = newOrder
+	hs.rebuildHeaderRefs()
 }
 
 // PrependHeader adds header to the front of header list
@@ -201,22 +186,18 @@ func (hs *headers) AppendHeaderAfter(header Header, name string) {
 func (hs *headers) PrependHeader(headers ...Header) {
 	offset := len(headers)
 	newOrder := make([]Header, len(hs.headerOrder)+offset)
-	for i, h := range headers {
-		newOrder[i] = h
-		hs.setHeaderRef(h)
-	}
-	for i, h := range hs.headerOrder {
-		newOrder[i+offset] = h
-	}
+	copy(newOrder, headers)
+	copy(newOrder[offset:], hs.headerOrder)
 	hs.headerOrder = newOrder
+	hs.rebuildHeaderRefs()
 }
 
 // ReplaceHeader replaces first header with same name
 func (hs *headers) ReplaceHeader(header Header) {
 	for i, h := range hs.headerOrder {
-		if h.Name() == header.Name() {
+		if CanonicalHeaderName(h.Name()) == CanonicalHeaderName(header.Name()) {
 			hs.headerOrder[i] = header
-			hs.setHeaderRef(header)
+			hs.rebuildHeaderRefs()
 			break
 		}
 	}
@@ -233,9 +214,9 @@ func (hs *headers) Headers() []Header {
 // Headers are pointers, always Clone them for change
 func (hs *headers) GetHeaders(name string) []Header {
 	var hds []Header
-	nameLower := HeaderToLower(name)
+	nameLower := CanonicalHeaderName(name)
 	for _, h := range hs.headerOrder {
-		if HeaderToLower(h.Name()) == nameLower {
+		if CanonicalHeaderName(h.Name()) == nameLower {
 			hds = append(hds, h)
 		}
 	}
@@ -246,14 +227,15 @@ func (hs *headers) GetHeaders(name string) []Header {
 // Use lower case to avoid allocs
 // Headers are pointers, always Clone them for change
 func (hs *headers) GetHeader(name string) Header {
-	name = HeaderToLower(name)
+	name = CanonicalHeaderName(name)
 	return hs.getHeader(name)
 }
 
 // getHeader is direct access, name must be lowercase
 func (hs *headers) getHeader(nameLower string) Header {
+	nameLower = CanonicalHeaderName(nameLower)
 	for _, h := range hs.headerOrder {
-		if HeaderToLower(h.Name()) == nameLower {
+		if CanonicalHeaderName(h.Name()) == nameLower {
 			return h
 		}
 	}
@@ -262,32 +244,19 @@ func (hs *headers) getHeader(nameLower string) Header {
 }
 
 // RemoveHeader removes header by name
-func (hs *headers) RemoveHeader(name string) (removed bool) {
-	// name = HeaderToLower(name)
-	// delete(hs.headers, name)
-	// update order slice
-	foundIdx := -1
-	for idx, entry := range hs.headerOrder {
-		if entry.Name() == name {
-			foundIdx = idx
-			hs.headerOrder = append(hs.headerOrder[:idx], hs.headerOrder[idx+1:]...)
-			hs.unref(entry)
-			break
+func (hs *headers) RemoveHeader(name string) bool {
+	name = CanonicalHeaderName(name)
+	for i, h := range hs.headerOrder {
+		if CanonicalHeaderName(h.Name()) != name {
+			continue
 		}
+		copy(hs.headerOrder[i:], hs.headerOrder[i+1:])
+		hs.headerOrder[len(hs.headerOrder)-1] = nil
+		hs.headerOrder = hs.headerOrder[:len(hs.headerOrder)-1]
+		hs.rebuildHeaderRefs()
+		return true
 	}
-
-	removed = foundIdx >= 0
-	// Update refs
-	if removed {
-		for _, entry := range hs.headerOrder[foundIdx:] {
-			if entry.Name() == name {
-				hs.setHeaderRef(entry)
-				break
-			}
-		}
-	}
-
-	return removed
+	return false
 }
 
 // CloneHeaders returns all cloned headers in slice.
@@ -526,9 +495,8 @@ func (h *ToHeader) Value() string {
 
 func (h *ToHeader) valueStringWrite(buffer io.StringWriter) {
 	if h.DisplayName != "" {
-		_, _ = buffer.WriteString("\"")
-		_, _ = buffer.WriteString(h.DisplayName)
-		_, _ = buffer.WriteString("\" ")
+		_, _ = buffer.WriteString(QuoteString(h.DisplayName))
+		_, _ = buffer.WriteString(" ")
 	}
 
 	// buffer.WriteString(fmt.Sprintf("<%s>", h.Address))
@@ -604,9 +572,8 @@ func (h *FromHeader) Value() string {
 
 func (h *FromHeader) valueStringWrite(buffer io.StringWriter) {
 	if h.DisplayName != "" {
-		_, _ = buffer.WriteString("\"")
-		_, _ = buffer.WriteString(h.DisplayName)
-		_, _ = buffer.WriteString("\" ")
+		_, _ = buffer.WriteString(QuoteString(h.DisplayName))
+		_, _ = buffer.WriteString(" ")
 	}
 
 	_, _ = buffer.WriteString("<")
@@ -690,9 +657,8 @@ func (h *ContactHeader) valueStringWrite(buffer io.StringWriter) {
 
 	// Contact header can be without <>
 	if h.DisplayName != "" {
-		_, _ = buffer.WriteString("\"")
-		_, _ = buffer.WriteString(h.DisplayName)
-		_, _ = buffer.WriteString("\" ")
+		_, _ = buffer.WriteString(QuoteString(h.DisplayName))
+		_, _ = buffer.WriteString(" ")
 	}
 
 	_, _ = buffer.WriteString("<")
@@ -920,7 +886,7 @@ type ViaHeader struct {
 
 func (h *ViaHeader) SentBy() string {
 	var buf strings.Builder
-	buf.WriteString(h.Host)
+	buf.WriteString(uriIP(h.Host))
 	if h.Port > 0 {
 		fmt.Fprintf(&buf, ":%d", h.Port)
 	}
@@ -964,7 +930,22 @@ func (h *ViaHeader) valueStringWrite(buffer io.StringWriter) {
 
 	if h.Params != nil && h.Params.Length() > 0 {
 		_, _ = buffer.WriteString(";")
-		h.Params.ToStringWrite(';', buffer)
+		h.paramsStringWrite(buffer)
+	}
+}
+
+// Via received has its own IPv6address production, without host brackets
+// or quotes (RFC 3261 §25.1), unlike a generic-param's gen-value.
+func (h *ViaHeader) paramsStringWrite(buffer io.StringWriter) {
+	for i, kv := range h.Params {
+		if i > 0 {
+			_, _ = buffer.WriteString(";")
+		}
+		if strings.EqualFold(kv.K, "received") && isIPV6(kv.V) {
+			_, _ = buffer.WriteString(kv.K + "=" + kv.V)
+			continue
+		}
+		HeaderParams{kv}.ToStringWrite(';', buffer)
 	}
 }
 
@@ -1165,9 +1146,8 @@ func (h *ReferredByHeader) Value() string {
 
 func (h *ReferredByHeader) valueStringWrite(buffer io.StringWriter) {
 	if h.DisplayName != "" {
-		_, _ = buffer.WriteString("\"")
-		_, _ = buffer.WriteString(h.DisplayName)
-		_, _ = buffer.WriteString("\" ")
+		_, _ = buffer.WriteString(QuoteString(h.DisplayName))
+		_, _ = buffer.WriteString(" ")
 	}
 
 	_, _ = buffer.WriteString("<")
@@ -1231,44 +1211,106 @@ func parseHeaderLazy[T any, HP headerPointerReceiver[T]](hs *headers, f func(hea
 			DefaultLogger().Debug("Lazy header parsing failed", "header", hdr.Name(), "error", err)
 			return false
 		}
+		for i, entry := range hs.headerOrder {
+			if entry == hdr {
+				hs.headerOrder[i] = h
+				break
+			}
+		}
 		return true
 	}
 	return false
 }
 
-func compactHeaderName(full string) string {
-	switch full {
-	case "Via":
-		return "v"
-	case "From":
-		return "f"
-	case "To":
-		return "t"
-	case "Call-ID":
-		return "i"
-	case "Content-Type":
-		return "c"
-	case "Content-Length":
-		return "l"
-	case "Contact":
-		return "m"
-	case "Refer-To":
-		return "r"
-	case "Content-Encoding":
-		return "e"
-	case "Accept-Contact":
-		return "a"
-	case "Referred-By":
-		return "b"
-	case "Supported":
-		return "k"
-	case "Event":
-		return "o"
-	case "Subject":
-		return "s"
-	case "Allow-Events":
-		return "u"
+// CanonicalHeaderName identifies compact and long forms per RFC 3261 §7.3.3
+// and RFC 3515 §7, RFC 3841 §12, RFC 3892 §8, RFC 4028 §12.1,
+// RFC 6665 §7.3 and RFC 8224 §13.1 compact-form registrations.
+func CanonicalHeaderName(name string) string {
+	name = strings.ToLower(name)
+	switch name {
+	case "f":
+		return "from"
+	case "t":
+		return "to"
+	case "v":
+		return "via"
+	case "i":
+		return "call-id"
+	case "m":
+		return "contact"
+	case "c":
+		return "content-type"
+	case "l":
+		return "content-length"
+	case "e":
+		return "content-encoding"
+	case "s":
+		return "subject"
+	case "k":
+		return "supported"
+	case "u":
+		return "allow-events"
+	case "o":
+		return "event"
+	case "r":
+		return "refer-to"
+	case "x":
+		return "session-expires"
+	case "y":
+		return "identity"
+	case "b":
+		return "referred-by"
+	case "j":
+		return "reject-contact"
+	case "a":
+		return "accept-contact"
+	case "d":
+		return "request-disposition"
+	default:
+		return name
+	}
+}
 
+func compactHeaderName(full string) string {
+	switch CanonicalHeaderName(full) {
+	case "from":
+		return "f"
+	case "to":
+		return "t"
+	case "via":
+		return "v"
+	case "call-id":
+		return "i"
+	case "contact":
+		return "m"
+	case "content-type":
+		return "c"
+	case "content-length":
+		return "l"
+	case "content-encoding":
+		return "e"
+	case "subject":
+		return "s"
+	case "supported":
+		return "k"
+	case "allow-events":
+		return "u"
+	case "event":
+		return "o"
+	case "refer-to":
+		return "r"
+	case "session-expires":
+		return "x"
+	case "identity":
+		return "y"
+	case "referred-by":
+		return "b"
+	case "reject-contact":
+		return "j"
+	case "accept-contact":
+		return "a"
+	case "request-disposition":
+		return "d"
 	default:
 		return full
 	}

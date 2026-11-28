@@ -36,6 +36,9 @@ type ParserStream struct {
 	headerBuf     []Header
 	contentLength *ContentLengthHeader
 	contentOff    int
+	headerBytes   int
+	headerCount   int
+	body          []byte
 }
 
 func (p *ParserStream) reset() {
@@ -48,6 +51,9 @@ func (p *ParserStream) reset() {
 	p.headerBuf = p.headerBuf[:0]
 	p.contentLength = nil
 	p.contentOff = 0
+	p.headerBytes = 0
+	p.headerCount = 0
+	p.body = nil
 }
 
 // Reset the parser and the internal buffer.
@@ -133,6 +139,11 @@ func (p *ParserStream) ParseNext() (Message, int, error) {
 		return nil, 0, io.ErrUnexpectedEOF
 	}
 	err := p.parseSingle()
+	if errors.Is(err, ErrHeaderBudget) {
+		n := p.totalRead
+		p.Discard(p.buf.Len())
+		return nil, n, err
+	}
 	reset := err == nil
 	msg, n := p.msg, p.totalRead
 	if err == nil {
@@ -188,9 +199,18 @@ func (p *ParserStream) parseSingle() error {
 		for {
 			p.headerBuf, n, err = p.p.parseNextHeader(p.headerBuf[:0], p.buf.Bytes())
 			p.advance(n)
+			p.headerBytes += n
+			p.headerCount += len(p.headerBuf)
+			if p.headerBytes > p.p.MaxHeaderBytes || p.headerCount > p.p.MaxHeaders {
+				return ErrHeaderBudget
+			}
 			for _, h := range p.headerBuf {
 				switch h := h.(type) {
 				case *ContentLengthHeader:
+					// RFC 3261 §§7.3.1,20.14: duplicate lengths cannot frame a stream.
+					if p.contentLength != nil {
+						return ErrDuplicateContentLength
+					}
 					p.contentLength = h
 				}
 				p.msg.AppendHeader(h)
@@ -199,6 +219,9 @@ func (p *ParserStream) parseSingle() error {
 				break
 			}
 			if err != nil {
+				if p.headerBytes+p.buf.Len() > p.p.MaxHeaderBytes {
+					return ErrHeaderBudget
+				}
 				return err
 			}
 		}
@@ -219,12 +242,11 @@ func (p *ParserStream) parseSingle() error {
 		if uint64(p.totalRead)+uint64(contentLength) > uint64(p.p.MaxMessageLength) {
 			return ErrMessageTooLarge
 		}
-		body := make([]byte, int(contentLength))
-		p.msg.SetBody(body)
+		p.body = make([]byte, int(contentLength))
 		p.state = stateContent
 		fallthrough
 	case stateContent:
-		body := p.msg.Body()
+		body := p.body
 		contentLength := len(body)
 
 		n = copy(body[p.contentOff:], p.buf.Bytes())
@@ -234,6 +256,7 @@ func (p *ParserStream) parseSingle() error {
 		if p.contentOff < contentLength {
 			return io.ErrUnexpectedEOF
 		}
+		p.msg.SetBody(body)
 		p.state = -1
 		return nil
 	default:

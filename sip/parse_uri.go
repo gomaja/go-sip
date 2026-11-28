@@ -3,208 +3,274 @@ package sip
 import (
 	"errors"
 	"fmt"
+	"net/netip"
 	"strconv"
 	"strings"
 )
 
-type uriFSM func(uri *Uri, s string) (uriFSM, string, error)
+// URIOption configures URI parsing without shared mutable limits.
+type URIOption func(*uriOptions)
+type uriOptions struct {
+	maxParams  int
+	permissive bool
+}
 
-// ParseUri converts a string representation of a URI into a Uri object. SIP
-// and SIPS URIs are parsed according to RFC 3261 section 19.1.1. For every
-// other scheme, the scheme-specific part is available through [Uri.Raw].
-func ParseUri(uriStr string, uri *Uri) (err error) {
-	if len(uriStr) == 0 {
+// WithURIParameterLimit limits each URI parameter and URI header section.
+func WithURIParameterLimit(n int) URIOption { return func(o *uriOptions) { o.maxParams = n } }
+
+// WithURIPermissiveUserinfo permits an unescaped @ in userinfo for legacy peers.
+// Strict parsing remains the default (RFC 3261 §25.1).
+func WithURIPermissiveUserinfo(enabled bool) URIOption {
+	return func(o *uriOptions) { o.permissive = enabled }
+}
+
+// ParseUri parses SIP/SIPS fields, validates tel URIs, and retains other schemes
+// through Raw. RFC 3261 §§19.1.1, 25.1; RFC 5954 §3.
+func ParseUri(s string, uri *Uri) error { return parseURI(s, uri, 64, false) }
+
+// ParseUriWithOptions parses a URI with explicit resource and compatibility options.
+func ParseUriWithOptions(s string, uri *Uri, opts ...URIOption) error {
+	o := uriOptions{maxParams: 64}
+	for _, opt := range opts {
+		opt(&o)
+	}
+	return parseURI(s, uri, o.maxParams, o.permissive)
+}
+
+func parseURI(s string, uri *Uri, maxParams int, permissive bool) error {
+	if uri == nil {
+		return errors.New("nil URI destination")
+	}
+	*uri = Uri{}
+	if s == "*" {
+		uri.Wildcard = true
+		uri.Host = "*"
+		return nil
+	}
+	if s == "" {
 		return errors.New("empty URI")
 	}
-	state := uriStateScheme
-	str := uriStr
-	for state != nil {
-		state, str, err = state(uri, str)
+	if err := validateURIEscapes(s); err != nil {
+		return err
+	}
+	scheme, rest, ok := strings.Cut(s, ":")
+	if !ok || !validURIScheme(scheme) {
+		return errors.New("invalid or missing URI scheme")
+	}
+	u := Uri{Scheme: strings.ToLower(scheme)}
+	if u.Scheme != "sip" && u.Scheme != "sips" {
+		if rest == "" {
+			return errors.New("empty URI scheme-specific part")
+		}
+		if u.Scheme == "tel" {
+			if _, err := parseTelURI(s, maxParams); err != nil {
+				return err
+			}
+		}
+		if parser := lookupURIParser(u.Scheme); parser != nil {
+			parsed, err := parser(s)
+			if err != nil {
+				return err
+			}
+			*uri = parsed
+			return nil
+		}
+		u.raw = rest
+		*uri = u
+		return nil
+	}
+	// RFC 3261 §25.1: SIP has no hierarchical authority prefix; leading
+	// slashes belong to userinfo when an @ delimiter is present.
+	// RFC 3261 §25.1, Verified Erratum 1051: userinfo contains the sole @ delimiter.
+	if at := strings.LastIndexByte(rest, '@'); at >= 0 {
+		userinfo := rest[:at]
+		if !permissive && strings.ContainsRune(userinfo, '@') {
+			return errors.New("unescaped @ in SIP userinfo")
+		}
+		u.User, u.Password, u.hasPassword = strings.Cut(userinfo, ":")
+		if u.User == "" || !validURIComponent(u.User, "&=+$,;?/@") || !validURIComponent(u.Password, "&=+$,") {
+			return errors.New("invalid SIP userinfo")
+		}
+		rest = rest[at+1:]
+	}
+	hostport, tail := cutURIHost(rest)
+	if err := parseURIHostPort(hostport, &u); err != nil {
+		return err
+	}
+	hasHeaders := strings.ContainsRune(tail, '?')
+	if strings.HasPrefix(tail, ";") {
+		var parameters string
+		parameters, tail, _ = strings.Cut(tail[1:], "?")
+		var err error
+		u.UriParams, err = parseURIParams(parameters, ';', false, maxParams)
 		if err != nil {
-			return
+			return err
+		}
+	} else {
+		tail = strings.TrimPrefix(tail, "?")
+	}
+	if hasHeaders {
+		var err error
+		u.Headers, err = parseURIParams(tail, '&', true, maxParams)
+		if err != nil {
+			return err
 		}
 	}
-	return
+	*uri = u
+	return nil
 }
 
-func uriStateScheme(uri *Uri, s string) (uriFSM, string, error) {
-	// Do fast checks. Minimum uri
-	if len(s) < 3 {
-		if s == "*" {
-			// Normally this goes under url path, but we set on host
-			uri.Host = "*"
-			uri.Wildcard = true
-			return nil, "", nil
-		}
-		return nil, "", fmt.Errorf("not valid sip uri")
+func cutURIHost(s string) (string, string) {
+	i := strings.IndexAny(s, ";?")
+	if i < 0 {
+		return s, ""
 	}
+	return s[:i], s[i:]
+}
 
-	for i, c := range s {
-		if c == ':' {
-			uri.Scheme = ASCIIToLower(s[:i])
-			if uri.Scheme != "sip" && uri.Scheme != "sips" {
-				// Only SIP and SIPS URIs use the user, host, port, URI
-				// parameters and headers grammar below. Keep the
-				// scheme-specific part of every other URI uninterpreted so
-				// that custom schemes can be handled by the application.
-				uri.raw = s[i+1:]
-				return nil, "", nil
+func parseURIHostPort(s string, u *Uri) error {
+	var host, port string
+	if strings.HasPrefix(s, "[") {
+		closeIdx := strings.IndexByte(s, ']')
+		if closeIdx < 0 {
+			return errors.New("IPv6 no closing bracket")
+		}
+		host = s[:closeIdx+1]
+		addr, err := netip.ParseAddr(s[1:closeIdx])
+		if err != nil || !addr.Is6() || addr.Zone() != "" {
+			return errors.New("invalid IPv6 literal")
+		}
+		if closeIdx+1 < len(s) {
+			if s[closeIdx+1] != ':' {
+				return errors.New("trailing garbage after IPv6 literal")
 			}
-			return uriStateSlashes, s[i+1:], nil
-		}
-		// Check is c still ASCII
-		if !isASCII(c) {
-			return nil, "", fmt.Errorf("invalid uri scheme")
-		}
-	}
-
-	return nil, "", fmt.Errorf("missing protocol scheme")
-}
-
-func uriStateSlashes(uri *Uri, s string) (uriFSM, string, error) {
-	// Check does uri contain slashes
-	// They are valid in uri but normally we cut them
-	s, uri.HierarhicalSlashes = strings.CutPrefix(s, "//")
-	return uriStateUser, s, nil
-}
-
-func uriStateUser(uri *Uri, s string) (uriFSM, string, error) {
-	var userend = 0
-	for i, c := range s {
-		if c == '[' {
-			// IPV6
-			return uriStateHost, s[i:], nil
-		}
-
-		if c == ':' {
-			userend = i
-		}
-
-		if c == '@' {
-			if userend > 0 {
-				uri.User = s[:userend]
-				uri.Password = s[userend+1 : i]
-			} else {
-				uri.User = s[:i]
+			port = s[closeIdx+2:]
+			if port == "" {
+				return errors.New("empty port")
 			}
-			return uriStateHost, s[i+1:], nil
+		}
+	} else {
+		var found bool
+		host, port, found = strings.Cut(s, ":")
+		if found && port == "" {
+			return errors.New("empty port")
+		}
+		if !validURIHost(host) {
+			return fmt.Errorf("invalid URI host %q", host)
 		}
 	}
-
-	return uriStateHost, s, nil
+	if port != "" {
+		for _, c := range port {
+			if c < '0' || c > '9' {
+				return errors.New("invalid URI port")
+			}
+		}
+		p, err := strconv.ParseUint(port, 10, 16)
+		if err != nil || p == 0 {
+			return errors.New("URI port outside 1..65535")
+		}
+		u.Port = int(p)
+	}
+	u.Host = host
+	return nil
 }
 
-func uriStateHost(uri *Uri, s string) (uriFSM, string, error) {
-	for i, c := range s {
-		if c == '[' {
-			return uriStateHostIPV6, s[i:], nil
+func validURIHost(host string) bool {
+	if host == "" {
+		return false
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		return addr.Is4()
+	}
+	hostname := strings.TrimSuffix(host, ".")
+	labels := strings.Split(hostname, ".")
+	for _, label := range labels {
+		if label == "" || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
 		}
-
-		if c == ':' {
-			uri.Host = s[:i]
-			return uriStatePort, s[i+1:], nil
-		}
-
-		if c == ';' {
-			uri.Host = s[:i]
-			return uriStateUriParams, s[i+1:], nil
-		}
-
-		if c == '?' {
-			uri.Host = s[:i]
-			return uriStateHeaders, s[i+1:], nil
+		for _, c := range label {
+			if !uriAlphaNum(c) && c != '-' {
+				return false
+			}
 		}
 	}
-	// If no special chars found, it means we are at end
-	uri.Host = s
-	// Check is this wildcard
-	uri.Wildcard = s == "*"
-	return uriStateUriParams, "", nil
+	return isASCII(rune(labels[len(labels)-1][0]))
 }
 
-func uriStateHostIPV6(uri *Uri, s string) (uriFSM, string, error) {
-	// ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff max 39 + 2 brackets
-	// Do not waste time looking end
-	maxs := min(len(s), 42)
-
-	ind := strings.Index(s[:maxs], "]")
-	if ind <= 0 {
-		return nil, s, fmt.Errorf("IPV6 no closing bracket")
+func validURIScheme(s string) bool {
+	if s == "" || !isASCII(rune(s[0])) {
+		return false
 	}
-	uri.Host = s[:ind+1]
-
-	if ind+1 == len(s) {
-		// finished
-		return uriStateUriParams, "", nil
-	}
-
-	s = s[ind+1:]
-
-	// Check now termination
-	c := s[0]
-	if c == ':' {
-		return uriStatePort, s[1:], nil
-	}
-
-	if c == ';' {
-		return uriStateUriParams, s[1:], nil
-	}
-
-	if c == '?' {
-		return uriStateHeaders, s[1:], nil
-	}
-
-	return uriStateUriParams, "", nil
-}
-
-func uriStatePort(uri *Uri, s string) (uriFSM, string, error) {
-	var err error
-	for i, c := range s {
-		if c == ';' {
-			uri.Port, err = strconv.Atoi(s[:i])
-			return uriStateUriParams, s[i+1:], err
-		}
-
-		if c == '?' {
-			uri.Port, err = strconv.Atoi(s[:i])
-			return uriStateHeaders, s[i+1:], err
+	for _, c := range s[1:] {
+		if !uriAlphaNum(c) && !strings.ContainsRune("+-.", c) {
+			return false
 		}
 	}
-
-	uri.Port, err = strconv.Atoi(s)
-	return uriStateUriParams, "", err
+	return true
 }
 
-func uriStateUriParams(uri *Uri, s string) (uriFSM, string, error) {
-	var n int
-	var err error
-	if len(s) == 0 {
-		uri.UriParams = nil
-		uri.Headers = nil
-		return nil, s, nil
+func validateURIEscapes(s string) error {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		// RFC 3261 §8.1.3.4, Verified Erratum 1073: URI header angle brackets must be escaped.
+		if c <= 32 || c >= 127 || c == '<' || c == '>' || c == '"' || c == '\\' {
+			return errors.New("invalid raw character in URI")
+		}
+		if c == '%' {
+			if i+2 >= len(s) || !uriHex(s[i+1]) || !uriHex(s[i+2]) {
+				return errors.New("invalid URI percent escape")
+			}
+			i += 2
+		}
 	}
-	uri.UriParams = NewParams()
-	// uri.UriParams, n, err = ParseParams(s, 0, ';', '?', true, true)
-	n, err = UnmarshalHeaderParams(s, ';', '?', &uri.UriParams)
-	if err != nil {
-		return nil, s, err
+	return nil
+}
+func uriHex(c byte) bool { return c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F' }
+func uriUnreserved(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || strings.ContainsRune("-_.!~*'()", rune(c))
+}
+func validURIComponent(s, extra string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '%' {
+			i += 2
+			continue
+		}
+		if !uriUnreserved(c) && !strings.ContainsRune(extra, rune(c)) {
+			return false
+		}
 	}
-
-	if n == len(s) {
-		n = n - 1
-	}
-
-	if s[n] != '?' {
-		return nil, s, nil
-	}
-
-	return uriStateHeaders, s[n+1:], nil
+	return true
 }
 
-func uriStateHeaders(uri *Uri, s string) (uriFSM, string, error) {
-	var err error
-	// uri.Headers, _, err = ParseParams(s, 0, '&', 0, true, false)
-	uri.Headers = nil
-	_, err = UnmarshalHeaderParams(s, '&', 0, &uri.Headers)
-	return nil, s, err
+func parseURIParams(s string, sep byte, headers bool, limit int) (HeaderParams, error) {
+	if s == "" {
+		return nil, errors.New("empty URI parameter section")
+	}
+	result := HeaderParams{}
+	for _, entry := range strings.Split(s, string(sep)) {
+		if limit > 0 && len(result) >= limit {
+			return nil, ErrTooManyHeaderParams
+		}
+		k, v, hasValue := strings.Cut(entry, "=")
+		extra := "[]/:&+$"
+		if headers {
+			extra = "[]/?:+$"
+		}
+		if k == "" || !validURIComponent(k, extra) || !validURIComponent(v, extra) || headers && !hasValue || !headers && hasValue && v == "" || !headers && hasURIParam(result, k) {
+			return nil, errors.New("invalid or duplicate URI parameter")
+		}
+		result = append(result, HeaderKV{K: k, V: v})
+	}
+	return result, nil
 }
+func hasURIParam(params HeaderParams, key string) bool {
+	for _, p := range params {
+		if strings.EqualFold(normalizeURIUnreserved(p.K), normalizeURIUnreserved(key)) {
+			return true
+		}
+	}
+	return false
+}
+
+func uriAlphaNum(c rune) bool { return isASCII(c) || c >= '0' && c <= '9' }

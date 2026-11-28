@@ -74,19 +74,10 @@ func (res *Response) String() string {
 }
 
 func (res *Response) StringWrite(buffer io.StringWriter) {
-	res.StartLineWrite(buffer)
-	_, _ = buffer.WriteString("\r\n")
-	// Write the headers.
-	res.headers.StringWrite(buffer)
-	// Empty line
-	_, _ = buffer.WriteString("\r\n")
-	// message body
-	if res.body != nil {
-		// buffer.WriteString("\r\n")
-		_, _ = buffer.WriteString(string(res.body))
-		return
+	data, err := res.Marshal()
+	if err == nil {
+		_, _ = buffer.WriteString(string(data))
 	}
-	// buffer.WriteString("\r\n")
 }
 
 func (res *Response) Clone() *Response {

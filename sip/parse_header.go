@@ -7,6 +7,7 @@ import (
 	"maps"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // Here we have collection of headers parsing.
@@ -57,6 +58,7 @@ var headersParsers = HeadersParser{
 	"max-forwards":   headerParserMaxForwards,
 	"content-length": headerParserContentLength,
 	"l":              headerParserContentLength,
+	"date":           headerParserDate,
 	"route":          headerParserRoute,
 	"record-route":   headerParserRecordRoute,
 	"refer-to":       headerParserReferTo,
@@ -66,7 +68,9 @@ var headersParsers = HeadersParser{
 // DefaultHeadersParser returns minimal version header parser.
 // It can be extended or overwritten.
 func DefaultHeadersParser() map[string]HeaderParser {
-	return maps.Clone(headersParsers)
+	p := maps.Clone(headersParsers)
+	registerExtensionHeaders(p)
+	return p
 }
 
 // ParseHeader parses a SIP header from the line and appends it to out.
@@ -76,11 +80,18 @@ func (headersParser HeadersParser) ParseHeader(out []Header, line []byte) ([]Hea
 		return out, fmt.Errorf("field name with no value in header: %q", line)
 	}
 
-	fieldName := bytes.TrimSpace(line[:colonIdx])
-	lowerFieldName := headerToLower(fieldName)
-	fieldValue := bytes.TrimSpace(line[colonIdx+1:])
+	fieldName := bytes.Trim(line[:colonIdx], " \t")
+	if !validToken(string(fieldName)) || invalidWireText(string(line[colonIdx+1:])) {
+		return out, errors.New("invalid header name or value")
+	}
+	lowerFieldName := []byte(CanonicalHeaderName(string(fieldName)))
+	fieldValue := bytes.Trim(line[colonIdx+1:], " \t")
 
 	headerParser, ok := headersParser[string(lowerFieldName)]
+	// RFC 3261 §§7.5,20.14: framing cannot be disabled by a custom header map.
+	if string(lowerFieldName) == "content-length" {
+		headerParser, ok = headerParserContentLength, true
+	}
 	if !ok {
 		// We have no registered parser for this header type,
 		// so we encapsulate the header data in a GenericHeader struct.
@@ -120,7 +131,7 @@ func headerParserCallId(headerName []byte, headerText string) (header Header, er
 
 // parseCallIdHeader parses Call-ID header
 func parseCallIdHeader(headerText string, callId *CallIDHeader) error {
-	headerText = strings.TrimSpace(headerText)
+	headerText = trimSWS(headerText)
 	if len(headerText) == 0 {
 		return fmt.Errorf("empty Call-ID body")
 	}
@@ -137,6 +148,9 @@ func headerParserMaxForwards(headerName []byte, headerText string) (header Heade
 // parseMaxForwardsHeader parses MaxForward header
 func parseMaxForwardsHeader(headerText string, maxfwd *MaxForwardsHeader) error {
 	val, err := strconv.ParseUint(headerText, 10, 32)
+	if val > 255 {
+		return errors.New("Max-Forwards exceeds 255")
+	}
 	*maxfwd = MaxForwardsHeader(val)
 	return err
 }
@@ -163,7 +177,11 @@ func parseCSeqHeader(headerText string, cseq *CSeqHeader) error {
 	}
 
 	cseq.SeqNo = uint32(seqno)
-	cseq.MethodName = RequestMethod(headerText[ind+1:])
+	method := strings.Trim(headerText[ind:], " \t")
+	if !validToken(method) {
+		return errors.New("invalid CSeq method")
+	}
+	cseq.MethodName = RequestMethod(method)
 	return nil
 }
 
@@ -174,7 +192,7 @@ func headerParserContentLength(headerName []byte, headerText string) (header Hea
 
 // parseContentLengthHeader parses ContentLength header
 func parseContentLengthHeader(headerText string, contentLength *ContentLengthHeader) error {
-	value, err := strconv.ParseUint(strings.TrimSpace(headerText), 10, 32)
+	value, err := strconv.ParseUint(trimSWS(headerText), 10, 32)
 	*contentLength = ContentLengthHeader(value)
 	return err
 }
@@ -186,11 +204,22 @@ func headerParserContentType(headerName []byte, headerText string) (headers Head
 }
 
 func parseContentTypeHeader(headerText string, contentType *ContentTypeHeader) error {
-	headerText = strings.TrimSpace(headerText)
+	headerText = trimSWS(headerText)
 	if len(headerText) == 0 {
 		return fmt.Errorf("empty Content-Type body")
 	}
 
 	*contentType = ContentTypeHeader(headerText)
 	return nil
+}
+
+// RFC 3261 §20.17: SIP Date uses RFC 1123 with GMT exclusively.
+func headerParserDate(name []byte, value string) (Header, error) {
+	if !strings.HasSuffix(value, " GMT") {
+		return nil, errors.New("SIP Date requires GMT")
+	}
+	if _, err := time.Parse(time.RFC1123, value); err != nil {
+		return nil, err
+	}
+	return NewHeader("Date", value), nil
 }

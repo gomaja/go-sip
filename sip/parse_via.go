@@ -1,167 +1,137 @@
 package sip
 
 import (
-	"errors"
+	"fmt"
+	"net/netip"
 	"strconv"
 	"strings"
 )
 
-func headerParserVia(headerName []byte, headerText string) (
-	header Header, err error) {
-	// sections := strings.Split(headerText, ",")
-	h := ViaHeader{
-		Params: HeaderParams{},
-	}
-	return &h, parseViaHeader(headerText, &h)
+func headerParserVia(_ []byte, text string) (Header, error) {
+	h := &ViaHeader{}
+	return h, parseViaHeader(text, h)
 }
 
-// parseViaHeader parses ViaHeader
-// Note that although Via headers may contain a comma-separated list, RFC 3261 makes it clear that
-// these should not be treated as separate logical Via headers, but as multiple values on a single
-// Via header.
-func parseViaHeader(headerText string, h *ViaHeader) error {
-	h.Params = nil
+// parseViaHeader implements RFC 3261 §§20.42, 25.1. The list scanner keeps
+// commas inside quoted parameters from becoming hop boundaries.
+func parseViaHeader(text string, h *ViaHeader) error {
+	*h = ViaHeader{}
+	values, err := splitQuoted(text, ',')
+	if err != nil {
+		return err
+	}
+	value := trimSWS(values[0])
 
-	state := viaStateProtocol
-	str := headerText
-	var ind, nextInd int
-	var err error
-	for state != nil {
-		state, nextInd, err = state(h, str[ind:])
-		if err != nil {
-
-			// Fix the offset
-			var commaErr errComaDetected
-			if errors.As(err, &commaErr) {
-				err = errComaDetected(ind + nextInd)
-			}
-			return err
+	name, rest, ok := strings.Cut(value, "/")
+	if !ok {
+		return fmt.Errorf("invalid Via sent-protocol")
+	}
+	version, rest, ok := strings.Cut(rest, "/")
+	if !ok {
+		return fmt.Errorf("invalid Via sent-protocol")
+	}
+	rest = trimSWS(rest)
+	ind := strings.IndexAny(rest, " \t")
+	if ind < 0 {
+		return fmt.Errorf("Via requires sent-by")
+	}
+	h.ProtocolName = trimSWS(name)
+	h.ProtocolVersion = trimSWS(version)
+	h.Transport = rest[:ind]
+	if !viaToken(h.ProtocolName) || !viaToken(h.ProtocolVersion) || !viaToken(h.Transport) {
+		return fmt.Errorf("invalid Via sent-protocol")
+	}
+	sentBy, params, _ := strings.Cut(trimSWS(rest[ind:]), ";")
+	sentBy = trimSWS(sentBy)
+	var port string
+	if strings.HasPrefix(sentBy, "[") {
+		closeAt := strings.IndexByte(sentBy, ']')
+		if closeAt < 0 {
+			return fmt.Errorf("unterminated Via IPv6 host")
 		}
-		ind += nextInd
+		h.Host = sentBy[1:closeAt]
+		addr, err := netip.ParseAddr(h.Host)
+		if err != nil || !addr.Is6() || addr.Zone() != "" {
+			return fmt.Errorf("invalid Via IPv6 host %q", h.Host)
+		}
+		rest := trimSWS(sentBy[closeAt+1:])
+		if rest != "" {
+			if !strings.HasPrefix(rest, ":") {
+				return fmt.Errorf("trailing data after Via IPv6 host")
+			}
+			port = trimSWS(rest[1:])
+			if port == "" {
+				return fmt.Errorf("empty Via port")
+			}
+		}
+	} else {
+		var hasPort bool
+		h.Host, port, hasPort = strings.Cut(sentBy, ":")
+		h.Host = trimSWS(h.Host)
+		port = trimSWS(port)
+		if !validViaHost(h.Host) {
+			return fmt.Errorf("invalid Via host %q", h.Host)
+		}
+		if hasPort && port == "" {
+			return fmt.Errorf("empty Via port")
+		}
+	}
+	if port != "" {
+		for i := 0; i < len(port); i++ {
+			if port[i] < '0' || port[i] > '9' {
+				return fmt.Errorf("invalid Via port %q", port)
+			}
+		}
+		n, err := strconv.ParseUint(port, 10, 16)
+		if err != nil || n == 0 {
+			return fmt.Errorf("invalid Via port %q", port)
+		}
+		h.Port = int(n)
+	}
+	if _, err := unmarshalHeaderParamsContext(params, ';', 0, &h.Params, 0, true); err != nil {
+		return err
+	}
+	if len(values) > 1 {
+		return errComaDetected(len(values[0]))
 	}
 	return nil
 }
 
-type viaFSM func(h *ViaHeader, s string) (viaFSM, int, error)
-
-func viaStateProtocol(h *ViaHeader, s string) (viaFSM, int, error) {
-	ind := strings.IndexRune(s, '/')
-	if ind < 0 {
-		return nil, 0, errors.New("malformed protocol name in Via header")
+func validViaHost(host string) bool {
+	if host == "" {
+		return false
 	}
-	h.ProtocolName = strings.TrimSpace(s[:ind])
-	return viaStateProtocolVersion, ind + 1, nil
-}
-
-func viaStateProtocolVersion(h *ViaHeader, s string) (viaFSM, int, error) {
-	ind := strings.IndexRune(s, '/')
-	if ind < 0 {
-		return nil, 0, errors.New("malformed protocol version in Via header")
+	if addr, err := netip.ParseAddr(host); err == nil {
+		return addr.Is4()
 	}
-	h.ProtocolVersion = strings.TrimSpace(s[:ind])
-	return viaStateProtocolTransport, ind + 1, nil
-}
-
-func viaStateProtocolTransport(h *ViaHeader, s string) (viaFSM, int, error) {
-	ind := strings.IndexAny(s, " \t")
-	if ind < 0 {
-		return nil, 0, errors.New("malformed transport in Via header")
-	}
-	h.Transport = strings.TrimSpace(s[:ind])
-	return viaStateHost, ind + 1, nil
-}
-
-func viaStateHost(h *ViaHeader, s string) (viaFSM, int, error) {
-	// IPv6 host literal: "[addr]" with optional ":port" and ";params".
-	// The colons inside the IPv6 literal must not be confused with the
-	// host:port separator, so this case is handled before the generic
-	// colon-walking path below.
-	if len(s) > 0 && s[0] == '[' {
-		closeIdx := strings.Index(s, "]")
-		if closeIdx < 0 {
-			return nil, 0, errors.New("malformed IPv6 host in Via header: no closing bracket")
+	// RFC 3261 §25.1 hostname: dot-separated labels, with a final top label
+	// beginning with an alphabetic character. A single trailing dot is allowed.
+	host = strings.TrimSuffix(host, ".")
+	labels := strings.Split(host, ".")
+	for _, label := range labels {
+		if label == "" || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
 		}
-		// Store the bare IPv6 address without brackets to match the
-		// convention expected by uriIP() at serialization time.
-		h.Host = strings.TrimSpace(s[1:closeIdx])
-
-		rest := s[closeIdx+1:]
-		baseOff := closeIdx + 1
-		if len(rest) == 0 {
-			return nil, 0, nil
-		}
-		if rest[0] == ':' {
-			// Optional port follows the IPv6 literal.
-			endIdx := strings.IndexByte(rest, ';')
-			var portStr string
-			if endIdx < 0 {
-				portStr = rest[1:]
-			} else {
-				portStr = rest[1:endIdx]
+		for i := 0; i < len(label); i++ {
+			c := label[i]
+			if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9') && c != '-' {
+				return false
 			}
-			port, err := strconv.Atoi(strings.TrimSpace(portStr))
-			if err != nil {
-				return nil, 0, nil
-			}
-			h.Port = port
-			if endIdx < 0 {
-				return nil, 0, nil
-			}
-			return viaStateParams, baseOff + endIdx + 1, nil
-		}
-		if rest[0] == ';' {
-			return viaStateParams, baseOff + 1, nil
-		}
-		// Unexpected character right after the IPv6 literal; bail
-		// without producing an error to keep behavior consistent with
-		// the legacy path which also returns nil on parse trouble.
-		return nil, 0, nil
-	}
-
-	var colonInd int
-	var endIndex = len(s)
-	var err error
-loop:
-	for i, c := range s {
-		switch c {
-		case ';':
-			endIndex = i
-			break loop
-		case ':':
-			colonInd = i
-			// Uri has port
 		}
 	}
-
-	if colonInd > 0 {
-		h.Port, err = strconv.Atoi(s[colonInd+1 : endIndex])
-		if err != nil {
-			return nil, 0, nil
-		}
-		h.Host = strings.TrimSpace(s[:colonInd])
-	} else {
-		h.Host = strings.TrimSpace(s[:endIndex])
-	}
-
-	if endIndex == len(s) {
-		return nil, 0, nil
-	}
-
-	// return nil, "", nil
-	return viaStateParams, endIndex + 1, nil
+	c := labels[len(labels)-1][0]
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
 }
 
-func viaStateParams(h *ViaHeader, s string) (viaFSM, int, error) {
-	var err error
-	coma := strings.IndexRune(s, ',')
-	if coma > 0 {
-		_, err = UnmarshalHeaderParams(s[:coma], ';', ',', &h.Params)
-		if err != nil {
-			return nil, 0, err
-		}
-		return viaStateProtocol, coma, errComaDetected(coma)
+func viaToken(s string) bool {
+	if s == "" {
+		return false
 	}
-
-	_, err = UnmarshalHeaderParams(s, ';', '\r', &h.Params)
-	return nil, 0, err
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9') && !strings.ContainsRune("-.!%*_+`'~", rune(c)) {
+			return false
+		}
+	}
+	return true
 }

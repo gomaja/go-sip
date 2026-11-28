@@ -159,8 +159,16 @@ func (s *DialogClientSession) buildReq(req *sip.Request) {
 		}
 	}
 
-	if h := req.Contact(); h == nil {
-		req.AppendHeader(sip.HeaderClone(&s.UA.ContactHDR))
+	if h := req.Contact(); h == nil && dialogMethodWantsDefaultContact(req.Method) {
+		contact := &s.UA.ContactHDR
+		if contact.Address.Host == "" && s.InviteRequest != nil {
+			if invContact := s.InviteRequest.Contact(); invContact != nil && invContact.Address.Host != "" {
+				contact = invContact
+			}
+		}
+		if contact.Address.Host != "" {
+			req.AppendHeader(sip.HeaderClone(contact))
+		}
 	}
 
 	s.lastCSeqNo.Store(cseq.SeqNo)

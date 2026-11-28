@@ -24,6 +24,20 @@ func (e ErrDialogResponse) Error() string {
 	return fmt.Sprintf("Invite failed with response: %s", e.Res.StartLine())
 }
 
+// dialogMethodWantsDefaultContact reports whether a mid-dialog request should
+// receive an automatic Contact header when the caller did not set one.
+// Per RFC 3261 Table 2, RFC 3262 §7.1, RFC 3428 §4, and RFC 6086 §4.2.2,
+// BYE, CANCEL, MESSAGE, PRACK, INFO, and ACK are not target-refresh requests
+// and do not receive a default Contact header.
+func dialogMethodWantsDefaultContact(method sip.RequestMethod) bool {
+	switch method {
+	case sip.BYE, sip.CANCEL, sip.MESSAGE, sip.PRACK, sip.INFO, sip.ACK:
+		return false
+	default:
+		return true
+	}
+}
+
 type DialogStateFn func(s sip.DialogState)
 type Dialog struct {
 	ID string

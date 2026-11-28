@@ -243,7 +243,7 @@ func TestInviteCallUDP(t *testing.T) {
 
 	t.Log("Running proxy", serverAddr, client1Addr, client2Addr)
 	srv := setupSipProxy(client2Addr.String(), serverAddr.String())
-	go srv.ServeUDP(serverC)
+	go func() { assert.NoError(t, srv.ServeUDP(serverC)) }()
 	inviteScenario(t, client1, client2, p)
 
 }
@@ -301,7 +301,7 @@ func TestInviteCallTCP(t *testing.T) {
 
 	srv := setupSipProxy(client2Addr.String(), serverAddr.String())
 
-	go srv.ServeTCP(listener)
+	go func() { assert.NoError(t, srv.ServeTCP(listener)) }()
 	inviteScenario(t, client1, client2, p)
 }
 
@@ -339,7 +339,7 @@ func TestRegisterTCP(t *testing.T) {
 	listener.Conns <- serverC1
 
 	srv := setupSipProxy(client2Addr.String(), serverAddr.String())
-	go srv.ServeTCP(listener)
+	go func() { assert.NoError(t, srv.ServeTCP(listener)) }()
 
 	reg := testCreateMessage(t, []string{
 		"REGISTER sip:10.5.0.10:5060;transport=tcp SIP/2.0",
@@ -351,7 +351,7 @@ func TestRegisterTCP(t *testing.T) {
 		"t: <sip:KC82LHNFR5@10.5.0.10>",
 		"i: 5187d714-12ed-47b9-8934-47bfa447960d",
 		"CSeq: 51826 REGISTER",
-		"User-Agent: PJSUA v2.10 Linux-5.14.4.18/x86_64/glibc-2.31",
+		"User-Agent: PJSUA v2.10 (Linux-5.14.4.18/x86_64/glibc-2.31)",
 		"k: outbound, path",
 		"m: <sip:KC82LHNFR5@10.5.0.1:47453;transport=TCP;ob>;reg-id=1;+sip.instance=\"<urn:uuid:00000000-0000-0000-0000-0000eb83488d>\"",
 		"Expires: 90",
@@ -408,7 +408,7 @@ func BenchmarkInviteCall(t *testing.B) {
 	}
 
 	srv := setupSipProxy(client2Addr.String(), serverAddr.String())
-	go srv.ServeUDP(serverC)
+	go func() { assert.NoError(t, srv.ServeUDP(serverC)) }()
 	// defer srv.Shutdown()
 
 	// client2 := testCreateUDPListener(t, "udp", client2Addr)

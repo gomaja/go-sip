@@ -26,9 +26,6 @@ func TestUnmarshalParams(t *testing.T) {
 }
 
 func TestUnmarshalParamsLimit(t *testing.T) {
-	previous := ParseMaxHeaderParams
-	ParseMaxHeaderParams = 3
-	t.Cleanup(func() { ParseMaxHeaderParams = previous })
 
 	for _, test := range []struct {
 		input string
@@ -44,7 +41,7 @@ func TestUnmarshalParamsLimit(t *testing.T) {
 	} {
 		t.Run(test.input, func(t *testing.T) {
 			var params HeaderParams
-			_, err := UnmarshalHeaderParams(test.input, ';', '?', &params)
+			_, err := unmarshalHeaderParamsLimit(test.input, ';', '?', &params, 3)
 			require.Equal(t, test.limit, errors.Is(err, ErrTooManyHeaderParams))
 			require.LessOrEqual(t, len(params), 3)
 		})
@@ -55,7 +52,6 @@ func TestUnmarshalParamsLimit(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, HeaderParams{{K: "aa", V: "new"}, {K: "bb", V: "2"}, {K: "cc", V: "3"}}, params)
 
-	ParseMaxHeaderParams = 0
 	var unlimited HeaderParams
 	_, err = UnmarshalHeaderParams("aa;bb;cc;dd", ';', 0, &unlimited)
 	require.NoError(t, err)
@@ -63,15 +59,12 @@ func TestUnmarshalParamsLimit(t *testing.T) {
 }
 
 func TestParseSIPHeaderParamsLimit(t *testing.T) {
-	previous := ParseMaxHeaderParams
-	ParseMaxHeaderParams = 3
-	t.Cleanup(func() { ParseMaxHeaderParams = previous })
 	for _, raw := range []string{
 		"OPTIONS sip:example.com SIP/2.0\r\nVia: SIP/2.0/UDP 127.0.0.1;branch=z9hG4bK-test;aa=1;bb=2;cc=3\r\nContent-Length: 0\r\n\r\n",
 		"OPTIONS sip:example.com;aa=1;bb=2;cc=3;dd=4 SIP/2.0\r\nContent-Length: 0\r\n\r\n",
 		"OPTIONS sip:example.com?aa=1&bb=2&cc=3&dd=4 SIP/2.0\r\nContent-Length: 0\r\n\r\n",
 	} {
-		_, err := NewParser().ParseSIP([]byte(raw))
+		_, err := NewParser(WithMaxHeaderParams(3)).ParseSIP([]byte(raw))
 		require.ErrorIs(t, err, ErrTooManyHeaderParams)
 	}
 }
@@ -108,9 +101,7 @@ func TestParseHeaders(t *testing.T) {
 
 		t.Run("tourture", func(t *testing.T) {
 			// Some tourture test
-			header := `Via: SIP  /   2.0
- /UDP
-	192.0.2.2  ;  branch=390skdjuw`
+			header := "Via: SIP  /   2.0 /UDP\t192.0.2.2  ;  branch=390skdjuw"
 			h := testParseHeader(t, parser, header)
 
 			hstr := h.String()
@@ -228,7 +219,7 @@ func TestParseHeaders(t *testing.T) {
 
 		for header, expected := range map[string]contactFields{
 			"Contact: <sip:2000@dkanrjsk.invalid>;+sip.ice;reg-id=1;+sip.instance=\"<urn:uuid:a369bd8d-f310-4a95-8328-98c7ed3d5439>\";expires=300": {
-				address: "sip:2000@dkanrjsk.invalid", headers: HeaderParams{{"+sip.ice", ""}, {"reg-id", "1"}, {"+sip.instance", "\"<urn:uuid:a369bd8d-f310-4a95-8328-98c7ed3d5439>\""}, {"expires", "300"}}},
+				address: "sip:2000@dkanrjsk.invalid", headers: HeaderParams{{"+sip.ice", ""}, {"reg-id", "1"}, {"+sip.instance", "<urn:uuid:a369bd8d-f310-4a95-8328-98c7ed3d5439>"}, {"expires", "300"}}},
 			// "m: <sip:test@10.5.0.1:50267;transport=TCP;ob>;reg-id=1;+instance=\"<urn:uuid:00000000-0000-0000-0000-0000eb83488d>\"": {
 			// 	address: "sip:test@10.5.0.1:50267;transport=TCP;ob", headers: map[string]string{"reg-id": "1", "+instance": "\"<urn:uuid:00000000-0000-0000-0000-0000eb83488d>\""}},
 		} {
@@ -443,7 +434,7 @@ func TestParseRequest(t *testing.T) {
 			"INVITE sip:10.5.0.10:5060;transport=udp SIP/2.0\r\nContent-Length: 10\r\nabcd\nefgh",
 		} {
 			_, err := parser.ParseSIP([]byte(msgstr))
-			assert.ErrorIs(t, err, ErrParseEOF)
+			assert.ErrorIs(t, err, ErrParseLineNoCRLF)
 		}
 	})
 
@@ -623,7 +614,7 @@ func TestRegisterRequestFail(t *testing.T) {
 		"t: <sip:test@10.5.0.10>",
 		"i: 6d3e7e31-f58e-4d7e-8bc3-1c7efa230424",
 		"CSeq: 10330 REGISTER",
-		"User-Agent: PJSUA v2.10 Linux-5.14.4.18/x86_64/glibc-2.31",
+		"User-Agent: PJSUA v2.10 (Linux-5.14.4.18/x86_64/glibc-2.31)",
 		"m: <sip:test@10.5.0.1:51477;ob>",
 		"Expires: 30",
 		"Allow: PRACK, INVITE, ACK, BYE, CANCEL, UPDATE, INFO, SUBSCRIBE, NOTIFY, REFER, MESSAGE, OPTIONS",

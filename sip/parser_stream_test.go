@@ -459,7 +459,8 @@ func TestParserStreamMessageSizeLimitBody(t *testing.T) {
 }
 
 func TestParserStreamMessageSizeLimitHeaders(t *testing.T) {
-	p := NewParser()
+	// Exercise the message budget independently of the smaller default header budgets.
+	p := NewParser(WithMaxHeaderBytes(131070), WithMaxHeaders(10000))
 	parser := p.NewSIPStream()
 
 	lines := []string{
@@ -494,7 +495,8 @@ func TestParserStreamMessageSizeLimitHeaders(t *testing.T) {
 }
 
 func TestParserStreamMessageSizeLimitRecover(t *testing.T) {
-	p := NewParser()
+	// Exercise the message budget independently of the smaller default header budgets.
+	p := NewParser(WithMaxHeaderBytes(131070), WithMaxHeaders(10000))
 	parser := p.NewSIPStream()
 
 	lines := []string{
@@ -685,7 +687,8 @@ func BenchmarkParserStream(b *testing.B) {
 // drained into the message as soon as it arrives. Only the assembled message
 // grows, so bounding the buffer alone can never stop this.
 func TestParserStreamMessageSizeLimitStreamedHeaders(t *testing.T) {
-	p := NewParser()
+	// Exercise the message budget independently of the smaller default header budgets.
+	p := NewParser(WithMaxHeaderBytes(131070), WithMaxHeaders(10000))
 	parser := p.NewSIPStream()
 	defer parser.Close()
 
@@ -720,7 +723,8 @@ func TestParserStreamMessageSizeLimitStreamedHeaders(t *testing.T) {
 // never drained into the message, so it grows the buffer instead and leaves
 // totalRead at the start line. Both pools need the same bound.
 func TestParserStreamMessageSizeLimitUnterminatedLine(t *testing.T) {
-	p := NewParser()
+	// Exercise the message budget independently of the smaller default header budgets.
+	p := NewParser(WithMaxHeaderBytes(131070), WithMaxHeaders(10000))
 	parser := p.NewSIPStream()
 	defer parser.Close()
 

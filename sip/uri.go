@@ -32,6 +32,9 @@ type Uri struct {
 	// as they are fundamentally insecure.
 	Password string
 
+	// hasPassword distinguishes an explicitly empty password from no password.
+	hasPassword bool
+
 	// The host part of the URI. This can be a domain, or a string representation of an IP address.
 	Host string
 
@@ -59,6 +62,10 @@ func (uri *Uri) String() string {
 
 // StringWrite writes uri string to buffer
 func (uri *Uri) StringWrite(buffer io.StringWriter) {
+	if uri.Wildcard {
+		_, _ = buffer.WriteString("*")
+		return
+	}
 	// Normally we expect sip or sips, but it can be tel, urn
 	scheme := uri.Scheme
 	// For backward compatibility. No scheme defaults to sip
@@ -80,7 +87,7 @@ func (uri *Uri) StringWrite(buffer io.StringWriter) {
 	// Optional userinfo part.
 	if uri.User != "" {
 		_, _ = buffer.WriteString(uri.User)
-		if uri.Password != "" {
+		if uri.Password != "" || uri.hasPassword {
 			_, _ = buffer.WriteString(":")
 			_, _ = buffer.WriteString(uri.Password)
 		}
@@ -98,12 +105,12 @@ func (uri *Uri) StringWrite(buffer io.StringWriter) {
 
 	if (uri.UriParams != nil) && uri.UriParams.Length() > 0 {
 		_, _ = buffer.WriteString(";")
-		_, _ = buffer.WriteString(uri.UriParams.ToString(';'))
+		_, _ = buffer.WriteString(uriParameterString(uri.UriParams, ';', false))
 	}
 
 	if (uri.Headers != nil) && uri.Headers.Length() > 0 {
 		_, _ = buffer.WriteString("?")
-		_, _ = buffer.WriteString(uri.Headers.ToString('&'))
+		_, _ = buffer.WriteString(uriParameterString(uri.Headers, '&', true))
 	}
 }
 
@@ -128,12 +135,12 @@ func (uri *Uri) Clone() *Uri {
 
 // IsEncrypted returns true if uri is SIPS uri
 func (uri *Uri) IsEncrypted() bool {
-	return uri.Scheme == "sips"
+	return strings.EqualFold(uri.Scheme, "sips")
 }
 
 // Endpoint is uri user identifier. user@host[:port]
 func (uri *Uri) Endpoint() string {
-	addr := uri.User + "@" + uri.Host
+	addr := uri.User + "@" + uriIP(uri.Host)
 	if uri.Port > 0 {
 		addr += ":" + strconv.Itoa(uri.Port)
 	}
@@ -148,7 +155,7 @@ func (uri *Uri) Addr() string {
 		scheme = "sip"
 	}
 
-	addr := uri.Host
+	addr := uriIP(uri.Host)
 	if uri.User != "" {
 		addr = uri.User + "@" + addr
 	}
@@ -165,5 +172,21 @@ func (uri *Uri) Addr() string {
 // HostPort represents host:port part
 func (uri *Uri) HostPort() string {
 	p := strconv.Itoa(uri.Port)
-	return uri.Host + ":" + p
+	return uriIP(uri.Host) + ":" + p
+}
+
+// URI parameters use percent escaping, never SIP quoted-string escaping.
+func uriParameterString(params HeaderParams, sep byte, headers bool) string {
+	var b strings.Builder
+	for i, p := range params {
+		if i > 0 {
+			b.WriteByte(sep)
+		}
+		b.WriteString(p.K)
+		if headers || p.V != "" {
+			b.WriteByte('=')
+			b.WriteString(p.V)
+		}
+	}
+	return b.String()
 }

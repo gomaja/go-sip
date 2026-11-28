@@ -1,7 +1,6 @@
 package sip
 
 import (
-	"bytes"
 	"errors"
 	"net"
 	"sync"
@@ -20,17 +19,6 @@ type Connection interface {
 	TryClose() (int, error)
 
 	Close() error
-}
-
-var bufPool = sync.Pool{
-	New: func() interface{} {
-		// The Pool's New function should generally only return pointer
-		// types, since a pointer can be put into the return interface
-		// value without an allocation:
-		b := new(bytes.Buffer)
-		// b.Grow(2048)
-		return b
-	},
 }
 
 // ConnectionPool stores connections by remote address. Pools for unconnected

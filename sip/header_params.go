@@ -2,6 +2,7 @@ package sip
 
 import (
 	"io"
+	"net/netip"
 	"slices"
 	"strings"
 )
@@ -47,7 +48,7 @@ func (hp HeaderParams) Keys() []string {
 
 func (hp HeaderParams) index(key string) int {
 	for i, kv := range hp {
-		if kv.K == key {
+		if strings.EqualFold(kv.K, key) {
 			return i
 		}
 	}
@@ -57,7 +58,7 @@ func (hp HeaderParams) index(key string) int {
 // Get returns a value for a given key, if it exists.
 func (hp HeaderParams) Get(key string) (string, bool) {
 	for _, kv := range hp {
-		if kv.K == key {
+		if strings.EqualFold(kv.K, key) {
 			return kv.V, true
 		}
 	}
@@ -67,7 +68,7 @@ func (hp HeaderParams) Get(key string) (string, bool) {
 // GetOr returns a value for a given key, oe a default, if it doesn't exist.
 func (hp HeaderParams) GetOr(key, def string) string {
 	for _, kv := range hp {
-		if kv.K == key {
+		if strings.EqualFold(kv.K, key) {
 			return kv.V
 		}
 	}
@@ -112,56 +113,27 @@ func (hp HeaderParams) clone() HeaderParams {
 // ToString renders params to a string.
 // Note that this does not escape special characters, this should already have been done before calling this method.
 func (hp HeaderParams) ToString(sep byte) string {
-	if len(hp) == 0 {
-		return ""
-	}
-
-	var buffer strings.Builder
-	for _, kv := range hp {
-		buffer.WriteByte(sep)
-		_, _ = buffer.WriteString(kv.K)
-		// This could be removed
-		if strings.ContainsAny(kv.V, abnf) {
-			_, _ = buffer.WriteString("=\"")
-			_, _ = buffer.WriteString(kv.V)
-			buffer.WriteByte('"')
-		} else if kv.V != "" {
-			// Params can be without value like ;lr;
-			buffer.WriteByte('=')
-			_, _ = buffer.WriteString(kv.V)
-		}
-	}
-
-	return buffer.String()[1:]
+	var b strings.Builder
+	hp.ToStringWrite(sep, &b)
+	return b.String()
 }
 
-// ToStringWrite is same as ToString but it stores to defined buffer instead returning string
+// ToStringWrite writes parameters, escaping quoted values per RFC 3261 §25.1.
 func (hp HeaderParams) ToStringWrite(sep byte, buffer io.StringWriter) {
-	if len(hp) == 0 {
-		return
-	}
-
-	sepstr := string(sep)
-	i := 0
-	for _, kv := range hp {
+	for i, kv := range hp {
 		if i > 0 {
-			_, _ = buffer.WriteString(sepstr)
+			_, _ = buffer.WriteString(string(sep))
 		}
-		i++
-
 		_, _ = buffer.WriteString(kv.K)
 		if kv.V == "" {
 			continue
 		}
-		// This could be removed
-		if strings.ContainsAny(kv.V, abnf) {
-			_, _ = buffer.WriteString("=\"")
-			_, _ = buffer.WriteString(kv.V)
-			_, _ = buffer.WriteString("\"")
-		} else {
-			_, _ = buffer.WriteString("=")
-			_, _ = buffer.WriteString(kv.V)
+		_, _ = buffer.WriteString("=")
+		value := kv.V
+		if genericParamNeedsQuotes(value) {
+			value = QuoteString(value)
 		}
+		_, _ = buffer.WriteString(value)
 	}
 }
 
@@ -203,5 +175,18 @@ func (hp HeaderParams) Equals(other interface{}) bool {
 		}
 	}
 
+	return true
+}
+
+// RFC 3261 §25.1 gen-value permits a token, host, or quoted-string. An IPv6
+// host is bracketed; other punctuation in a decoded quoted value stays quoted.
+func genericParamNeedsQuotes(s string) bool {
+	if validToken(s) {
+		return false
+	}
+	if len(s) > 2 && s[0] == '[' && s[len(s)-1] == ']' {
+		addr, err := netip.ParseAddr(s[1 : len(s)-1])
+		return err != nil || !addr.Is6() || addr.Zone() != ""
+	}
 	return true
 }

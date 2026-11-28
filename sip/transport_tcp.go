@@ -337,11 +337,10 @@ func (c *TCPConnection) Write(b []byte) (n int, err error) {
 }
 
 func (c *TCPConnection) WriteMsg(msg Message) error {
-	buf := bufPool.Get().(*bytes.Buffer)
-	defer bufPool.Put(buf)
-	buf.Reset()
-	msg.StringWrite(buf)
-	data := buf.Bytes()
+	data, err := msg.Marshal()
+	if err != nil {
+		return err
+	}
 
 	n, err := c.Write(data)
 	if err != nil {
