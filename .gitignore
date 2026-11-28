@@ -1,0 +1,11 @@
+/TODO.md
+/proxysip
+/example/proxysip/proxysip
+/.vscode
+certs
+*.pcap
+/self-signed-root-ca-and-certificates.sh
+/example/goproxy
+/example/astscale
+/go.work
+/LONG_BENCHES.md
