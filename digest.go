@@ -241,6 +241,8 @@ func parseDigestCredentials(value string) (*digest.Credentials, error) {
 			if len(raw) != 8 {
 				return nil, ErrAuthRejected
 			}
+			// Parse nc as unsigned 32-bit hex (RFC 7616 §3.4) before delegating to
+			// icholy/digest; workaround for https://github.com/icholy/digest/issues/20.
 			n, err := strconv.ParseUint(raw, 16, 32)
 			if err != nil {
 				return nil, ErrAuthRejected
