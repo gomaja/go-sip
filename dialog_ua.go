@@ -22,6 +22,11 @@ type DialogUA struct {
 	GlareRetryScale float64
 	// Digest credentials apply to subsequent in-dialog requests.
 	DigestAuth DigestAuth
+	// InfoPackages advertises the INFO packages this user agent can receive.
+	InfoPackages *InfoPackageRegistry
+	// UpdateHandler answers incoming UPDATE offers. Without a handler only
+	// bodyless refreshes are accepted (RFC 3311 §5.2).
+	UpdateHandler func(*sip.Request) (*sip.Response, error)
 }
 
 func (c *DialogUA) ReadInvite(inviteRequest *sip.Request, tx sip.ServerTransaction) (*DialogServerSession, error) {
@@ -58,6 +63,8 @@ func (c *DialogUA) ReadInvite(inviteRequest *sip.Request, tx sip.ServerTransacti
 		ua:       c,
 	}
 	dtx.Init()
+	dtx.SetInfoPackages(c.InfoPackages)
+	dtx.ReadRecvInfo(inviteReq.GetHeaders("Recv-Info"))
 
 	if !tx.OnCancel(func(r *sip.Request) {
 		state := dtx.LoadState()
@@ -114,6 +121,9 @@ func (c *DialogUA) Invite(ctx context.Context, recipient sip.Uri, body []byte, h
 }
 
 func (c *DialogUA) WriteInvite(ctx context.Context, inviteReq *sip.Request, options ...ClientRequestOption) (*DialogClientSession, error) {
+	if c.InfoPackages != nil && inviteReq.GetHeader("Recv-Info") == nil {
+		inviteReq.AppendHeader(c.InfoPackages.RecvInfo())
+	}
 	if inviteReq.Contact() == nil {
 		// Set contact only if not exists
 		inviteReq.AppendHeader(c.ContactHDR.Clone())
@@ -127,6 +137,7 @@ func (c *DialogUA) WriteInvite(ctx context.Context, inviteReq *sip.Request, opti
 	}
 	// Init our dialog
 	dtx.Init()
+	dtx.SetInfoPackages(c.InfoPackages)
 
 	return dtx, dtx.Invite(ctx, options...)
 }

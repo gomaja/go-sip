@@ -16,6 +16,8 @@ go get github.com/gomaja/go-sip
 - Symmetric response routing (RFC 3581) and DNS resolution (RFC 3263)
 - User Agent (`UA`), `Client`, `Server`, and `DialogClientSession` / `DialogServerSession` primitives
 - Digest authentication helpers and in-memory test utilities (`siptest`)
+- Reliable provisional responses and PRACK, UPDATE, session timers, INFO packages, and MESSAGE
+- Reusable `StatefulProxy` and two-leg `B2BUA` handlers
 
 ## Quick Start
 
@@ -68,6 +70,44 @@ Call `Server.Shutdown(ctx)` to stop inbound admission and drain handlers and
 server transactions. Call `UserAgent.Shutdown(ctx)` to drain the entire user agent,
 including client transactions, and release its transports. A deadline forces
 remaining resources to close. `Close` provides immediate cleanup.
+
+## Dialog extensions
+
+Use `DialogServerSession.RespondReliable` for reliable 101–199 responses and
+route incoming PRACK through `DialogServerCache.ReadPrack`. The response call
+waits for its matching PRACK or its deadline. A client can acknowledge reliable
+responses with `Prack`, or enable `AnswerOptions{AutoPrack: true}`. Duplicate and
+out-of-order reliable responses do not create additional PRACK requests.
+
+Both dialog session types provide `Update`, `SendInfo`, and `SendMessage`.
+`Client.SendMessage` sends outside a dialog. Set `DialogUA.InfoPackages` to an
+`InfoPackageRegistry` to advertise received INFO packages; `ReadInfo` validates
+the package before the application answers it. `ReadUpdate` automatically answers
+bodyless requests. Supply `DialogUA.UpdateHandler` to negotiate requests with
+bodies and return the response; requests with bodies receive 488 without a handler.
+
+For session timers, call `NegotiateSessionTimer` on the incoming INVITE, apply
+the returned negotiation to its successful response with `Apply`, and attach it
+with the session's `StartSessionTimer`. Use `RetrySessionTimer` to build a fresh
+initial INVITE after 422. `UseUpdate` refreshes without SDP renegotiation; use a
+custom `NewSessionTimerController` refresh callback when re-INVITE requires an
+application-provided SDP answer in ACK. Closing the dialog stops its controller.
+
+## Proxy and B2BUA
+
+`NewStatefulProxy` accepts a server, client, and next-hop routing callback. Configure
+the client's stable Via address with `WithClientAddr` before construction. Set
+`RecordRoute` to insert a loose route, then call `Register` to install the proxy
+as the server's fallback handler.
+
+`NewB2BUA` accepts a server, client, local Contact, and outbound routing callback.
+Its `Register` method installs handlers for both dialog legs. Each leg keeps its
+own identifiers, sequence numbers, routing, ACK exchanges, and target refreshes.
+The runnable example bridges signaling and passes SDP between the peers:
+
+```sh
+go run ./example/b2bua -listen 127.0.0.1:5060 -target sip:bob@127.0.0.1:5070
+```
 
 `WithUserAgentProduct`, `WithServerAllow`, and `WithServerSupported` configure
 product and capability headers. Default 405 responses always include `Allow`.

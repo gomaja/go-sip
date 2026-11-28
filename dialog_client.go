@@ -17,11 +17,14 @@ type DialogClientSession struct {
 	UA       *DialogUA
 
 	// onClose triggers when user calls Close
-	onClose  func()
-	legsMu   sync.Mutex
-	legs     map[string]*DialogLeg
-	auth     DigestAuth
-	canceled atomic.Bool
+	onClose        func()
+	legsMu         sync.Mutex
+	legs           map[string]*DialogLeg
+	auth           DigestAuth
+	canceled       atomic.Bool
+	prackMu        sync.Mutex
+	prackSequences map[string]uint32
+	onEarlyDialog  func(string)
 }
 
 func (s *DialogClientSession) ReadBye(req *sip.Request, tx sip.ServerTransaction) error {
@@ -117,6 +120,9 @@ func (s *DialogClientSession) requestValidate(c *Client, req *sip.Request) error
 }
 
 func (s *DialogClientSession) buildReq(req *sip.Request) {
+	if (req.IsInvite() || req.Method == sip.UPDATE || req.Method == sip.PRACK || req.Method == sip.INFO) && req.GetHeader("Recv-Info") == nil {
+		req.AppendHeader(s.RecvInfo())
+	}
 	s.prepareMu.Lock()
 	defer s.prepareMu.Unlock()
 	// Keep any request inside dialog
@@ -212,6 +218,7 @@ func (s *DialogClientSession) buildReq(req *sip.Request) {
 // Close must be always called in order to cleanup some internal resources
 // Consider that this will not send BYE or CANCEL or change dialog state
 func (s *DialogClientSession) Close() error {
+	s.stopSessionTimer()
 	if s.onClose != nil {
 		s.onClose()
 	}
@@ -260,6 +267,8 @@ func (s *DialogClientSession) Invite(ctx context.Context, options ...ClientReque
 
 type AnswerOptions struct {
 	OnResponse func(res *sip.Response) error
+	// AutoPrack acknowledges reliable provisional responses (RFC 3262 §4).
+	AutoPrack bool
 
 	// For digest authentication
 	Username string
@@ -313,6 +322,17 @@ func (s *DialogClientSession) WaitAnswer(ctx context.Context, opts AnswerOptions
 			if !ok || r == nil {
 				return errors.New("transaction response stream closed")
 			}
+			// RFC 3261 §§12.1.2,13.2.2.1: a tagged provisional response
+			// establishes its early dialog before the application can send UPDATE
+			// or INFO from OnResponse. Publish the route, target and capabilities
+			// together before exposing the response to that callback.
+			s.ReadRecvInfo(r.GetHeaders("Recv-Info"))
+			if r.IsProvisional() && r.StatusCode > 100 {
+				s.prepareMu.Lock()
+				s.InviteResponse = r
+				s.prepareMu.Unlock()
+				s.recordLeg(r)
+			}
 			if opts.OnResponse != nil {
 				if err := opts.OnResponse(r); err != nil {
 					return err
@@ -320,10 +340,17 @@ func (s *DialogClientSession) WaitAnswer(ctx context.Context, opts AnswerOptions
 			}
 			if r.IsProvisional() {
 				if r.StatusCode > 100 {
-					s.recordLeg(r)
+					if opts.AutoPrack && headerHasToken(r.GetHeaders("Require"), "100rel") {
+						if _, err := s.Prack(ctx, r, nil); err != nil {
+							return err
+						}
+					}
 				}
 				s.prepareMu.Lock()
-				s.InviteResponse = r
+				// A late/retransmitted 100 cannot erase an existing early dialog.
+				if r.StatusCode > 100 || s.InviteResponse == nil {
+					s.InviteResponse = r
+				}
 				s.prepareMu.Unlock()
 				continue
 			}
@@ -456,6 +483,9 @@ func (s *DialogClientSession) recordLeg(r *sip.Response) *DialogLeg {
 	defer s.legsMu.Unlock()
 	if s.legs == nil {
 		s.legs = make(map[string]*DialogLeg)
+	}
+	if s.onEarlyDialog != nil && r.IsProvisional() {
+		s.onEarlyDialog(id)
 	}
 	leg := s.legs[id]
 	if leg == nil {
@@ -792,11 +822,19 @@ func newByeRequestUAC(inviteRequest *sip.Request, inviteResponse *sip.Response, 
 }
 
 func newCancelRequest(inviteRequest *sip.Request) *sip.Request {
-	cancelReq := sip.NewRequest(sip.CANCEL, inviteRequest.Recipient)
+	cancelReq := sip.NewRequest(sip.CANCEL, *inviteRequest.Recipient.Clone())
 	cancelReq.AppendHeader(sip.HeaderClone(inviteRequest.Via())) // Cancel request must match invite TOP via and only have that Via
 	cancelReq.AppendHeader(sip.HeaderClone(inviteRequest.From()))
 	cancelReq.AppendHeader(sip.HeaderClone(inviteRequest.To()))
 	cancelReq.AppendHeader(sip.HeaderClone(inviteRequest.CallID()))
+	// RFC 3261 §§8.1.1,9.1: CANCEL is a new request with the INVITE's
+	// transaction identifiers, route set and next hop, and no message body.
+	if h := inviteRequest.MaxForwards(); h != nil {
+		cancelReq.AppendHeader(sip.HeaderClone(h))
+	} else {
+		maxForwards := sip.MaxForwardsHeader(70)
+		cancelReq.AppendHeader(&maxForwards)
+	}
 	sip.CopyHeaders("Route", inviteRequest, cancelReq)
 	if h := inviteRequest.CSeq(); h != nil {
 		cancelReq.AppendHeader(&sip.CSeqHeader{SeqNo: h.SeqNo, MethodName: sip.CANCEL})
@@ -805,6 +843,8 @@ func newCancelRequest(inviteRequest *sip.Request) *sip.Request {
 	cancelReq.SetDestination(inviteRequest.Destination())
 	cancelReq.SetSource(inviteRequest.Source())
 	cancelReq.Laddr = inviteRequest.Laddr
+	cancelReq.Flow = inviteRequest.Flow
+	cancelReq.SetBody(nil)
 	return cancelReq
 }
 
@@ -873,8 +913,12 @@ func (c *DialogClientCache) Invite(ctx context.Context, recipient sip.Uri, body 
 		return nil, err
 	}
 
+	dt.onEarlyDialog = func(id string) { c.dialogs.Store(id, dt) }
 	dt.onClose = func() {
 		c.dialogs.Delete(dt.ID)
+		for _, leg := range dt.Legs() {
+			c.dialogs.Delete(leg.ID)
+		}
 	}
 
 	dt.OnState(func(s sip.DialogState) {
@@ -895,8 +939,12 @@ func (c *DialogClientCache) WriteInvite(ctx context.Context, inviteRequest *sip.
 		return nil, err
 	}
 
+	dt.onEarlyDialog = func(id string) { c.dialogs.Store(id, dt) }
 	dt.onClose = func() {
 		c.dialogs.Delete(dt.ID)
+		for _, leg := range dt.Legs() {
+			c.dialogs.Delete(leg.ID)
+		}
 	}
 
 	dt.OnState(func(s sip.DialogState) {

@@ -76,6 +76,11 @@ type Dialog struct {
 	targetMu        sync.Mutex
 	remoteTarget    *sip.Uri
 	localTarget     *sip.Uri
+	infoMu          sync.Mutex
+	infoPackages    *InfoPackageRegistry
+	remoteInfo      map[string]struct{}
+	timerMu         sync.Mutex
+	sessionTimer    *SessionTimerController
 }
 
 // Init setups dialog state
@@ -479,7 +484,9 @@ func (d *Dialog) doRequest(ctx context.Context, req *sip.Request, client *Client
 			req.RemoveHeader("Via")
 			continue
 		}
-		if req.IsInvite() && res.StatusCode == 491 && glareRetries < 2 {
+		// RFC 3311 §5.3 applies the RFC 3261 §14.1 glare retry procedure
+		// to UPDATE as well as re-INVITE. Each retry builds a new CSeq/Via.
+		if (req.IsInvite() || req.Method == sip.UPDATE) && res.StatusCode == 491 && glareRetries < 2 {
 			glareRetries++
 			timer := time.NewTimer(GlareRetryDelay(owner, scale))
 			select {
@@ -491,6 +498,9 @@ func (d *Dialog) doRequest(ctx context.Context, req *sip.Request, client *Client
 			req.RemoveHeader("Via")
 			continue
 		}
+		if res.IsSuccess() && (req.IsInvite() || req.Method == sip.UPDATE || req.Method == sip.INFO || req.Method == sip.PRACK) {
+			d.ReadRecvInfo(res.GetHeaders("Recv-Info"))
+		}
 		if res.IsSuccess() && (req.IsInvite() || req.Method == sip.UPDATE) {
 			d.targetMu.Lock()
 			if contact := res.Contact(); contact != nil {
@@ -500,6 +510,7 @@ func (d *Dialog) doRequest(ctx context.Context, req *sip.Request, client *Client
 				d.localTarget = contact.Address.Clone()
 			}
 			d.targetMu.Unlock()
+			d.observeSessionTimerWithContext(ctx, req, res, false)
 		}
 		return res, nil
 	}
@@ -508,6 +519,11 @@ func (d *Dialog) doRequest(ctx context.Context, req *sip.Request, client *Client
 // RespondRequest completes an incoming in-dialog request and applies accepted
 // target refreshes (RFC 6141 §§3-4). Call ReadRequest before invoking the handler.
 func (d *Dialog) RespondRequest(req *sip.Request, tx sip.ServerTransaction, res *sip.Response) error {
+	prepared, negotiationErr := d.prepareSessionTimerResponse(req, res)
+	if prepared == nil {
+		return negotiationErr
+	}
+	res = prepared
 	if err := tx.Respond(res); err != nil {
 		return err
 	}
@@ -516,15 +532,22 @@ func (d *Dialog) RespondRequest(req *sip.Request, tx sip.ServerTransaction, res 
 		d.remoteInvite = false
 		d.pendingMu.Unlock()
 	}
+	if negotiationErr != nil {
+		return negotiationErr
+	}
+	if res.IsSuccess() && (req.IsInvite() || req.Method == sip.UPDATE || req.Method == sip.INFO || req.Method == sip.PRACK) {
+		d.ReadRecvInfo(req.GetHeaders("Recv-Info"))
+	}
 	if res.IsSuccess() && (req.IsInvite() || req.Method == sip.UPDATE) {
 		d.targetMu.Lock()
-		defer d.targetMu.Unlock()
 		if h := req.Contact(); h != nil {
 			d.remoteTarget = h.Address.Clone()
 		}
 		if h := res.Contact(); h != nil {
 			d.localTarget = h.Address.Clone()
 		}
+		d.targetMu.Unlock()
+		d.observeSessionTimer(req, res, true)
 	}
 	return nil
 }

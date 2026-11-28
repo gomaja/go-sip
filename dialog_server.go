@@ -16,12 +16,20 @@ type DialogServerSession struct {
 	// s        *DialogServer
 	ua *DialogUA
 
-	onClose        func()
-	exchangeMu     sync.Mutex
-	pendingRequest *sip.Request
-	pendingTx      sip.ServerTransaction
-	ackMu          sync.Mutex
-	ackWaiters     map[uint32]chan struct{}
+	onClose          func()
+	exchangeMu       sync.Mutex
+	pendingRequest   *sip.Request
+	pendingTx        sip.ServerTransaction
+	ackMu            sync.Mutex
+	ackWaiters       map[uint32]chan struct{}
+	reliableMu       sync.Mutex
+	reliableWriteMu  sync.Mutex
+	reliableSequence uint32
+	reliablePending  *reliableProvisional
+	reliableGate     chan struct{}
+	reliableStop     chan struct{}
+	reliableClosed   bool
+	reliableFinal    map[uint32]bool
 }
 
 // ReadAck changes dialog state to confiremed
@@ -131,6 +139,9 @@ func (s *DialogServerSession) WriteRequest(req *sip.Request, options ...DialogRe
 }
 
 func (s *DialogServerSession) buildReq(req *sip.Request) {
+	if (req.IsInvite() || req.Method == sip.UPDATE || req.Method == sip.PRACK || req.Method == sip.INFO) && req.GetHeader("Recv-Info") == nil {
+		req.AppendHeader(s.RecvInfo())
+	}
 	s.prepareMu.Lock()
 	defer s.prepareMu.Unlock()
 	// Keep any request inside dialog
@@ -210,6 +221,8 @@ func (s *DialogServerSession) buildReq(req *sip.Request) {
 
 // Close is always good to call for cleanup or terminating dialog state
 func (s *DialogServerSession) Close() error {
+	s.stopSessionTimer()
+	s.stopReliable()
 	if s.onClose != nil {
 		s.onClose()
 	}
@@ -247,6 +260,66 @@ func (s *DialogServerSession) RespondSDP(sdp []byte) error {
 // NOTE: Make sure you have built response based on dialog.InviteRequest which makes sure
 // that dialog ID do match
 func (s *DialogServerSession) WriteResponse(res *sip.Response) error {
+	// RFC 3262 §3: never send a final 2xx before a reliable SDP is
+	// acknowledged, nor send another provisional response after a final.
+	s.reliableWriteMu.Lock()
+	s.reliableMu.Lock()
+	seq := uint32(0)
+	if res.CSeq() != nil {
+		seq = res.CSeq().SeqNo
+	}
+	if res.IsProvisional() {
+		if s.reliableClosed {
+			s.reliableMu.Unlock()
+			s.reliableWriteMu.Unlock()
+			return context.Canceled
+		}
+		if s.reliableFinal[seq] || s.LoadState() == sip.DialogStateEnded {
+			s.reliableMu.Unlock()
+			s.reliableWriteMu.Unlock()
+			return ErrReliableProvisional
+		}
+		s.reliableMu.Unlock()
+		err := s.writeResponse(res)
+		s.reliableWriteMu.Unlock()
+		return err
+	}
+	if res.IsSuccess() {
+		id, err := sip.DialogIDFromResponse(res)
+		if err != nil {
+			s.reliableMu.Unlock()
+			s.reliableWriteMu.Unlock()
+			return err
+		}
+		if id != s.ID {
+			s.reliableMu.Unlock()
+			s.reliableWriteMu.Unlock()
+			return errors.New("response dialog identity changed")
+		}
+	}
+	pending := s.reliablePending
+	if res.IsSuccess() && pending != nil && pending.cseq == seq && pending.hasSDP {
+		s.reliableMu.Unlock()
+		s.reliableWriteMu.Unlock()
+		return fmt.Errorf("%w: reliable SDP requires PRACK before final 2xx", ErrReliableProvisional)
+	}
+	if s.reliableFinal == nil {
+		s.reliableFinal = make(map[uint32]bool)
+	}
+	s.reliableFinal[seq] = true
+	if pending != nil && pending.cseq == seq {
+		s.reliablePending = nil
+		close(pending.acknowledged)
+	}
+	s.reliableMu.Unlock()
+	s.reliableWriteMu.Unlock()
+	return s.writeResponse(res)
+}
+
+func (s *DialogServerSession) writeResponse(res *sip.Response) error {
+	if res.StatusCode > 100 && res.StatusCode < 300 && res.GetHeader("Recv-Info") == nil {
+		res.AppendHeader(s.RecvInfo())
+	}
 	req, tx, reinvite := s.responseExchange(res)
 	if res.StatusCode > 100 && res.To() != nil && req != nil && req.To() != nil {
 		if tag, ok := req.To().Params.Get("tag"); ok {
