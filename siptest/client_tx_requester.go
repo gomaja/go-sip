@@ -12,9 +12,10 @@ type ClientTxRequester struct {
 }
 
 func (r *ClientTxRequester) Request(ctx context.Context, req *sip.Request) (sip.ClientTransaction, error) {
+	prepareRequest(req)
 	key, _ := sip.ClientTxKeyMake(req)
 	rec := newConnRecorder()
-	tx := sip.NewClientTx(key, req, rec, slog.Default())
+	tx := sip.NewClientTx(key.String(), req, rec, slog.Default())
 	if err := tx.Init(); err != nil {
 		return nil, err
 	}
@@ -47,13 +48,15 @@ func (r *ClientTxResponder) Requests() []*sip.Request {
 }
 
 type ClientTxRequesterResponder struct {
+	Timers    *sip.TimerConfig
 	OnRequest func(req *sip.Request, w *ClientTxResponder)
 }
 
 func (r *ClientTxRequesterResponder) Request(ctx context.Context, req *sip.Request) (sip.ClientTransaction, error) {
+	prepareRequest(req)
 	key, _ := sip.ClientTxKeyMake(req)
 	rec := newConnRecorder()
-	tx := sip.NewClientTx(key, req, rec, slog.Default())
+	tx := sip.NewClientTx(key.String(), req, rec, slog.Default(), r.timerConfig())
 	if err := tx.Init(); err != nil {
 		return nil, err
 	}
@@ -62,4 +65,21 @@ func (r *ClientTxRequesterResponder) Request(ctx context.Context, req *sip.Reque
 	}
 	go r.OnRequest(req, &w)
 	return tx, nil
+}
+
+func (r *ClientTxRequesterResponder) timerConfig() sip.TimerConfig {
+	if r.Timers != nil {
+		return *r.Timers
+	}
+	return sip.DefaultTimers()
+}
+
+// prepareRequest supplies the sent-by address normally filled by the transport.
+func prepareRequest(req *sip.Request) {
+	if via := req.Via(); via != nil && via.Host == "" {
+		via.Host = "127.0.0.1"
+	}
+	if contact := req.Contact(); contact != nil && contact.Address.Host == "" {
+		contact.Address.Host = "127.0.0.1"
+	}
 }

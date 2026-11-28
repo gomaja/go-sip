@@ -52,7 +52,13 @@ func TestIntegrationDialog(t *testing.T) {
 		Password: "1234",
 	}
 
+	var inviteWG sync.WaitGroup
+	t.Cleanup(func() {
+		inviteWG.Wait()
+	})
 	srv.OnInvite(func(req *sip.Request, tx sip.ServerTransaction) {
+		inviteWG.Add(1)
+		defer inviteWG.Done()
 		dlg, err := dialogSrv.ReadInvite(req, tx)
 		require.NoError(t, err)
 		// defer dlg.Close()
@@ -77,22 +83,19 @@ func TestIntegrationDialog(t *testing.T) {
 			return
 		}
 
-		time.Sleep(1 * time.Second)
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		select {
+		case <-dlg.Context().Done():
+			return
+		case <-ctx.Done():
+			return
+		case <-time.After(1 * time.Second):
+		}
+		if dlg.LoadState() == sip.DialogStateEnded {
+			return
+		}
+		byeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
-		require.NoError(t, dlg.Bye(ctx))
-
-		// ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-		// for state := range dlg.StateRead() {
-		// 	if state == sip.DialogStateEnded {
-		// 		return
-		// 	}
-
-		// 	time.Sleep(1 * time.Second)
-		// 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		// 	dlg.Bye(ctx)
-		// 	return
-		// }
+		require.NoError(t, dlg.Bye(byeCtx))
 	})
 
 	srv.OnAck(func(req *sip.Request, tx sip.ServerTransaction) {
@@ -335,7 +338,6 @@ func TestIntegrationDialogCancel(t *testing.T) {
 	defer testClose(t, ua)
 	srv, _ := NewServer(ua)
 	cli, _ := NewClient(ua)
-	// sip.SetTimers(10*time.Millisecond, 10*time.Millisecond, 10*time.Millisecond)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -414,15 +416,22 @@ func TestIntegrationDialogCancel(t *testing.T) {
 
 func startTestServer(t testing.TB, ctx context.Context, srv *Server, hostPort string) {
 	t.Helper()
+	serveCtx, stopServe := context.WithCancel(ctx)
 	srvReady := make(chan struct{})
 	serveErr := make(chan error, 1)
 	go func() {
-		err := srv.ListenAndServe(WithListenReady(ctx, srvReady), "udp", hostPort)
+		err := srv.ListenAndServe(WithListenReady(serveCtx, srvReady), "udp", hostPort)
 		if err != nil && !errors.Is(err, net.ErrClosed) {
 			t.Errorf("serve UDP: %v", err)
 		}
 		serveErr <- err
 	}()
+	t.Cleanup(func() {
+		stopServe()
+		if err := <-serveErr; err != nil && !errors.Is(err, net.ErrClosed) {
+			t.Errorf("serve UDP cleanup: %v", err)
+		}
+	})
 	select {
 	case <-srvReady:
 	case err := <-serveErr:

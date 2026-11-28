@@ -52,7 +52,6 @@ func TestDialogServerByeRequest(t *testing.T) {
 }
 
 func TestDialogServerTransactionCanceled(t *testing.T) {
-	// sip.Timer_H = 0
 
 	ua, _ := NewUA()
 	defer testClose(t, ua)
@@ -184,7 +183,7 @@ func TestDialogServerRequestsWithinDialog(t *testing.T) {
 }
 
 func TestDialogServer2xxRetransmission(t *testing.T) {
-	// sip.T1 = 1
+	// sip.DefaultTimers().T1 = 1
 	ua, _ := NewUA()
 	defer testClose(t, ua)
 	cli, _ := NewClient(ua)
@@ -208,7 +207,7 @@ func TestDialogServer2xxRetransmission(t *testing.T) {
 	ackReceive := newAckRequestUAC(d.InviteRequest, res200, nil)
 	go func() {
 		// Delay ACK receiving
-		time.Sleep(2 * sip.T1)
+		time.Sleep(2 * sip.DefaultTimers().T1)
 		assert.NoError(t, d.ReadAck(ackReceive, tx))
 	}()
 	// Respond 200

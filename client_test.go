@@ -263,11 +263,9 @@ func testCreateOptions(recipient sip.Uri, transport string) *sip.Request {
 }
 
 func TestClientNonInviteRetransmitsAfterTrying(t *testing.T) {
-	t1, t2, t4 := sip.T1, sip.T2, sip.T4
-	sip.SetTimers(50*time.Millisecond, 200*time.Millisecond, time.Second)
-	t.Cleanup(func() { sip.SetTimers(t1, t2, t4) })
+	timers := sip.NewTimers(50*time.Millisecond, 200*time.Millisecond, time.Second)
 
-	ua, err := NewUA()
+	ua, err := NewUA(WithUserAgentTimers(timers))
 	require.NoError(t, err)
 	defer testClose(t, ua)
 	client, err := NewClient(ua)
@@ -275,6 +273,7 @@ func TestClientNonInviteRetransmitsAfterTrying(t *testing.T) {
 
 	done := make(chan struct{})
 	client.TxRequester = &siptest.ClientTxRequesterResponder{
+		Timers: &timers,
 		OnRequest: func(req *sip.Request, w *siptest.ClientTxResponder) {
 			defer close(done)
 			// Wait until Timer E reaches T2 before sending 100 Trying (RFC 4320).
@@ -303,8 +302,8 @@ func TestClientNonInviteRetransmitsAfterTrying(t *testing.T) {
 	defer cancel()
 	req := testCreateOptions(sip.Uri{Host: "localhost", Port: 5060}, "UDP")
 	res, err := client.Do(ctx, req)
-	<-done
 	require.NoError(t, err)
+	<-done
 	require.Equal(t, sip.StatusOK, res.StatusCode)
 }
 

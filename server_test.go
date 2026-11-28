@@ -115,10 +115,11 @@ func TestMain(m *testing.M) {
 
 func TestUDPUAS(t *testing.T) {
 	// Set this timer so that we avoid long retransmissions
-	sip.Timer_J = 10 * time.Millisecond
-	sip.Timer_L = 10 * time.Millisecond
+	timers := sip.DefaultTimers()
+	timers.TimerJ = 10 * time.Millisecond
+	timers.TimerL = 10 * time.Millisecond
 
-	ua, err := NewUA()
+	ua, err := NewUA(WithUserAgentTimers(timers))
 	require.Nil(t, err)
 
 	srv, err := NewServer(ua)
@@ -154,7 +155,7 @@ func TestUDPUAS(t *testing.T) {
 	}
 
 	allmethods := []sip.RequestMethod{
-		sip.INVITE, sip.ACK, sip.BYE, sip.REFER, sip.REGISTER, sip.INFO, sip.MESSAGE, sip.NOTIFY, sip.OPTIONS, sip.PRACK, sip.PUBLISH,
+		sip.INVITE, sip.BYE, sip.REFER, sip.REGISTER, sip.INFO, sip.MESSAGE, sip.NOTIFY, sip.OPTIONS, sip.PRACK, sip.PUBLISH,
 		// sip.CANCEL, // CANCEL can only be on active transaction by INVITE
 	}
 
@@ -216,7 +217,10 @@ func TestUDPUAS(t *testing.T) {
 }
 
 func TestTCPUAS(t *testing.T) {
-	ua, err := NewUA()
+	timers := sip.DefaultTimers()
+	timers.TimerJ = 10 * time.Millisecond
+	timers.TimerL = 10 * time.Millisecond
+	ua, err := NewUA(WithUserAgentTimers(timers))
 	require.Nil(t, err)
 
 	srv, err := NewServer(ua)
@@ -253,7 +257,7 @@ func TestTCPUAS(t *testing.T) {
 	listener.Conns <- serverC
 
 	allmethods := []sip.RequestMethod{
-		sip.INVITE, sip.ACK, sip.BYE, sip.REFER, sip.REGISTER, sip.INFO, sip.MESSAGE, sip.NOTIFY, sip.OPTIONS, sip.PRACK, sip.PUBLISH,
+		sip.INVITE, sip.BYE, sip.REFER, sip.REGISTER, sip.INFO, sip.MESSAGE, sip.NOTIFY, sip.OPTIONS, sip.PRACK, sip.PUBLISH,
 		// sip.CANCEL, // CANCEL can only be on active transaction by INVITE
 	}
 

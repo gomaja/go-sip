@@ -14,7 +14,7 @@ import (
 )
 
 // Timer J is zero on reliable transports. Concurrent retransmissions keep
-// fsmMu contended so the timer can acquire it before a separate Err() call.
+// state ownership contended while writes execute on the ordered I/O lane.
 // Respond must return the result of sending, even if Timer J then terminates.
 func TestServerTxRespondNonInviteFinalOverReliableTransport(t *testing.T) {
 	cases := []struct {
@@ -33,7 +33,7 @@ func TestServerTxRespondNonInviteFinalOverReliableTransport(t *testing.T) {
 			const rounds = 100
 			for round := 0; round < rounds; round++ {
 				req := testCreateNonInvite(t, tc.method, tc.transport, "tag")
-				outgoing := bytes.NewBuffer(nil)
+				outgoing := new(m4Buffer)
 				// A fake stream connection isolates the FSM's reliable-transport behavior.
 				conn := &TCPConnection{refcount: 2, Conn: &fakes.TCPConn{
 					Reader: bytes.NewBuffer(nil),
@@ -79,7 +79,7 @@ func TestServerTxRespondNonInviteFinalOverReliableTransport(t *testing.T) {
 				case <-time.After(time.Second):
 					t.Fatal("Timer J did not terminate the transaction")
 				}
-				// Err acquires fsmMu and waits for timer teardown to finish.
+				// Done confirms ordered I/O cleanup and reference release.
 				require.ErrorIs(t, tx.Err(), ErrTransactionTerminated)
 				require.Equal(t, 1, conn.Ref(0), "Timer J must release the transaction reference")
 				written := outgoing.Len()
@@ -139,7 +139,7 @@ func TestServerTxRespondNonInviteFinalOverUDP(t *testing.T) {
 	for _, status := range []int{StatusOK, StatusBadRequest} {
 		t.Run(fmt.Sprint(status), func(t *testing.T) {
 			req := testCreateNonInvite(t, "UPDATE", "UDP", "tag")
-			outgoing := bytes.NewBuffer(nil)
+			outgoing := new(m4Buffer)
 			conn := &UDPConnection{PacketConn: &fakes.UDPConn{
 				Reader:  bytes.NewBuffer(nil),
 				Writers: map[string]io.Writer{req.Source(): outgoing},
@@ -149,7 +149,7 @@ func TestServerTxRespondNonInviteFinalOverUDP(t *testing.T) {
 			require.NoError(t, tx.Init())
 			defer tx.Terminate()
 			require.False(t, tx.reliable)
-			require.Equal(t, Timer_J, tx.timer_j_time)
+			require.Equal(t, DefaultTimers().TimerJ, tx.timer_j_time)
 			// Keep the real timer from expiring before the explicit timer event below.
 			tx.timer_j_time = time.Hour
 
@@ -165,15 +165,11 @@ func TestServerTxRespondNonInviteFinalOverUDP(t *testing.T) {
 			require.Equal(t, 2, conn.Ref(0))
 			first := outgoing.String()
 			require.NoError(t, tx.Receive(req))
-			require.Equal(t, first+first, outgoing.String(), "retransmission must resend the final response")
+			require.Eventually(t, func() bool { return outgoing.String() == first+first }, time.Second, time.Millisecond, "retransmission must resend the final response")
 
 			tx.spinFsm(server_input_timer_j)
 			require.ErrorIs(t, tx.Err(), ErrTransactionTerminated)
-			select {
-			case <-tx.Done():
-			default:
-				t.Fatal("Timer J did not terminate the UDP transaction")
-			}
+			m4WaitDone(t, tx)
 			require.Equal(t, 1, conn.Ref(0))
 		})
 	}

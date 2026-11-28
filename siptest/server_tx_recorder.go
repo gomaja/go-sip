@@ -18,7 +18,7 @@ func NewServerTxRecorder(req *sip.Request) *ServerTxRecorder {
 		panic(err)
 	}
 	conn := newConnRecorder()
-	stx := sip.NewServerTx(key, req, conn, slog.Default())
+	stx := sip.NewServerTx(key.String(), req, conn, slog.Default())
 	if err := stx.Init(); err != nil {
 		panic(err)
 	}

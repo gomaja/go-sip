@@ -322,7 +322,11 @@ func (s *DialogServerSession) WriteResponse(res *sip.Response) error {
 	// https://datatracker.ietf.org/doc/html/rfc3261#section-13.3.1.4
 
 	// We are following RFC 6026, which states that this is TU thing and not Transaction layer.
-	timer := time.NewTimer(sip.T1)
+	timers := s.ua.Client.Timers()
+	interval := timers.T1
+	timer := time.NewTimer(interval)
+	deadline := time.NewTimer(64 * timers.T1)
+	defer deadline.Stop()
 	defer timer.Stop()
 
 	state := sip.DialogStateEstablished
@@ -336,9 +340,10 @@ func (s *DialogServerSession) WriteResponse(res *sip.Response) error {
 			//    interval that starts at T1 seconds and doubles for each
 			//    retransmission until it reaches T2 seconds (T1 and T2 are defined in
 			//    Section 17).
-			timer.Reset(max(2*sip.T1, sip.T2))
+			interval = min(2*interval, timers.T2)
+			timer.Reset(interval)
 
-		case <-time.After(64 * sip.T1):
+		case <-deadline.C:
 			// If the server retransmits the 2xx response for 64*T1 seconds without
 			// receiving an ACK, the dialog is confirmed, but the session SHOULD be
 			// terminated.  This is accomplished with a BYE, as described in Section
@@ -391,7 +396,7 @@ func (s *DialogServerSession) WriteBye(ctx context.Context, bye *sip.Request) er
 			select {
 			case <-s.inviteTx.Done():
 				// Wait until we timeout
-			case <-time.After(sip.T1):
+			case <-time.After(s.ua.Client.Timers().T1):
 				// Recheck state
 				continue
 			case <-ctx.Done():

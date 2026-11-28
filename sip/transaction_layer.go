@@ -24,15 +24,33 @@ type TransactionLayer struct {
 	reqHandler    TransactionRequestHandler
 	unRespHandler UnhandledResponseHandler
 
-	clientTransactions *transactionStore[*ClientTx]
-	serverTransactions *transactionStore[*ServerTx]
+	clientTransactions *transactionStore[ClientTxKey, *ClientTx]
+	serverTransactions *transactionStore[ServerTxKey, *ServerTx]
 
-	terminateOnConnClose bool
+	terminateOnConnClose       bool
+	timers                     TimerConfig
+	suppressUnhandledResponses bool
+	allowNonInviteProvisional  bool
 
 	log *slog.Logger
 }
 
 type TransactionLayerOption func(tpl *TransactionLayer)
+
+// WithTransactionTimers copies the configuration; later caller mutations have no effect.
+func WithTransactionTimers(timers TimerConfig) TransactionLayerOption {
+	return func(l *TransactionLayer) { l.timers = timers }
+}
+
+// WithSuppressUnhandledResponses enables RFC 6026 §7.3 proxy suppression.
+func WithSuppressUnhandledResponses(suppress bool) TransactionLayerOption {
+	return func(l *TransactionLayer) { l.suppressUnhandledResponses = suppress }
+}
+
+// WithNonInviteProvisionalResponses explicitly overrides RFC 4320 §4.1 policy.
+func WithNonInviteProvisionalResponses(allow bool) TransactionLayerOption {
+	return func(l *TransactionLayer) { l.allowNonInviteProvisional = allow }
+}
 
 func WithTransactionLayerLogger(l *slog.Logger) TransactionLayerOption {
 	return func(txl *TransactionLayer) {
@@ -61,9 +79,11 @@ func WithTransactionLayerTerminateOnConnClose() TransactionLayerOption {
 
 func NewTransactionLayer(tpl *TransportLayer, options ...TransactionLayerOption) *TransactionLayer {
 	txl := &TransactionLayer{
-		tpl:                tpl,
-		clientTransactions: newTransactionStore[*ClientTx](),
-		serverTransactions: newTransactionStore[*ServerTx](),
+		tpl:                  tpl,
+		timers:               DefaultTimers(),
+		terminateOnConnClose: true,
+		clientTransactions:   newTransactionStore[ClientTxKey, *ClientTx](),
+		serverTransactions:   newTransactionStore[ServerTxKey, *ServerTx](),
 
 		reqHandler:    defaultRequestHandler,
 		unRespHandler: defaultUnhandledRespHandler,
@@ -89,6 +109,9 @@ func NewTransactionLayer(tpl *TransportLayer, options ...TransactionLayerOption)
 	}
 	if tpl.wss != nil {
 		tpl.wss.onConnClose = notify
+	}
+	if tpl.sctp != nil {
+		tpl.sctp.onConnClose = notify
 	}
 
 	return txl
@@ -137,9 +160,9 @@ func (txl *TransactionLayer) handleMessage(msg Message) {
 
 	switch msg := msg.(type) {
 	case *Request:
-		go txl.handleRequestBackground(msg)
+		txl.handleRequestBackground(msg)
 	case *Response:
-		go txl.handleResponseBackground(msg)
+		txl.handleResponseBackground(msg)
 	default:
 		txl.log.Error("unsupported message, skip it")
 	}
@@ -152,45 +175,24 @@ func (txl *TransactionLayer) handleRequestBackground(req *Request) {
 }
 
 func (txl *TransactionLayer) handleRequest(req *Request) error {
-	if req.IsCancel() {
-		// Match transaction https://datatracker.ietf.org/doc/html/rfc3261#section-9.2
-		// 	The CANCEL method requests that the TU at the server side cancel a
-		//    pending transaction.  The TU determines the transaction to be
-		//    cancelled by taking the CANCEL request, and then assuming that the
-		//    request method is anything but CANCEL or AC
-
-		// For now we only match INVITE
-		key, err := makeServerTxKey(req, INVITE)
-		if err != nil {
-			txl.rejectMalformedRequest(req, err)
-			return fmt.Errorf("make key failed: %w", err)
-		}
-
-		tx, exists := txl.getServerTx(key)
-		if exists {
-			// Send 200 OK for CANCEL first, then terminate the INVITE.
-			// The CANCEL client transaction retransmits until it receives
-			// a response; sending 200 OK before the 487 ensures the UAC
-			// stops retransmitting immediately.
-			if err := tx.conn.WriteMsg(NewResponseFromRequest(req, StatusOK, "OK", nil)); err != nil {
-				return fmt.Errorf("failed to respond 200 for CANCEL: %w", err)
-			}
-
-			// Now let the FSM terminate the INVITE transaction (sends 487)
-			if err := tx.Receive(req); err != nil {
-				return fmt.Errorf("failed to receive req: %w", err)
-			}
-			return nil
-		}
-		// Now proceed as normal transaction, and let developer decide what todo with this CANCEL
-	}
-
 	key, err := makeServerTxKey(req, "")
 	if err != nil {
-		txl.rejectMalformedRequest(req, err)
-		return fmt.Errorf("make key failed: %w", err)
+		if !req.IsAck() {
+			txl.rejectMalformedRequest(req, err)
+		}
+		return err
 	}
-
+	// RFC 3261 §§8.2.6,17.2.3: ACK never creates a server transaction.
+	if req.IsAck() {
+		if tx, ok := txl.getServerTx(key); ok {
+			if !tx.receiveAck(req) {
+				go txl.reqHandler(req, nil)
+			}
+		} else if txl.matchesAcceptedAck(req) {
+			go txl.reqHandler(req, nil)
+		}
+		return nil
+	}
 	return txl.serverTxRequest(req, key)
 }
 
@@ -216,7 +218,13 @@ func (txl *TransactionLayer) rejectMalformedRequest(req *Request, reason error) 
 	// NewResponseFromRequest safely skips nil CSeq, From, To, Call-ID.
 	res := NewResponseFromRequest(req, StatusBadRequest, "Bad Request", nil)
 
-	if err := txl.tpl.WriteMsg(res); err != nil {
+	var err error
+	if req.receivedConnection != nil {
+		err = req.receivedConnection.WriteMsg(res)
+	} else {
+		err = txl.tpl.WriteMsg(res)
+	}
+	if err != nil {
 		txl.log.Error("Failed to send stateless 400 for malformed request",
 			"error", err,
 			"reason", reason.Error(),
@@ -225,7 +233,7 @@ func (txl *TransactionLayer) rejectMalformedRequest(req *Request, reason error) 
 	}
 }
 
-func (txl *TransactionLayer) serverTxRequest(req *Request, key string) error {
+func (txl *TransactionLayer) serverTxRequest(req *Request, key ServerTxKey) error {
 	txl.serverTransactions.lock()
 	tx, exists := txl.serverTransactions.items[key]
 	if exists {
@@ -262,7 +270,9 @@ func (txl *TransactionLayer) serverTxRequest(req *Request, key string) error {
 		return nil
 	}
 
-	tx = NewServerTx(key, req, conn, txl.log)
+	tx = NewServerTx(key.String(), req, conn, txl.log, txl.timers)
+	tx.allowNonInviteProvisional = txl.allowNonInviteProvisional
+	tx.onClosed = func() { txl.serverTransactions.drop(key) }
 	if err := tx.Init(); err != nil {
 		txl.serverTransactions.unlock()
 		// Init failed: this tx never reaches delete(), so release the connection
@@ -276,11 +286,36 @@ func (txl *TransactionLayer) serverTxRequest(req *Request, key string) error {
 
 	// put tx to store
 	txl.serverTransactions.items[key] = tx
-	tx.OnTerminate(txl.serverTxTerminate)
 	txl.serverTransactions.unlock()
 
-	// pass request and transaction to handler
-	txl.reqHandler(req, tx)
+	// RFC 3261 §9.2: CANCEL always owns a dedicated non-INVITE transaction.
+	if req.IsCancel() {
+		inviteKey := key
+		inviteKey.Method = INVITE
+		txl.serverTransactions.mu.RLock()
+		target, matched := txl.serverTransactions.items[inviteKey]
+		var cancelTarget func() error
+		tag := ""
+		if matched {
+			cancelTarget, matched, tag = target.claimCancel(req)
+		}
+		txl.serverTransactions.mu.RUnlock()
+		status, reason := 481, "Call/Transaction Does Not Exist"
+		if matched {
+			status, reason = 200, "OK"
+		}
+		response := NewResponseFromRequest(req, status, reason, nil)
+		if tag != "" {
+			response.To().Params.Add("tag", tag)
+		}
+		err := tx.Respond(response)
+		if cancelTarget != nil {
+			_ = cancelTarget()
+		}
+		return err
+	}
+	// Request handlers execute outside transaction and store ownership.
+	go txl.reqHandler(req, tx)
 	return nil
 }
 
@@ -300,7 +335,9 @@ func (txl *TransactionLayer) handleResponse(res *Response) error {
 	if !exists {
 		// RFC 3261 - 17.1.1.2.
 		// Not matched responses should be passed directly to the UA
-		txl.unRespHandler(res)
+		if !txl.suppressUnhandledResponses {
+			txl.unRespHandler(res)
+		}
 		return nil
 	}
 
@@ -338,7 +375,7 @@ func (txl *TransactionLayer) NewClientTransaction(ctx context.Context, req *Requ
 	return tx, nil
 }
 
-func (txl *TransactionLayer) clientTxRequest(ctx context.Context, req *Request, key string) (*ClientTx, error) {
+func (txl *TransactionLayer) clientTxRequest(ctx context.Context, req *Request, key ClientTxKey) (*ClientTx, error) {
 	conn, err := txl.tpl.ClientRequestConnection(ctx, req)
 	if err != nil {
 		return nil, fmt.Errorf("client transcation failed to request connection: %w", err)
@@ -353,10 +390,10 @@ func (txl *TransactionLayer) clientTxRequest(ctx context.Context, req *Request, 
 		}
 		return nil, fmt.Errorf("client transaction %q already exists", key)
 	}
-	tx := NewClientTx(key, req, conn, txl.log)
+	tx := NewClientTx(key.String(), req, conn, txl.log, txl.timers)
 
 	txl.clientTransactions.items[key] = tx
-	tx.OnTerminate(txl.clientTxTerminate)
+	tx.onClosed = func() { txl.clientTransactions.drop(key) }
 	txl.clientTransactions.unlock()
 	return tx, nil
 }
@@ -380,36 +417,12 @@ func (txl *TransactionLayer) Respond(res *Response) (*ServerTx, error) {
 	return tx, nil
 }
 
-func (txl *TransactionLayer) clientTxTerminate(key string, err error) {
-	if !txl.clientTransactions.drop(key) {
-		txl.log.Info("Non existing client tx was removed", "tx", key)
-	}
-}
-
-func (txl *TransactionLayer) serverTxTerminate(key string, err error) {
-	if !txl.serverTransactions.drop(key) {
-		txl.log.Info("Non existing server tx was removed", "tx", key)
-	}
-}
-
-// RFC 17.1.3.
-func (txl *TransactionLayer) getClientTx(key string) (*ClientTx, bool) {
+// RFC 3261 §§17.1.3,17.2.3.
+func (txl *TransactionLayer) getClientTx(key ClientTxKey) (*ClientTx, bool) {
 	return txl.clientTransactions.get(key)
-	// tx, ok := txl.clientTransactions.get(key)
-	// if !ok {
-	// 	return nil, false
-	// }
-	// return tx.(*ClientTx), true
 }
-
-// RFC 17.2.3.
-func (txl *TransactionLayer) getServerTx(key string) (*ServerTx, bool) {
+func (txl *TransactionLayer) getServerTx(key ServerTxKey) (*ServerTx, bool) {
 	return txl.serverTransactions.get(key)
-	// tx, ok := txl.serverTransactions.get(key)
-	// if !ok {
-	// 	return nil, false
-	// }
-	// return tx.(*ServerTx), true
 }
 
 func (txl *TransactionLayer) Close() {
@@ -420,4 +433,37 @@ func (txl *TransactionLayer) Close() {
 
 func (txl *TransactionLayer) Transport() *TransportLayer {
 	return txl.tpl
+}
+
+// Timers returns an independent value copy.
+func (txl *TransactionLayer) Timers() TimerConfig { return txl.timers }
+
+// RFC 3261 §13.2.2.4: a 2xx ACK has a new branch; match its dialog identity.
+func (txl *TransactionLayer) matchesAcceptedAck(req *Request) bool {
+	txl.serverTransactions.mu.RLock()
+	items := make([]*ServerTx, 0, len(txl.serverTransactions.items))
+	for _, tx := range txl.serverTransactions.items {
+		items = append(items, tx)
+	}
+	txl.serverTransactions.mu.RUnlock()
+	for _, tx := range items {
+		tx.mu.Lock()
+		matched := tx.matchesAcceptedAckUnsafe(req)
+		tx.mu.Unlock()
+		if matched {
+			return true
+		}
+	}
+	return false
+}
+
+func sameAckDialog(req *Request, res *Response) bool {
+	if req.CallID() == nil || res.CallID() == nil || req.CSeq() == nil || res.CSeq() == nil || req.To() == nil || res.To() == nil || req.From() == nil || res.From() == nil {
+		return false
+	}
+	to, ok := req.To().Params.Get("tag")
+	remote, remoteOK := req.From().Params.Get("tag")
+	resTo, _ := res.To().Params.Get("tag")
+	resFrom, _ := res.From().Params.Get("tag")
+	return ok && remoteOK && to != "" && remote != "" && to == resTo && remote == resFrom && req.CallID().Value() == res.CallID().Value() && req.CSeq().SeqNo == res.CSeq().SeqNo
 }

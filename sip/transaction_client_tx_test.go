@@ -16,12 +16,12 @@ import (
 
 func TestClientTransactionInviteFSM(t *testing.T) {
 	// make things fast
-	SetTimers(1*time.Millisecond, 1*time.Millisecond, 1*time.Millisecond)
+	timers := NewTimers(time.Millisecond, time.Millisecond, time.Millisecond)
 	req, _, _ := testCreateInvite(t, "sip:127.0.0.99:5060", "udp", "127.0.0.2:5060")
 	req.raddr = Addr{IP: net.ParseIP("127.0.0.99"), Port: 5060}
 
 	incoming := bytes.NewBuffer([]byte{})
-	outgoing := bytes.NewBuffer([]byte{})
+	outgoing := new(m4Buffer)
 	conn := &UDPConnection{
 		PacketConn: &fakes.UDPConn{
 			Reader:  incoming,
@@ -29,6 +29,7 @@ func TestClientTransactionInviteFSM(t *testing.T) {
 		},
 	}
 	tx := NewClientTx("123", req, conn, slog.Default())
+	tx.timers = timers
 
 	err := tx.Init()
 	require.NoError(t, err)
@@ -51,7 +52,7 @@ func TestClientTransactionInviteFSM(t *testing.T) {
 	require.NoError(t, compareFunctions(tx.currentFsmState(), tx.inviteStateAccepted))
 
 	// COMPLETED STATE
-	time.Sleep(Timer_M * 2)
+	time.Sleep(timers.TimerM * 2)
 	require.NoError(t, compareFunctions(tx.currentFsmState(), tx.inviteStateTerminated))
 
 	// res200 := NewResponseFromRequest(req, StatusOK, "OK", nil)
@@ -60,11 +61,10 @@ func TestClientTransactionInviteFSM(t *testing.T) {
 }
 
 func TestClientTransactionFSM(t *testing.T) {
-	// SetTimers(1*time.Millisecond, 1*time.Millisecond, 1*time.Millisecond)
 	req, _, _ := testCreateInvite(t, "sip:127.0.0.99:5060", "udp", "127.0.0.2:5060")
 
 	incoming := bytes.NewBuffer([]byte{})
-	outgoing := bytes.NewBuffer([]byte{})
+	outgoing := new(m4Buffer)
 
 	t.Run("PassUpResponse", func(t *testing.T) {
 		conn := &UDPConnection{

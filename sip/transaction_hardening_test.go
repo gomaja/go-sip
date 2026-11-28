@@ -6,6 +6,7 @@ import (
 	"io"
 	"log/slog"
 	"testing"
+	"time"
 
 	"github.com/gomaja/go-sip/fakes"
 	"github.com/stretchr/testify/require"
@@ -30,7 +31,7 @@ func TestServerTransactionContextLifetime(t *testing.T) {
 				require.NoError(t, ctx.Err())
 				tx.Terminate()
 			}
-			require.ErrorIs(t, ctx.Err(), context.Canceled)
+			require.Eventually(t, func() bool { return ctx.Err() == context.Canceled }, time.Second, time.Millisecond)
 		})
 	}
 }
@@ -56,7 +57,7 @@ func TestAcceptedTransactionTimersStopOnTermination(t *testing.T) {
 	t.Run("client M", func(t *testing.T) {
 		tx := NewClientTx("client", req, hardeningConnection(), slog.Default())
 		tx.responses = make(chan *Response, 1)
-		tx.initFSM()
+		require.NoError(t, tx.Init())
 		tx.Receive(NewResponseFromRequest(req, StatusOK, "OK", nil))
 		t.Cleanup(tx.Terminate)
 		tx.mu.Lock()

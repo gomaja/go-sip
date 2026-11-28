@@ -282,9 +282,9 @@ func TestDialogClientACKRetransmission(t *testing.T) {
 
 		res := sip.NewResponseFromRequest(req, 200, "OK", nil)
 		w.Receive(res)
-		time.Sleep(sip.T1)
+		time.Sleep(sip.DefaultTimers().T1)
 		w.Receive(res)
-		time.Sleep(sip.T1)
+		time.Sleep(sip.DefaultTimers().T1)
 		w.Receive(res)
 	})
 
@@ -300,7 +300,7 @@ func TestDialogClientACKRetransmission(t *testing.T) {
 	if err := d.Ack(context.TODO()); err != nil {
 		t.Error(err)
 	}
-	time.Sleep(4 * sip.T1)
+	time.Sleep(4 * sip.DefaultTimers().T1)
 	// It should retransmit
 	state := d.LoadState()
 	assert.Equal(t, sip.DialogStateConfirmed, state)

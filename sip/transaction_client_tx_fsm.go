@@ -4,10 +4,7 @@ import (
 	"time"
 )
 
-// TODO v2
-// Better design could by passing some context through fsm state
-// Context could carry either response or error
-
+// RFC 6026 §§7.2,8.4, Verified Errata 2539: complete client INVITE machine.
 func (tx *ClientTx) inviteStateCalling(s fsmInput) fsmInput {
 	var spinfn fsmState
 	switch s {
@@ -49,12 +46,10 @@ func (tx *ClientTx) inviteStateProcceeding(s fsmInput) fsmInput {
 		tx.fsmState, spinfn = tx.inviteStateAccepted, tx.actPassupAccept
 	case client_input_300_plus:
 		tx.fsmState, spinfn = tx.inviteStateCompleted, tx.actInviteFinal
-	// case client_input_cancel:
-	// 	tx.fsmState, spinfn = tx.inviteStateProcceeding, tx.actCancelTimeout
-	// case client_input_canceled:
-	// 	tx.fsmState, spinfn = tx.inviteStateProcceeding, tx.actInviteCanceled
-	case client_input_timer_b:
-		tx.fsmState, spinfn = tx.inviteStateTerminated, tx.actTimeout
+		// case client_input_cancel:
+		// 	tx.fsmState, spinfn = tx.inviteStateProcceeding, tx.actCancelTimeout
+		// case client_input_canceled:
+		// 	tx.fsmState, spinfn = tx.inviteStateProcceeding, tx.actInviteCanceled
 	case client_input_transport_err:
 		tx.fsmState, spinfn = tx.inviteStateTerminated, tx.actTransErr
 	default:
@@ -196,15 +191,12 @@ func (tx *ClientTx) stateTerminated(s fsmInput) fsmInput {
 
 // Define actions
 func (tx *ClientTx) actInviteResend() fsmInput {
-	tx.mu.Lock()
 
 	tx.timer_a_time *= 2
 
 	if tx.timer_a != nil {
 		tx.timer_a.Reset(tx.timer_a_time)
 	}
-
-	tx.mu.Unlock()
 
 	tx.resend()
 
@@ -214,19 +206,15 @@ func (tx *ClientTx) actInviteResend() fsmInput {
 func (tx *ClientTx) actResend() fsmInput {
 	// tx.Log().Debug("actResend")
 
-	tx.mu.Lock()
-
 	tx.timer_a_time *= 2
-	// For non-INVITE, cap timer A at T2 seconds.
-	if tx.timer_a_time > T2 {
-		tx.timer_a_time = T2
+	// For non-INVITE, cap timer A at tx.timers.T2 seconds.
+	if tx.timer_a_time > tx.timers.T2 {
+		tx.timer_a_time = tx.timers.T2
 	}
 
 	if tx.timer_a != nil {
 		tx.timer_a.Reset(tx.timer_a_time)
 	}
-
-	tx.mu.Unlock()
 
 	tx.resend()
 
@@ -237,10 +225,8 @@ func (tx *ClientTx) actProceeding() fsmInput {
 	tx.fsmPassUp()
 
 	// RFC 3261 section 17.1.2.2: keep Timer E's current deadline and
-	// use T2 when it is reset after retransmitting in Proceeding.
-	tx.mu.Lock()
-	tx.timer_a_time = T2
-	tx.mu.Unlock()
+	// use tx.timers.T2 when it is reset after retransmitting in Proceeding.
+	tx.timer_a_time = tx.timers.T2
 
 	return FsmInputNone
 }
@@ -249,8 +235,6 @@ func (tx *ClientTx) actInviteProceeding() fsmInput {
 	// tx.Log().Debug("actInviteProceeding")
 
 	tx.fsmPassUp()
-
-	tx.mu.Lock()
 
 	if tx.timer_a != nil {
 		tx.timer_a.Stop()
@@ -261,8 +245,6 @@ func (tx *ClientTx) actInviteProceeding() fsmInput {
 		tx.timer_b = nil
 	}
 
-	tx.mu.Unlock()
-
 	return FsmInputNone
 }
 
@@ -270,8 +252,6 @@ func (tx *ClientTx) actInviteFinal() fsmInput {
 
 	tx.ack()
 	tx.fsmPassUp()
-
-	tx.mu.Lock()
 
 	if tx.timer_a != nil {
 		tx.timer_a.Stop()
@@ -286,8 +266,6 @@ func (tx *ClientTx) actInviteFinal() fsmInput {
 		tx.spinFsm(client_input_timer_d)
 	})
 
-	tx.mu.Unlock()
-
 	return FsmInputNone
 }
 
@@ -295,9 +273,6 @@ func (tx *ClientTx) actFinal() fsmInput {
 	// tx.Log().Debug("actFinal")
 
 	tx.fsmPassUp()
-
-	tx.mu.Lock()
-	defer tx.mu.Unlock()
 
 	if tx.timer_a != nil {
 		tx.timer_a.Stop()
@@ -319,52 +294,14 @@ func (tx *ClientTx) actFinal() fsmInput {
 	return client_input_delete
 }
 
-// func (tx *ClientTx) actCancel() fsmInput {
-// 	// tx.Log().Debug("actCancel")
-
-// 	tx.cancel()
-
-// 	return FsmInputNone
-// }
-
-// func (tx *ClientTx) actCancelTimeout() fsmInput {
-// 	// tx.Log().Debug("actCancel")
-
-// 	tx.cancel()
-
-// 	// tx.Log().Tracef("timer_b set to %v", Timer_B)
-
-// 	tx.mu.Lock()
-// 	if tx.timer_b != nil {
-// 		tx.timer_b.Stop()
-// 	}
-// 	tx.timer_b = time.AfterFunc(Timer_B, func() {
-// 		tx.spinFsm(client_input_timer_b)
-// 	})
-// 	tx.mu.Unlock()
-
-// 	return FsmInputNone
-// }
-
-func (tx *ClientTx) actAckResend() fsmInput {
-	// Detect ACK loop.
-	// Case ACK sent and response is received
-	if tx.fsmAck != nil {
-		// ACK was sent. Now delay to prevent infinite loop as temporary fix
-		// This is not clear per RFC, but client could generate a lot requests in this case
-		tx.log.Error("ACK loop retransimission. Resending after T2", "tx", tx.Key())
-		select {
-		case <-tx.done:
-			return FsmInputNone
-		case <-time.After(T2):
-		}
-	}
-	tx.ack()
-
-	return FsmInputNone
-}
+// RFC 3261 §17.1.1.2: immediately ACK each retransmitted non-2xx.
+func (tx *ClientTx) actAckResend() fsmInput { tx.ack(); return FsmInputNone }
 
 func (tx *ClientTx) actTransErr() fsmInput {
+	select {
+	case tx.hookChanged <- struct{}{}:
+	default:
+	}
 	tx.stopTimerA()
 	return client_input_delete
 }
@@ -375,6 +312,11 @@ func (tx *ClientTx) actTranErrNoDelete() fsmInput {
 }
 
 func (tx *ClientTx) actTimeout() fsmInput {
+	select {
+	case tx.hookChanged <- struct{}{}:
+	default:
+	}
+	tx.fsmErr = ErrTransactionTimeout
 	tx.stopTimerA()
 	return client_input_delete
 }
@@ -393,7 +335,6 @@ func (tx *ClientTx) actPassupRetransmission() fsmInput {
 func (tx *ClientTx) actPassupAccept() fsmInput {
 	tx.fsmPassUp()
 
-	tx.mu.Lock()
 	if tx.timer_a != nil {
 		tx.timer_a.Stop()
 		tx.timer_a = nil
@@ -405,14 +346,12 @@ func (tx *ClientTx) actPassupAccept() fsmInput {
 
 	// Teardown may race a response already inside its FSM action.
 	if tx.closed {
-		tx.mu.Unlock()
 		return FsmInputNone
 	}
 	// RFC 6026 §7.2.
-	tx.timer_m = time.AfterFunc(Timer_M, func() {
+	tx.timer_m = time.AfterFunc(tx.timers.TimerM, func() {
 		tx.spinFsm(client_input_timer_m)
 	})
-	tx.mu.Unlock()
 
 	return FsmInputNone
 }
@@ -426,50 +365,36 @@ func (tx *ClientTx) actDelete() fsmInput {
 }
 
 func (tx *ClientTx) stopTimerA() {
-	tx.mu.Lock()
 	if tx.timer_a != nil {
 		tx.timer_a.Stop()
 		tx.timer_a = nil
 	}
-	tx.mu.Unlock()
 }
 
 func (tx *ClientTx) fsmPassUp() {
-	lastResp := tx.fsmResp
-
-	if lastResp == nil {
+	if tx.fsmResp == nil {
 		return
 	}
-
-	select {
-	case <-tx.done:
-	case tx.responses <- lastResp:
+	// Receive reserves capacity before taking mu. Publishing is nonblocking.
+	if tx.deliveryReserved {
+		select {
+		case tx.delivery <- responseDelivery{response: tx.fsmResp}:
+		default:
+			panic("transaction delivery capacity invariant")
+		}
+		tx.deliveryReserved = false
 	}
 }
 
+// RFC 6026 §7.2: every Accepted 2xx, including forks, reaches the TU.
 func (tx *ClientTx) passUpRetransmission() {
-	// RFC 6026 handling retransmissions
-	lastResp := tx.fsmResp
-
-	if lastResp == nil {
+	if tx.fsmResp == nil || !tx.deliveryReserved {
 		return
 	}
-
-	// Only hook based should handle retransmission
-	tx.mu.Lock()
-	onResp := tx.onRetransmission
-	tx.mu.Unlock()
-
-	// To consider: passing via hook can be better to avoid deadlock
-	if onResp != nil {
-		tx.fsmMu.Unlock() // Avoids potential deadlock
-		onResp(lastResp)
-		tx.fsmMu.Lock()
-		return
+	select {
+	case tx.delivery <- responseDelivery{response: tx.fsmResp, retransmission: true}:
+	default:
+		panic("transaction delivery capacity invariant")
 	}
-
-	tx.log.Debug("skipped response. Retransimission", "tx", tx.Key())
-
-	// Client probably left or not interested, so therefore we must not block here
-	// For proxies they should handle this retransmission
+	tx.deliveryReserved = false
 }

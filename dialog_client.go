@@ -184,7 +184,6 @@ func (s *DialogClientSession) Close() error {
 	}
 	// s.ua.dialogs.Delete(s.ID)
 	// s.setState(sip.DialogStateEnded)
-	// ctx, _ := context.WithTimeout(context.Background(), sip.Timer_B)
 	// return s.Bye(ctx)
 	return nil
 }
@@ -388,7 +387,7 @@ loop_487:
 			break loop_487
 		case <-tx.Done():
 			return tx.Err()
-		case <-time.After(64 * sip.T1):
+		case <-time.After(64 * s.UA.Client.Timers().T1):
 			break loop_487
 		}
 	}
@@ -419,7 +418,7 @@ func (s *DialogClientSession) WriteAck(ctx context.Context, ack *sip.Request) er
 	ackTemplate := ack.Clone()
 	s.inviteTx.OnRetransmission(func(r *sip.Response) {
 		// Detect retransmission
-		if r.StatusCode != 200 {
+		if !r.IsSuccess() {
 			return
 		}
 

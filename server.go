@@ -287,7 +287,11 @@ func (srv *Server) handleRequest(req *sip.Request, tx *sip.ServerTx) {
 	}
 
 	handler := srv.getHandler(req.Method)
-	handler(req, tx)
+	var serverTx sip.ServerTransaction
+	if tx != nil {
+		serverTx = tx
+	}
+	handler(req, serverTx)
 	if tx != nil {
 		// Must be called to prevent any transaction leaks
 		tx.TerminateGracefully()
@@ -405,6 +409,9 @@ func (srv *Server) getHandler(method sip.RequestMethod) (handler RequestHandler)
 }
 
 func (srv *Server) defaultUnhandledHandler(req *sip.Request, tx sip.ServerTransaction) {
+	if req.IsAck() {
+		return
+	} // RFC 3261 §8.2.6: never respond to ACK.
 	srv.log.Warn("SIP request handler not found", "method", req.Method)
 	res := sip.NewResponseFromRequest(req, 405, "Method Not Allowed", nil)
 	if err := tx.Respond(res); err != nil {

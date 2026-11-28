@@ -1,18 +1,16 @@
 package sip
 
 import (
+	"errors"
 	"time"
 )
 
-// TODO v2
-// Better design could by passing some context through fsm state
-// Context could carry either response or error
-
-// invite state machine https://datatracker.ietf.org/doc/html/rfc3261#section-17.1.1.2
+// invite state machine https://datatracker.ietf.org/doc/html/rfc3261#section-17.2.1
 func (tx *ServerTx) inviteStateProcceeding(s fsmInput) fsmInput {
 	var spinfn fsmState
 	switch s {
 	case server_input_request:
+		tx.fsmResp = tx.lastResponse
 		tx.fsmState, spinfn = tx.inviteStateProcceeding, tx.actRespond
 	case server_input_cancel:
 		tx.fsmState, spinfn = tx.inviteStateProcceeding, tx.actCancel
@@ -24,7 +22,7 @@ func (tx *ServerTx) inviteStateProcceeding(s fsmInput) fsmInput {
 	case server_input_user_300_plus:
 		tx.fsmState, spinfn = tx.inviteStateCompleted, tx.actRespondComplete
 	case server_input_transport_err:
-		tx.fsmState, spinfn = tx.inviteStateTerminated, tx.actTransErr
+		return FsmInputNone // RFC 6026 §7.1, Figure 2: retain Proceeding on errors.
 	default:
 		return FsmInputNone
 	}
@@ -36,15 +34,18 @@ func (tx *ServerTx) inviteStateCompleted(s fsmInput) fsmInput {
 	var spinfn fsmState
 	switch s {
 	case server_input_request:
+		tx.fsmResp = tx.lastResponse
 		tx.fsmState, spinfn = tx.inviteStateCompleted, tx.actRespond
 	case server_input_ack:
 		tx.fsmState, spinfn = tx.inviteStateConfirmed, tx.actConfirm
 	case server_input_timer_g:
+		tx.fsmResp = tx.lastResponse
 		tx.fsmState, spinfn = tx.inviteStateCompleted, tx.actRespondComplete
 	case server_input_timer_h:
+		tx.fsmErr = errors.Join(tx.fsmErr, ErrTransactionTimeout) // RFC 3261 §17.2.1: ACK timeout reports failure.
 		tx.fsmState, spinfn = tx.inviteStateTerminated, tx.actDelete
 	case server_input_transport_err:
-		tx.fsmState, spinfn = tx.inviteStateTerminated, tx.actTransErr
+		return FsmInputNone
 	default:
 		// No changes
 		return FsmInputNone
@@ -104,6 +105,7 @@ func (tx *ServerTx) stateTrying(s fsmInput) fsmInput {
 	case server_input_user_1xx:
 		tx.fsmState, spinfn = tx.stateProceeding, tx.actRespond
 	case server_input_user_2xx:
+		// RFC 3261 §17.2.2, Verified Errata 1470: Trying -> Completed.
 		tx.fsmState, spinfn = tx.stateCompleted, tx.actFinal
 	case server_input_user_300_plus:
 		tx.fsmState, spinfn = tx.stateCompleted, tx.actFinal
@@ -121,10 +123,12 @@ func (tx *ServerTx) stateProceeding(s fsmInput) fsmInput {
 	var spinfn fsmState
 	switch s {
 	case server_input_request:
+		tx.fsmResp = tx.lastResponse
 		tx.fsmState, spinfn = tx.stateProceeding, tx.actRespond
 	case server_input_user_1xx:
 		tx.fsmState, spinfn = tx.stateProceeding, tx.actRespond
 	case server_input_user_2xx:
+		// RFC 3261 §17.2.2, Verified Errata 1470: Trying -> Completed.
 		tx.fsmState, spinfn = tx.stateCompleted, tx.actFinal
 	case server_input_user_300_plus:
 		tx.fsmState, spinfn = tx.stateCompleted, tx.actFinal
@@ -142,6 +146,7 @@ func (tx *ServerTx) stateCompleted(s fsmInput) fsmInput {
 	var spinfn fsmState
 	switch s {
 	case server_input_request:
+		tx.fsmResp = tx.lastResponse
 		tx.fsmState, spinfn = tx.stateCompleted, tx.actRespond
 	case server_input_timer_j:
 		tx.fsmState, spinfn = tx.stateTerminated, tx.actDelete
@@ -168,20 +173,16 @@ func (tx *ServerTx) stateTerminated(s fsmInput) fsmInput {
 }
 
 func (tx *ServerTx) actRespond() fsmInput {
-	if err := tx.passResp(); err != nil {
-		return server_input_transport_err
-	}
+	tx.passResp()
 
 	return FsmInputNone
 }
 
 func (tx *ServerTx) actRespondComplete() fsmInput {
-	if err := tx.passResp(); err != nil {
-		return server_input_transport_err
-	}
+	tx.finalResponse = true
+	tx.passResp()
 
 	if !tx.reliable {
-		tx.mu.Lock()
 		if tx.timer_g == nil {
 
 			tx.timer_g = time.AfterFunc(tx.timer_g_time, func() {
@@ -189,42 +190,40 @@ func (tx *ServerTx) actRespondComplete() fsmInput {
 			})
 		} else {
 			tx.timer_g_time *= 2
-			if tx.timer_g_time > T2 {
-				tx.timer_g_time = T2
+			if tx.timer_g_time > tx.timers.T2 {
+				tx.timer_g_time = tx.timers.T2
 			}
 
 			tx.timer_g.Reset(tx.timer_g_time)
 		}
-		tx.mu.Unlock()
 	}
 
-	tx.mu.Lock()
 	if tx.timer_h == nil {
-		tx.timer_h = time.AfterFunc(Timer_H, func() {
+		tx.timer_h = time.AfterFunc(tx.timers.TimerH, func() {
 			tx.spinFsm(server_input_timer_h)
 		})
 	}
-	tx.mu.Unlock()
 
 	return FsmInputNone
 }
 
 func (tx *ServerTx) actRespondAccept() fsmInput {
-	if err := tx.passResp(); err != nil {
-		return server_input_transport_err
+	if tx.closed {
+		return FsmInputNone
 	}
+	tx.finalResponse = true
+	tx.accepted = true
+	// RFC 6026 §7.1, Verified Errata 2538: Timer L precedes write effects.
+	tx.passResp()
 
-	tx.mu.Lock()
 	// Teardown may race a response already inside its FSM action.
 	if tx.closed {
-		tx.mu.Unlock()
 		return FsmInputNone
 	}
 	// RFC 6026 §7.1.
-	tx.timer_l = time.AfterFunc(Timer_L, func() {
+	tx.timer_l = time.AfterFunc(tx.timers.TimerL, func() {
 		tx.spinFsm(server_input_timer_l)
 	})
-	tx.mu.Unlock()
 
 	return FsmInputNone
 }
@@ -236,19 +235,18 @@ func (tx *ServerTx) actPassupAck() fsmInput {
 
 // Send final response
 func (tx *ServerTx) actFinal() fsmInput {
-	if err := tx.passResp(); err != nil {
-		return server_input_transport_err
-	}
+	tx.finalResponse = true
+	tx.passResp()
 
 	// https://datatracker.ietf.org/doc/html/rfc3261#section-17.2.2
 	//  When the server transaction enters the "Completed" state, it MUST set
 	//    Timer J to fire in 64*T1 seconds for unreliable transports, and zero
 	//    seconds for reliable transports.
-	tx.mu.Lock()
-	tx.timer_j = time.AfterFunc(tx.timer_j_time, func() {
-		tx.spinFsm(server_input_timer_j)
-	})
-	tx.mu.Unlock()
+	if tx.timer_j_time == 0 {
+		tx.deferEffect(func() error { tx.spinFsm(server_input_timer_j); return nil })
+	} else {
+		tx.timer_j = time.AfterFunc(tx.timer_j_time, func() { tx.spinFsm(server_input_timer_j) })
+	}
 
 	return FsmInputNone
 }
@@ -269,7 +267,6 @@ func (tx *ServerTx) actDelete() fsmInput {
 }
 
 func (tx *ServerTx) actConfirm() fsmInput {
-	tx.mu.Lock()
 
 	if tx.timer_g != nil {
 		tx.timer_g.Stop()
@@ -286,9 +283,7 @@ func (tx *ServerTx) actConfirm() fsmInput {
 		tx.spinFsm(server_input_timer_i)
 	})
 
-	tx.mu.Unlock()
-
-	tx.passAck()
+	// RFC 3261 §17.2.1: the transaction consumes non-2xx ACK.
 	return FsmInputNone
 }
 
@@ -300,15 +295,19 @@ func (tx *ServerTx) actCancel() fsmInput {
 	}
 
 	tx.log.Debug("Passing 487 on CANCEL", "tx", tx.Key())
-	tx.fsmResp = NewResponseFromRequest(tx.origin, StatusRequestTerminated, "Request Terminated", nil)
+	cancelled := NewResponseFromRequest(tx.origin, StatusRequestTerminated, "Request Terminated", nil)
+	if tx.lastResponse != nil && tx.lastResponse.StatusCode != 100 && tx.lastResponse.To() != nil {
+		if tag, ok := tx.lastResponse.To().Params.Get("tag"); ok {
+			cancelled.To().Params.Add("tag", tag)
+		}
+	}
+	tx.fsmResp = cancelled
 	tx.fsmErr = ErrTransactionCanceled // For now only informative
 
 	// Check is there some listener on cancel
-	tx.mu.Lock()
 	onCancel := tx.onCancel
-	tx.mu.Unlock()
 	if onCancel != nil {
-		onCancel(r)
+		tx.callbacks = append(tx.callbacks, func() error { onCancel(r); return nil })
 	}
 
 	return server_input_user_300_plus
@@ -320,23 +319,21 @@ func (tx *ServerTx) passAck() {
 		return
 	}
 
-	tx.ackSendAsync(r)
+	tx.deferEffect(func() error { tx.ackSend(r); return nil })
 }
 
-func (tx *ServerTx) passResp() error {
+func (tx *ServerTx) passResp() {
 	lastResp := tx.fsmResp
-
 	if lastResp == nil {
-		// We may have received multiple request but without any response
-		// placed yet in transaction
-		return nil
+		return
 	}
-
-	err := tx.conn.WriteMsg(lastResp)
-	if err != nil {
-		tx.log.Debug("fail to pass response", "error", err, "res", lastResp.StartLine(), "tx", tx.Key())
-		tx.fsmErr = wrapTransportError(err)
-		return err
+	tx.lastResponse = lastResp
+	if tx.accepted && lastResp.IsSuccess() && lastResp.To() != nil {
+		if tx.acceptedResponses == nil {
+			tx.acceptedResponses = make(map[string]*Response)
+		}
+		tag, _ := lastResp.To().Params.Get("tag")
+		tx.acceptedResponses[tag] = lastResp.Clone()
 	}
-	return nil
+	tx.deferWrite(lastResp, func(err error) { tx.spinFsmWithError(server_input_transport_err, err) })
 }

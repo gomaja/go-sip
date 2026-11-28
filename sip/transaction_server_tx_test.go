@@ -13,11 +13,10 @@ import (
 )
 
 func TestServerTransactionFSM(t *testing.T) {
-	// SetTimers(1*time.Millisecond, 1*time.Millisecond, 1*time.Millisecond)
 	req, _, _ := testCreateInvite(t, "sip:127.0.0.99:5060", "UDP", "127.0.0.2:5060")
 
 	incoming := bytes.NewBuffer([]byte{})
-	outgoing := bytes.NewBuffer([]byte{})
+	outgoing := new(m4Buffer)
 
 	t.Run("PassUpResponse", func(t *testing.T) {
 		conn := &UDPConnection{
@@ -67,10 +66,9 @@ func TestServerTransactionFSM(t *testing.T) {
 }
 
 func TestServerTransactionNonInviteFSM(t *testing.T) {
-	// SetTimers(1*time.Millisecond, 1*time.Millisecond, 1*time.Millisecond)
 
 	incoming := bytes.NewBuffer([]byte{})
-	outgoing := bytes.NewBuffer([]byte{})
+	outgoing := new(m4Buffer)
 
 	conn := &UDPConnection{
 		PacketConn: &fakes.UDPConn{
@@ -138,9 +136,10 @@ func TestServerTransactionFSMInvite(t *testing.T) {
 	req, _, _ := testCreateInvite(t, "sip:127.0.0.99:5060", "udp", "127.0.0.2:5060")
 
 	incoming := bytes.NewBuffer([]byte{})
-	outgoing := bytes.NewBuffer([]byte{})
+	outgoing := new(m4Buffer)
 	t.Run("InviteCancel", func(t *testing.T) {
-		Timer_I = 10 * time.Millisecond
+		timers := DefaultTimers()
+		timers.TimerI = 10 * time.Millisecond
 		conn := &UDPConnection{
 			PacketConn: &fakes.UDPConn{
 				Reader:  incoming,
@@ -148,6 +147,7 @@ func TestServerTransactionFSMInvite(t *testing.T) {
 			},
 		}
 		tx := NewServerTx("123", req, conn, slog.Default())
+		tx.timers = timers
 		err := tx.Init()
 		require.NoError(t, err)
 
@@ -174,7 +174,7 @@ func TestServerTransactionFSMInvite(t *testing.T) {
 
 		require.Eventually(t, func() bool {
 			return compareFunctions(tx.currentFsmState(), tx.inviteStateTerminated) == nil
-		}, 10*Timer_I, Timer_I)
+		}, 10*timers.TimerI, timers.TimerI)
 	})
 }
 
@@ -195,6 +195,11 @@ func TestServerTransactionContext(t *testing.T) {
 	tx := NewServerTx("123", req, nil, slog.Default())
 	ctx := ServerTransactionContext(tx)
 	tx.Terminate()
+	select {
+	case <-ctx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("termination context not canceled")
+	}
 	require.Equal(t, context.Canceled, ctx.Err())
 	require.Equal(t, ErrTransactionTerminated, tx.Err())
 }

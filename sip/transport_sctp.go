@@ -52,6 +52,7 @@ type TransportSCTP struct {
 	tracer          SIPTracer
 	writePolicy     *outboundPolicy
 	active          atomic.Int64
+	onConnClose     func(Connection)
 }
 
 func (t *TransportSCTP) init(par *Parser) {
@@ -283,6 +284,9 @@ func (c *SCTPConnection) WriteMsgContext(ctx context.Context, msg Message) error
 
 func (t *TransportSCTP) readConnection(c *SCTPConnection, handler MessageHandler) {
 	defer func() {
+		if t.onConnClose != nil {
+			t.onConnClose(c)
+		} // RFC 3261 §17.1.4: association loss wakes pending transactions.
 		if err := t.pool.Invalidate(c); err != nil {
 			t.log.Debug("close SCTP association", "error", err)
 		}

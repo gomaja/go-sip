@@ -7,68 +7,33 @@ import (
 	"log/slog"
 	"reflect"
 	"runtime"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
 )
 
-var (
-	// SIP timers are exposed for manipulation but best approach is using SetTimers
-	// where all timers get populated based on
-	// T1: Round-trip time (RTT) estimate, Default 500ms
-	T1,
-	// T2: Maximum retransmission interval for non-INVITE requests and INVITE responses
-	T2,
-	// T4: Maximum duration that a message can remain in the network1
-	T4,
-	// Timer_A controls sender request retransmissions for unreliable transports like UDP. It is incriesed 2x for every failure.
-	Timer_A,
-	// Timer_B (64 * T1) is the maximum amount of time that a sender will wait for an INVITE message to be acknowledged
-	Timer_B,
-	Timer_D,
-	Timer_E,
-	// Timer F is the maximum amount of time that a sender will wait for a non INVITE message to be acknowledged
-	Timer_F,
-	Timer_G,
-	Timer_H,
-	Timer_I,
-	Timer_J,
-	Timer_K,
-	Timer_L,
-	Timer_M time.Duration
-
-	Timer_1xx = 200 * time.Millisecond
-
-	txSeparator = "__"
-
-	TransactionFSMDebug bool
-)
-
-func init() {
-	t1 := 500 * time.Millisecond
-	t2 := 4 * time.Second
-	t4 := 5 * time.Second
-	SetTimers(t1, t2, t4)
+// TimerConfig is copied into each layer and transaction at construction.
+// RFC 3261 Appendix A; RFC 6026 §§7.1–7.2, 8.7.
+type TimerConfig struct {
+	T1, T2, T4                                                       time.Duration
+	TimerA, TimerB, TimerC, TimerD, TimerE, TimerF                   time.Duration
+	TimerG, TimerH, TimerI, TimerJ, TimerK, TimerL, TimerM, Timer1xx time.Duration
 }
 
-func SetTimers(t1, t2, t4 time.Duration) {
-	T1 = t1
-	T2 = t2
-	T4 = t4
-	Timer_A = T1
-	Timer_B = 64 * T1
-	Timer_D = 32 * time.Second
-	Timer_E = T1
-	Timer_F = 64 * T1
-	Timer_G = T1
-	Timer_H = 64 * T1
-	Timer_I = T4
-	Timer_J = 64 * T1
-	Timer_K = T4
-	Timer_L = 64 * T1
-	Timer_M = 64 * T1
+func DefaultTimers() TimerConfig {
+	return NewTimers(500*time.Millisecond, 4*time.Second, 5*time.Second)
 }
+
+func NewTimers(t1, t2, t4 time.Duration) TimerConfig {
+	return TimerConfig{T1: t1, T2: t2, T4: t4, TimerA: t1, TimerB: 64 * t1,
+		TimerC: 181 * time.Second, TimerD: 32 * time.Second, TimerE: t1, TimerF: 64 * t1,
+		TimerG: t1, TimerH: 64 * t1, TimerI: t4, TimerJ: 64 * t1, TimerK: t4,
+		TimerL: 64 * t1, TimerM: 64 * t1, Timer1xx: 200 * time.Millisecond}
+}
+
+const txSeparator = "__" // Dialog identifier separator; transaction matching uses typed keys.
+
+var TransactionFSMDebug bool
 
 var (
 	// Transaction Layer Errors can be detected and handled with different response on caller side
@@ -92,7 +57,7 @@ type Transaction interface {
 	// OnTerminate can be registered to be called when transaction terminates.
 	// It is alternative to tx.Done where you avoid creating more goroutines.
 	// It returns false if transaction already terminated.
-	// NOTE: calling tx methods inside this func can DEADLOCK
+	// Callbacks run outside the transaction state mutex.
 	//
 	// Experimental
 	OnTerminate(f FnTxTerminate) bool
@@ -146,7 +111,19 @@ type ClientTransaction interface {
 }
 
 type baseTx struct {
-	mu sync.Mutex
+	mu           sync.Mutex
+	timers       TimerConfig
+	effects      []func() error
+	callbacks    []func() error
+	initialized  bool
+	ioQueue      chan txIOJob
+	ioSlots      chan struct{}
+	ioReserved   bool
+	awaitWrite   bool
+	controlWrite bool
+	onClosed     func()
+	protocolDone chan struct{}
+	ioFinished   bool
 
 	key    string
 	origin *Request
@@ -156,7 +133,6 @@ type baseTx struct {
 	closed bool
 
 	//State machine control
-	fsmMu    sync.Mutex
 	fsmState fsmContextState
 
 	// fsmResp fsmErr fsmAck fsmCancel are set on spin FSM
@@ -191,45 +167,32 @@ func (tx *baseTx) Done() <-chan struct{} {
 	return tx.done
 }
 
-// OnTerminate is experimental
-// Callback function can not call any fsm related functions as it will cause deadlock like.
-// Err must not be called,instead error is passed
+// OnTerminate registers a callback that may safely inspect the transaction.
 func (tx *baseTx) OnTerminate(f FnTxTerminate) bool {
 	tx.mu.Lock()
-	select {
-	case <-tx.done:
-		tx.mu.Unlock()
-		// Already terminated
-		return false
-	default:
-	}
 	defer tx.mu.Unlock()
-
-	if tx.onTerminate != nil {
-		prev := tx.onTerminate
-		tx.onTerminate = func(key string, err error) {
-			prev(key, err)
-			f(key, err)
-		}
-		return true
+	if tx.closed {
+		return false
 	}
-	tx.onTerminate = f
+	if prev := tx.onTerminate; prev != nil {
+		tx.onTerminate = func(key string, err error) { prev(key, err); f(key, err) }
+	} else {
+		tx.onTerminate = f
+	}
 	return true
 }
 
-// TODO
-// FSM should be moved out commontx to separate struct
 func (tx *baseTx) currentFsmState() fsmContextState {
-	tx.fsmMu.Lock()
-	defer tx.fsmMu.Unlock()
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
 	return tx.fsmState
 }
 
 // Initialises the correct kind of FSM based on request method.
 func (tx *baseTx) initFSM(fsmState fsmContextState) {
-	tx.fsmMu.Lock()
+	tx.mu.Lock()
 	tx.fsmState = fsmState
-	tx.fsmMu.Unlock()
+	tx.mu.Unlock()
 }
 
 func (tx *baseTx) spinFsmUnsafe(in fsmInput) {
@@ -243,80 +206,127 @@ func (tx *baseTx) spinFsmUnsafe(in fsmInput) {
 	}
 }
 
-// Choose the right FSM init function depending on request method.
-func (tx *baseTx) spinFsm(in fsmInput) {
-	tx.fsmMu.Lock()
-	// A stopped AfterFunc may already be waiting for fsmMu. Ignore queued
-	// timer callbacks once teardown has closed the transaction.
-	tx.mu.Lock()
-	closed := tx.closed
-	tx.mu.Unlock()
-	if closed {
-		tx.fsmMu.Unlock()
-		return
+// finishEffects releases the state owner before running callbacks or I/O.
+func (tx *baseTx) releaseEffects() func() error {
+	if tx.ioReserved {
+		<-tx.ioSlots
+		tx.ioReserved = false
 	}
-	tx.spinFsmUnsafe(in)
-	tx.fsmMu.Unlock()
+	tx.controlWrite = false
+	effects := append(tx.effects, tx.callbacks...)
+	tx.effects = nil
+	tx.callbacks = nil
+	tx.mu.Unlock()
+	return func() error {
+		var err error
+		for _, effect := range effects {
+			err = errors.Join(err, effect())
+		}
+		return err
+	}
 }
 
-// spinFsmWithResponse returns the error from this transition before another
-// FSM input can change it.
-func (tx *baseTx) spinFsmWithResponse(in fsmInput, resp *Response) error {
-	tx.fsmMu.Lock()
-	tx.fsmResp = resp
-	tx.spinFsmUnsafe(in)
-	err := tx.fsmErr
-	tx.fsmMu.Unlock()
-	return err
+func (tx *baseTx) finishEffects() error { return tx.releaseEffects()() }
+
+func (tx *baseTx) deferEffect(f func() error) { tx.effects = append(tx.effects, f) }
+
+func (tx *baseTx) spinFsm(in fsmInput) {
+	if !tx.reserveIO() {
+		return
+	}
+	tx.mu.Lock()
+	tx.ioReserved = true
+	tx.awaitWrite = false
+	if !tx.closed {
+		tx.spinFsmUnsafe(in)
+	}
+	_ = tx.finishEffects()
 }
 
 func (tx *baseTx) spinFsmWithRequest(in fsmInput, req *Request) {
-	// TODO do we really need handling ACK and Cancel separate
-	tx.fsmMu.Lock()
-	switch {
-	case req.IsAck(): // ACK for non-2xx response
-		tx.fsmAck = req
-	case req.IsCancel():
-		tx.fsmCancel = req
+	if !tx.reserveIO() {
+		return
 	}
-	tx.spinFsmUnsafe(in)
-	tx.fsmMu.Unlock()
+	tx.mu.Lock()
+	tx.ioReserved = true
+	tx.awaitWrite = false
+	if !tx.closed {
+		switch {
+		case req.IsAck():
+			tx.fsmAck = req
+		case req.IsCancel():
+			tx.fsmCancel = req
+		}
+		tx.spinFsmUnsafe(in)
+	}
+	_ = tx.finishEffects()
 }
 
 func (tx *baseTx) spinFsmWithError(in fsmInput, err error) {
-	tx.fsmMu.Lock()
-	tx.fsmErr = err
-	tx.spinFsmUnsafe(in)
-	tx.fsmMu.Unlock()
+	tx.mu.Lock()
+	if !tx.closed {
+		if in != client_input_timer_b {
+			tx.fsmErr = err
+		}
+		tx.spinFsmUnsafe(in)
+	}
+	_ = tx.finishEffects()
 }
 
-func (tx *baseTx) Err() error {
-	tx.fsmMu.Lock()
-	err := tx.fsmErr
-	tx.fsmMu.Unlock()
-	return err
-}
+func (tx *baseTx) Err() error { tx.mu.Lock(); defer tx.mu.Unlock(); return tx.fsmErr }
 
 type FnTxTerminate func(key string, err error)
 type FnTxCancel func(r *Request)
 type FnTxResponse func(r *Response)
 
+// ClientTxKey matches RFC 3261 §17.1.3 without delimiter collisions.
+type ClientTxKey struct {
+	Branch string
+	Method RequestMethod
+}
+
+func (k ClientTxKey) String() string { return fmt.Sprintf("%q/%s", k.Branch, k.Method) }
+
+// ServerTxKey matches RFC 3261 §17.2.3, including sent-by.
+type ServerTxKey struct {
+	Branch, Host string
+	Port         int
+	Method       RequestMethod
+}
+
+func (k ServerTxKey) String() string {
+	return fmt.Sprintf("%q/%q/%d/%s", k.Branch, k.Host, k.Port, k.Method)
+}
+
+// validateTransactionMethod implements RFC 3261 §8.1.1.5 before lookup.
+func validateTransactionMethod(msg Message) error {
+	if req, ok := msg.(*Request); ok {
+		if req.CSeq() == nil || req.Method != req.CSeq().MethodName {
+			return fmt.Errorf("Request-Line method and CSeq method disagree")
+		}
+	}
+	return nil
+}
+
 // ServerTxKeyMake creates server key for matching retransmitting requests - RFC 3261 17.2.3.
-func ServerTxKeyMake(msg Message) (string, error) {
+func ServerTxKeyMake(msg Message) (ServerTxKey, error) {
 	return makeServerTxKey(msg, "")
 }
 
 // MakeServerTxKey creates server key for matching retransmitting requests - RFC 3261 17.2.3.
 // https://datatracker.ietf.org/doc/html/rfc3261#section-17.2.3
-func makeServerTxKey(msg Message, asMethod RequestMethod) (string, error) {
+func makeServerTxKey(msg Message, asMethod RequestMethod) (ServerTxKey, error) {
+	if err := validateTransactionMethod(msg); err != nil {
+		return ServerTxKey{}, err
+	}
 	firstViaHop := msg.Via()
 	if firstViaHop == nil {
-		return "", fmt.Errorf("'Via' header not found or empty in message '%s'", messageShortString(msg))
+		return ServerTxKey{}, fmt.Errorf("'Via' header not found or empty in message '%s'", messageShortString(msg))
 	}
 
 	cseq := msg.CSeq()
 	if cseq == nil {
-		return "", fmt.Errorf("'CSeq' header not found in message '%s'", messageShortString(msg))
+		return ServerTxKey{}, fmt.Errorf("'CSeq' header not found in message '%s'", messageShortString(msg))
 	}
 	method := cseq.MethodName
 	if method == ACK {
@@ -332,38 +342,30 @@ func makeServerTxKey(msg Message, asMethod RequestMethod) (string, error) {
 	branch, ok := firstViaHop.Params.Get("branch")
 	if !ok || !strings.HasPrefix(branch, RFC3261BranchMagicCookie) ||
 		len(branch) == len(RFC3261BranchMagicCookie) {
-		return "", fmt.Errorf("missing or invalid RFC 3261 Via branch")
+		return ServerTxKey{}, fmt.Errorf("missing or invalid RFC 3261 Via branch")
 	}
 
 	port := firstViaHop.Port
 	if port <= 0 {
 		port = DefaultPort(firstViaHop.Transport)
 	}
-	var builder strings.Builder
-	builder.WriteString(branch)
-	builder.WriteString(txSeparator)
-	builder.WriteString(firstViaHop.Host)
-	builder.WriteString(txSeparator)
-	builder.WriteString(strconv.Itoa(port))
-	builder.WriteString(txSeparator)
-	builder.WriteString(string(method))
-	return builder.String(), nil
+	return ServerTxKey{Branch: branch, Host: strings.ToLower(firstViaHop.Host), Port: port, Method: method}, nil
 }
 
 // ClientTxKeyMake creates client key for matching responses - RFC 3261 17.1.3.
-func ClientTxKeyMake(msg Message) (string, error) {
+func ClientTxKeyMake(msg Message) (ClientTxKey, error) {
 	return makeClientTxKey(msg, "")
 }
 
-func makeClientTxKey(msg Message, asMethod RequestMethod) (string, error) {
+func makeClientTxKey(msg Message, asMethod RequestMethod) (ClientTxKey, error) {
+	if err := validateTransactionMethod(msg); err != nil {
+		return ClientTxKey{}, err
+	}
 	cseq := msg.CSeq()
 	if cseq == nil {
-		return "", fmt.Errorf("'CSeq' header not found in message '%s'", messageShortString(msg))
+		return ClientTxKey{}, fmt.Errorf("'CSeq' header not found in message '%s'", messageShortString(msg))
 	}
 	method := cseq.MethodName
-	if method == ACK {
-		method = INVITE
-	}
 
 	if asMethod != "" {
 		method = asMethod
@@ -371,51 +373,46 @@ func makeClientTxKey(msg Message, asMethod RequestMethod) (string, error) {
 
 	firstViaHop := msg.Via()
 	if firstViaHop == nil {
-		return "", fmt.Errorf("'Via' header not found or empty in message '%s'", messageShortString(msg))
+		return ClientTxKey{}, fmt.Errorf("'Via' header not found or empty in message '%s'", messageShortString(msg))
 	}
 
 	branch, ok := firstViaHop.Params.Get("branch")
 	if !ok || len(branch) == 0 ||
 		!strings.HasPrefix(branch, RFC3261BranchMagicCookie) ||
 		len(strings.TrimPrefix(branch, RFC3261BranchMagicCookie)) == 0 {
-		return "", fmt.Errorf("'branch' not found or empty in 'Via' header of message '%s'", messageShortString(msg))
+		return ClientTxKey{}, fmt.Errorf("'branch' not found or empty in 'Via' header of message '%s'", messageShortString(msg))
 	}
 
-	var builder strings.Builder
-	builder.Grow(len(branch) + len(method) + len(txSeparator))
-	builder.WriteString(branch)
-	builder.WriteString(txSeparator)
-	builder.WriteString(string(method))
-	return builder.String(), nil
+	return ClientTxKey{Branch: branch, Method: method}, nil
 }
 
-type transactionStore[T Transaction] struct {
-	items map[string]T
+type transactionStore[K comparable, T Transaction] struct {
+	items map[K]T
 	mu    sync.RWMutex
 }
 
-func newTransactionStore[T Transaction]() *transactionStore[T] {
-	return &transactionStore[T]{
-		items: make(map[string]T),
+func newTransactionStore[K comparable, T Transaction]() *transactionStore[K, T] {
+	return &transactionStore[K, T]{
+		items: make(map[K]T),
 	}
 }
 
-func (store *transactionStore[T]) lock() {
+func (store *transactionStore[K, T]) lock() {
 	store.mu.Lock()
 }
 
-func (store *transactionStore[T]) unlock() {
+func (store *transactionStore[K, T]) unlock() {
 	store.mu.Unlock()
 }
 
-func (store *transactionStore[T]) get(key string) (T, bool) {
+func (store *transactionStore[K, T]) get(key K) (T, bool) {
 	store.mu.RLock()
 	defer store.mu.RUnlock()
 	tx, ok := store.items[key]
 	return tx, ok
 }
 
-func (store *transactionStore[T]) drop(key string) bool {
+func (store *transactionStore[K, T]) drop(key K) bool {
 	store.mu.Lock()
 	defer store.mu.Unlock()
 	_, exists := store.items[key]
@@ -423,12 +420,123 @@ func (store *transactionStore[T]) drop(key string) bool {
 	return exists
 }
 
-func (store *transactionStore[T]) terminateAll() {
+func (store *transactionStore[K, T]) terminateAll() {
 	store.mu.RLock()
-	defer store.mu.RUnlock()
+	items := make([]T, 0, len(store.items))
 	for _, tx := range store.items {
-		store.mu.RUnlock()
-		tx.Terminate() // Calls on terminate to be deleted from store. It is deadlock if called inside loop
-		store.mu.RLock()
+		items = append(items, tx)
+	}
+	store.mu.RUnlock()
+	for _, tx := range items {
+		tx.Terminate()
+	}
+}
+
+func stopTxTimer(timer **time.Timer) {
+	if *timer != nil {
+		(*timer).Stop()
+		*timer = nil
+	}
+}
+
+type txIOJob struct {
+	message  Message
+	onError  func(error)
+	result   chan error
+	usesSlot bool
+	cleanup  func()
+}
+
+func (tx *baseTx) initIO() {
+	tx.protocolDone = make(chan struct{})
+	tx.ioQueue = make(chan txIOJob, 66)
+	tx.ioSlots = make(chan struct{}, 64)
+	go tx.runIO()
+}
+
+func (tx *baseTx) reserveIO() bool {
+	select {
+	case tx.ioSlots <- struct{}{}:
+		return true
+	case <-tx.protocolDone:
+		return false
+	}
+}
+
+// Writes are published in FSM order under mu; the sole worker never owns mu
+// while calling the transport. Cleanup has a reserved queue slot after writes.
+func (tx *baseTx) deferWrite(msg Message, onError func(error)) {
+	control := tx.controlWrite
+	tx.controlWrite = false
+	if !tx.ioReserved && !control {
+		select {
+		case tx.ioSlots <- struct{}{}:
+			tx.ioReserved = true
+		default:
+			panic("transaction I/O capacity invariant")
+		}
+	}
+	tx.ioReserved = false
+	result := make(chan error, 1)
+	job := txIOJob{message: msg, onError: onError, result: result, usesSlot: !control}
+	select {
+	case tx.ioQueue <- job:
+	default:
+		panic("transaction I/O queue invariant")
+	}
+	if tx.awaitWrite {
+		tx.deferEffect(func() error { return <-result })
+	}
+}
+
+func (tx *baseTx) runIO() {
+	for job := range tx.ioQueue {
+		if job.cleanup != nil {
+			job.cleanup()
+			return
+		}
+		_, err := job.message.Marshal()
+		if err == nil {
+			if cause := tx.conn.WriteMsg(job.message); cause != nil {
+				err = wrapTransportError(cause)
+			}
+		}
+		if job.usesSlot {
+			<-tx.ioSlots
+		}
+		if err != nil {
+			tx.mu.Lock()
+			if tx.closed && !tx.ioFinished {
+				tx.fsmErr = err
+			}
+			tx.mu.Unlock()
+			job.onError(err)
+		}
+		job.result <- err
+	}
+}
+
+// deferCleanup queues reference release after all committed transmissions.
+func (tx *baseTx) deferCleanup(after func()) {
+	onClosed := tx.onClosed
+	tx.onClosed = nil
+	if onClosed != nil {
+		tx.deferEffect(func() error { onClosed(); return nil })
+	}
+	cleanup := func() {
+		if tx.conn != nil {
+			if _, err := tx.conn.TryClose(); err != nil {
+				tx.log.Debug("Release transaction connection", "error", err)
+			}
+		}
+		tx.mu.Lock()
+		tx.ioFinished = true
+		tx.mu.Unlock()
+		after()
+	}
+	select {
+	case tx.ioQueue <- txIOJob{cleanup: cleanup}:
+	default:
+		panic("transaction cleanup capacity invariant")
 	}
 }

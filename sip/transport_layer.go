@@ -566,12 +566,12 @@ func (l *TransportLayer) ClientRequestConnection(ctx context.Context, req *Reque
 	}
 	candidates, err := resolver.Resolve(ctx, ResolveTarget{Host: host, Transport: discoveryTransport, Port: port, ExplicitPort: explicit, Secure: secure})
 	if err != nil {
-		return nil, err
+		return nil, wrapTransportError(err)
 	}
 	var failures error
 	for _, candidate := range candidates {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return nil, wrapTransportError(err)
 		}
 		network = NetworkToUpper(candidate.Transport)
 		if secure && network != "TLS" && network != "WSS" {
@@ -604,7 +604,7 @@ func (l *TransportLayer) ClientRequestConnection(ctx context.Context, req *Reque
 		if c == nil {
 			c, err = transport.CreateConnection(ctx, req.Laddr, remote, l.handleMessage)
 			if err != nil {
-				failures = errors.Join(failures, err)
+				failures = errors.Join(failures, wrapTransportError(err))
 				continue
 			}
 		}

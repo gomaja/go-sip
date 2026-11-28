@@ -11,63 +11,74 @@ type ServerTx struct {
 	baseTx
 	acks chan *Request
 	// cancels chan *Request
-	onCancel     func(r *Request)
-	timer_g      *time.Timer
-	timer_g_time time.Duration
-	timer_h      *time.Timer
-	timer_i      *time.Timer
-	timer_i_time time.Duration
-	timer_j      *time.Timer
-	timer_j_time time.Duration
-	timer_1xx    *time.Timer
-	timer_l      *time.Timer
-	reliable     bool
+	onCancel                  func(r *Request)
+	timer_g                   *time.Timer
+	timer_g_time              time.Duration
+	timer_h                   *time.Timer
+	timer_i                   *time.Timer
+	timer_i_time              time.Duration
+	timer_j                   *time.Timer
+	timer_j_time              time.Duration
+	timer_1xx                 *time.Timer
+	timer_l                   *time.Timer
+	reliable                  bool
+	allowNonInviteProvisional bool
+	finalResponse             bool
+	accepted                  bool
+	acceptedResponses         map[string]*Response
+	lastResponse              *Response
+	created                   time.Time
 }
 
-func NewServerTx(key string, origin *Request, conn Connection, logger *slog.Logger) *ServerTx {
+func NewServerTx(key string, origin *Request, conn Connection, logger *slog.Logger, timers ...TimerConfig) *ServerTx {
 	tx := new(ServerTx)
 	tx.key = key
 	tx.conn = conn
 
 	// about ~10 retransmits
-	tx.acks = make(chan *Request)
+	tx.acks = make(chan *Request, 64)
+	tx.timers = DefaultTimers()
+	if len(timers) > 0 {
+		tx.timers = timers[0]
+	}
+	tx.created = time.Now()
 	// tx.cancels = make(chan *Request)
 	tx.done = make(chan struct{})
+	tx.initIO()
 	tx.log = logger
 	tx.origin = origin // NOTE: user may do some changes on this request which creates RACE
 	tx.reliable = IsReliable(origin.Transport())
+	if !tx.reliable {
+		tx.timer_g_time = tx.timers.TimerG
+		tx.timer_i_time = tx.timers.TimerI
+		tx.timer_j_time = tx.timers.TimerJ
+	}
+	tx.initFSM()
 	return tx
 }
 
 func (tx *ServerTx) Init() error {
-	tx.initFSM()
-
 	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	if tx.closed {
+		return ErrTransactionTerminated
+	}
+	if tx.initialized {
+		return nil
+	}
+	tx.initialized = true
 	if !tx.reliable {
-		tx.timer_g_time = Timer_G
-		tx.timer_i_time = Timer_I
-		tx.timer_j_time = Timer_J
+		tx.timer_g_time = tx.timers.TimerG
+		tx.timer_i_time = tx.timers.TimerI
+		tx.timer_j_time = tx.timers.TimerJ
 	}
-	tx.mu.Unlock()
-
-	// RFC 3261 - 17.2.1
-	if tx.Origin().IsInvite() {
-		tx.mu.Lock()
-		tx.timer_1xx = time.AfterFunc(Timer_1xx, func() {
-			trying := NewResponseFromRequest(
-				tx.Origin(),
-				100,
-				"Trying",
-				nil,
-			)
-			// tx.Log().Trace("timer_1xx fired")
-			if err := tx.Respond(trying); err != nil {
-				tx.log.Error("send '100 Trying' response failed", "error", err, "tx", tx.Key())
-			}
-		})
-		tx.mu.Unlock()
+	if !tx.finalResponse && tx.lastResponse == nil {
+		delay := tx.timers.Timer1xx
+		if !tx.origin.IsInvite() {
+			delay = nonInviteTryingDelay(tx.timers)
+		}
+		tx.timer_1xx = time.AfterFunc(delay, tx.autoTrying)
 	}
-	tx.log.Debug("Server transaction initialized", "tx", tx.Key())
 	return nil
 }
 
@@ -79,13 +90,6 @@ func (tx *ServerTx) Connection() Connection {
 // NOTE: it could block while passing request to client,
 // therefore running in separate goroutine is needed
 func (tx *ServerTx) Receive(req *Request) error {
-	tx.mu.Lock()
-	if tx.timer_1xx != nil {
-		tx.timer_1xx.Stop()
-		tx.timer_1xx = nil
-	}
-	tx.mu.Unlock()
-
 	var input fsmInput
 	switch {
 	case req.Method == tx.origin.Method:
@@ -103,17 +107,40 @@ func (tx *ServerTx) Receive(req *Request) error {
 }
 
 func (tx *ServerTx) Respond(res *Response) error {
-	if res.IsCancel() {
-		return tx.conn.WriteMsg(res)
-	}
-
 	tx.mu.Lock()
-	if tx.timer_1xx != nil {
-		tx.timer_1xx.Stop()
-		tx.timer_1xx = nil
-	}
+	closed := tx.closed
 	tx.mu.Unlock()
-
+	if closed {
+		return ErrTransactionTerminated
+	}
+	if err := res.Validate(); err != nil {
+		return err
+	}
+	// RFC 4320 §§4.1–4.2: no non-INVITE 408 or provisional except 100.
+	if !tx.origin.IsInvite() {
+		if res.StatusCode == 408 {
+			return fmt.Errorf("RFC 4320 §4.2 forbids non-INVITE 408")
+		}
+		if res.StatusCode == 100 && !tx.reliable && !tx.allowNonInviteProvisional && time.Since(tx.created) < nonInviteTryingDelay(tx.timers) {
+			return fmt.Errorf("RFC 4320 §4.1 forbids early non-INVITE Trying on unreliable transport")
+		}
+		if res.IsProvisional() && res.StatusCode != 100 && !tx.allowNonInviteProvisional {
+			return fmt.Errorf("RFC 4320 §4.1 forbids non-INVITE provisional %d", res.StatusCode)
+		}
+	}
+	if !tx.reserveIO() {
+		return ErrTransactionTerminated
+	}
+	tx.mu.Lock()
+	tx.ioReserved = true
+	tx.awaitWrite = true
+	if tx.closed {
+		<-tx.ioSlots
+		tx.ioReserved = false
+		tx.mu.Unlock()
+		return ErrTransactionTerminated
+	}
+	stopTxTimer(&tx.timer_1xx)
 	var input fsmInput
 	switch {
 	case res.IsProvisional():
@@ -123,9 +150,9 @@ func (tx *ServerTx) Respond(res *Response) error {
 	default:
 		input = server_input_user_300_plus
 	}
-	// Return the transition's result; Timer J may terminate the transaction
-	// as soon as the FSM lock is released.
-	return tx.spinFsmWithResponse(input, res)
+	tx.fsmResp = res
+	tx.spinFsmUnsafe(input)
+	return tx.finishEffects()
 }
 
 // Acks makes channel for sending acks. Channel is created on demand
@@ -135,75 +162,34 @@ func (tx *ServerTx) Acks() <-chan *Request {
 
 func (tx *ServerTx) ackSend(r *Request) {
 	select {
-	case <-tx.done:
-		callID := ""
-		if h := r.CallID(); h != nil {
-			callID = h.Value()
-		}
-		tx.log.Debug("ACK missed", "callid", callID, "tx", tx.Key())
 	case tx.acks <- r:
-	}
-}
-
-func (tx *ServerTx) ackSendAsync(r *Request) {
-	select {
-	case tx.acks <- r:
-		return
 	default:
 	}
-
-	// Go routines should be cheap and it will prevent blocking
-	go tx.ackSend(r)
 }
 
 func (tx *ServerTx) Terminate() {
-	tx.log.Debug("Server transaction terminating", "tx", tx.Key())
-	if tx.delete(ErrTransactionTerminated) {
-		// TODO: remove this double locking
-		tx.fsmMu.Lock()
-		tx.fsmErr = ErrTransactionTerminated
-		tx.fsmMu.Unlock()
-	}
+	tx.mu.Lock()
+	tx.delete(ErrTransactionTerminated)
+	_ = tx.finishEffects()
 }
 
-// TerminateGracefully leaves finalized unreliable transactions alive for their
-// retransmission timers while allowing the caller to return.
+// TerminateGracefully abandons unfinished handlers while preserving final response
+// absorption on every transport (RFC 6026 §7.1).
 func (tx *ServerTx) TerminateGracefully() {
-	if tx.reliable {
-		// reliable transports have no retransmission, so it is better just to terminate
-		tx.Terminate()
-		return
+	tx.mu.Lock()
+	if !tx.finalResponse {
+		tx.delete(ErrTransactionTerminated)
 	}
-
-	// Check did we receive final response
-	tx.fsmMu.Lock()
-	finalized := tx.fsmResp != nil && !tx.fsmResp.IsProvisional()
-	tx.fsmMu.Unlock()
-	if !finalized {
-		tx.Terminate()
-		return
-	}
-	tx.log.Debug("Server transaction retained for timer termination")
+	_ = tx.finishEffects()
 }
 
-// OnCancel is experimental
-// It is racy thing if not registered after transaction creation
 func (tx *ServerTx) OnCancel(f FnTxCancel) bool {
 	tx.mu.Lock()
-	if tx.closed {
-		tx.mu.Unlock()
+	defer tx.mu.Unlock()
+	if tx.closed || errors.Is(tx.fsmErr, ErrTransactionCanceled) {
 		return false
 	}
 	tx.registerOnCancel(f)
-	tx.mu.Unlock()
-
-	// Check is transaction already canceled
-	// Problem is that transaction is marked canceled but not terminated yet
-	// TODO move this check under single lock after removing this double locks
-	if errors.Is(tx.Err(), ErrTransactionCanceled) {
-		return false
-	}
-
 	return true
 }
 
@@ -228,58 +214,106 @@ func (tx *ServerTx) initFSM() {
 	}
 }
 
+// delete is called only by the state owner.
 func (tx *ServerTx) delete(err error) bool {
-	tx.mu.Lock()
 	if tx.closed {
-		tx.mu.Unlock()
 		return false
 	}
 	tx.closed = true
-	close(tx.done)
+	close(tx.protocolDone)
+	tx.fsmErr = err
+	for _, p := range []**time.Timer{&tx.timer_g, &tx.timer_h, &tx.timer_i, &tx.timer_j, &tx.timer_l, &tx.timer_1xx} {
+		stopTxTimer(p)
+	}
+	callback := tx.onTerminate
+	tx.onTerminate = nil
+	tx.deferCleanup(func() {
+		close(tx.done)
+		if callback != nil {
+			callback(tx.key, tx.Err())
+		}
+	})
+	return true
+}
 
-	if tx.timer_i != nil {
-		tx.timer_i.Stop()
-		tx.timer_i = nil
-	}
-	if tx.timer_g != nil {
-		tx.timer_g.Stop()
-		tx.timer_g = nil
-	}
-	// tx.Log().Debug("transaction done")
-	if tx.timer_h != nil {
-		tx.timer_h.Stop()
-		tx.timer_h = nil
-	}
-	if tx.timer_j != nil {
-		tx.timer_j.Stop()
-		tx.timer_j = nil
-	}
-	if tx.timer_1xx != nil {
-		tx.timer_1xx.Stop()
-		tx.timer_1xx = nil
-	}
-
-	// RFC 6026 §7.1: Timer L belongs to the Accepted state only.
-	if tx.timer_l != nil {
-		tx.timer_l.Stop()
-		tx.timer_l = nil
-	}
-
-	key := tx.key
-	onterm := tx.onTerminate
-	tx.mu.Unlock()
-
-	tx.log.Debug("Server transaction destroyed", "tx", key)
-	if onterm != nil {
-		onterm(key, err)
-	}
-
-	// Release the connection reference taken at creation, same as ClientTx.delete.
-	// nil-checked because some tests construct a tx with a nil conn.
-	if tx.conn != nil {
-		if _, err := tx.conn.TryClose(); err != nil {
-			tx.log.Info("Closing connection returned error", "error", err, "tx", key)
+// receiveAck atomically chooses transaction consumption or TU delivery.
+func (tx *ServerTx) receiveAck(req *Request) bool {
+	tx.mu.Lock()
+	consumed := true
+	if !tx.closed {
+		if tx.accepted {
+			consumed = !tx.matchesAcceptedAckUnsafe(req)
+		} else {
+			tx.fsmAck = req
+			tx.spinFsmUnsafe(server_input_ack)
 		}
 	}
-	return true
+	_ = tx.finishEffects()
+	return consumed
+}
+
+func (tx *ServerTx) matchesAcceptedAckUnsafe(req *Request) bool {
+	if !tx.accepted || tx.closed {
+		return false
+	}
+	for _, res := range tx.acceptedResponses {
+		if sameAckDialog(req, res) {
+			return true
+		}
+	}
+	return false
+}
+
+// nonInviteTryingDelay is when Timer E is first reset to T2 (RFC 4320 §4.1).
+func nonInviteTryingDelay(t TimerConfig) time.Duration {
+	if t.TimerE <= 0 || t.T2 <= 0 {
+		return 0
+	}
+	if t.TimerE >= t.T2 {
+		return t.TimerE
+	}
+	interval, delay := t.TimerE, time.Duration(0)
+	for interval < t.T2 {
+		delay += interval
+		if interval >= t.T2-interval {
+			break
+		}
+		interval *= 2
+	}
+	return delay
+}
+
+func (tx *ServerTx) autoTrying() {
+	if !tx.reserveIO() {
+		return
+	}
+	tx.mu.Lock()
+	tx.ioReserved = true
+	tx.awaitWrite = false
+	if !tx.closed && tx.lastResponse == nil {
+		tx.fsmResp = NewResponseFromRequest(tx.origin, 100, "Trying", nil)
+		tx.spinFsmUnsafe(server_input_user_1xx)
+	}
+	_ = tx.finishEffects()
+}
+
+// claimCancel makes matching and target state changes atomic before network I/O.
+func (tx *ServerTx) claimCancel(req *Request) (func() error, bool, string) {
+	tx.mu.Lock()
+	if tx.closed {
+		tx.mu.Unlock()
+		return nil, false, ""
+	}
+	tx.awaitWrite = false
+	tx.controlWrite = true // Dedicated capacity for the single target CANCEL transition.
+	tx.fsmCancel = req
+	tx.spinFsmUnsafe(server_input_cancel)
+	tag := ""
+	if tx.lastResponse != nil && tx.lastResponse.To() != nil {
+		tag, _ = tx.lastResponse.To().Params.Get("tag")
+	}
+	for i, callback := range tx.callbacks {
+		tx.callbacks[i] = func() error { go func() { _ = callback() }(); return nil }
+	}
+	return tx.releaseEffects(), true, tag
 }

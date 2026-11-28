@@ -9,6 +9,7 @@ import (
 
 type UserAgent struct {
 	name        string
+	timers      *sip.TimerConfig
 	hostname    string
 	dnsResolver *net.Resolver
 	tlsConfig   *tls.Config
@@ -22,6 +23,11 @@ type UserAgent struct {
 }
 
 type UserAgentOption func(s *UserAgent) error
+
+// WithUserAgentTimers copies timers for this UA's transactions and dialogs.
+func WithUserAgentTimers(timers sip.TimerConfig) UserAgentOption {
+	return func(ua *UserAgent) error { ua.timers = &timers; return nil }
+}
 
 // WithUserAgent changes user agent name
 // Default: go-sip
@@ -114,6 +120,9 @@ func NewUA(options ...UserAgentOption) (*UserAgent, error) {
 	}
 
 	ua.tp = sip.NewTransportLayer(ua.dnsResolver, ua.parser, ua.tlsConfig, ua.tpOptions...)
+	if ua.timers != nil {
+		ua.txOptions = append(ua.txOptions, sip.WithTransactionTimers(*ua.timers))
+	}
 	ua.tx = sip.NewTransactionLayer(ua.tp, ua.txOptions...)
 	return ua, nil
 }
@@ -141,3 +150,6 @@ func (ua *UserAgent) TransportLayer() *sip.TransportLayer {
 func (ua *UserAgent) TransactionLayer() *sip.TransactionLayer {
 	return ua.tx
 }
+
+// Timers returns a value copy of the UA configuration.
+func (ua *UserAgent) Timers() sip.TimerConfig { return ua.tx.Timers() }
