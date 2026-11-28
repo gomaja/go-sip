@@ -66,10 +66,11 @@ func DefaultPort(transport string) int {
 }
 
 type Addr struct {
-	IP       net.IP // Must be in IP format
-	Port     int
-	Hostname string // Original hostname before resolved to IP
-	Zone     string
+	IP         net.IP // Must be in IP format
+	Port       int
+	Hostname   string // Original hostname before resolved to IP
+	poolDomain string
+	Zone       string
 }
 
 func (a *Addr) String() string {
@@ -77,10 +78,16 @@ func (a *Addr) String() string {
 		return net.JoinHostPort(a.Hostname, strconv.Itoa(a.Port))
 	}
 
-	return net.JoinHostPort(a.IP.String(), strconv.Itoa(a.Port))
+	host := a.IP.String()
+	if a.Zone != "" {
+		host += "%" + a.Zone
+	}
+	return net.JoinHostPort(host, strconv.Itoa(a.Port))
 }
 
 func (a *Addr) Copy(d *Addr) {
+	d.Zone = a.Zone
+	d.poolDomain = a.poolDomain
 	d.Hostname = a.Hostname
 	d.Port = a.Port
 	if a.IP != nil {
@@ -108,4 +115,12 @@ func ParseAddr(addr string) (host string, port int, err error) {
 
 	port, err = strconv.Atoi(pstr)
 	return host, port, err
+}
+
+func (a Addr) poolKey() string {
+	key := a.String()
+	if a.poolDomain != "" {
+		key += "|" + a.poolDomain
+	}
+	return key
 }

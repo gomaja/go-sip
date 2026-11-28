@@ -9,32 +9,29 @@ import (
 	"strconv"
 	"sync"
 	"time"
+
+	"github.com/gobwas/ws"
 )
 
 // TransportWSS implements the secure WebSocket transport.
 type TransportWSS struct {
 	*TransportWS
+	authenticated bool
 }
 
 func (t *TransportWSS) init(par *Parser, dialTLSConf *tls.Config) {
 	// Set before TransportWS.init, which otherwise defaults this to the ws:// scheme.
 	if t.DialURI == nil {
-		t.DialURI = func(addr string) string { return "wss://" + addr }
+		t.DialURI = func(addr string) string { return "wss://" + addr + t.HandshakePath }
 	}
 	t.TransportWS.init(par)
 	t.transport = "WSS"
 	t.dialer.TLSConfig = dialTLSConf
 
 	t.dialer.TLSClient = func(conn net.Conn, hostname string) net.Conn {
-		// This is just extracted from tls dialer code
-		config := dialTLSConf
-
-		if config.ServerName == "" {
-			config = config.Clone()
-			config.ServerName = hostname
-		}
-		return tls.Client(conn, config)
+		return tls.Client(conn, SIPTLSConfig(dialTLSConf, hostname))
 	}
+	t.authenticated = dialTLSConf == nil || !dialTLSConf.InsecureSkipVerify || dialTLSConf.VerifyConnection != nil
 
 	if t.log == nil {
 		t.log = DefaultLogger()
@@ -48,6 +45,12 @@ func (t *TransportWSS) String() string {
 // CreateConnection creates WSS connection for TCP transport
 // TODO Make this consisten with TCP
 func (t *TransportWSS) CreateConnection(ctx context.Context, laddr Addr, raddr Addr, handler MessageHandler) (Connection, error) {
+	if t.HandshakeTimeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, t.HandshakeTimeout)
+		defer cancel()
+	}
+	raddr.poolDomain = raddr.Hostname
 	log := t.log
 
 	// Must have IP resolved
@@ -55,7 +58,17 @@ func (t *TransportWSS) CreateConnection(ctx context.Context, laddr Addr, raddr A
 		return nil, fmt.Errorf("remote address IP not resolved")
 	}
 
-	conn, err := t.pool.addSingleflight(raddr, laddr, t.connectionReuse, false, func() (Connection, error) {
+	conn, err := t.pool.addSingleflightContext(ctx, raddr, laddr, t.connectionReuse, false, func() (Connection, error) {
+		release, ok := t.reserve()
+		if !ok {
+			return nil, ErrStreamAdmission
+		}
+		owned := false
+		defer func() {
+			if !owned {
+				release()
+			}
+		}()
 		// We need to distict IPAddr vs address with hostname
 		// Hostname must be passed for TLS if provided due to certificates check
 		hostname := raddr.Hostname
@@ -70,12 +83,14 @@ func (t *TransportWSS) CreateConnection(ctx context.Context, laddr Addr, raddr A
 			tladdr = &net.TCPAddr{
 				IP:   laddr.IP,
 				Port: laddr.Port,
+				Zone: laddr.Zone,
 			}
 		}
 
 		traddr := &net.TCPAddr{
 			IP:   raddr.IP,
 			Port: raddr.Port,
+			Zone: raddr.Zone,
 		}
 
 		// Make sure we have port set
@@ -83,12 +98,19 @@ func (t *TransportWSS) CreateConnection(ctx context.Context, laddr Addr, raddr A
 			traddr.Port = 443
 		}
 
-		netDialer := &net.Dialer{
-			LocalAddr: tladdr,
+		netDialer := &net.Dialer{}
+		if t.BaseDialer != nil {
+			*netDialer = *t.BaseDialer
+		}
+		if tladdr != nil {
+			netDialer.LocalAddr = tladdr
 		}
 
 		log.Debug("Dialing new connection", "raddr", traddr.String())
-		dialer := t.DialerCreate(tladdr)
+		dialer := t.DialerCreate(optionalTCPAddr(tladdr))
+		if len(dialer.Protocols) == 0 {
+			dialer.Protocols = WebSocketProtocols
+		}
 		dial := dialer.NetDial
 		if dial == nil {
 			dial = netDialer.DialContext
@@ -142,9 +164,16 @@ func (t *TransportWSS) CreateConnection(ctx context.Context, laddr Addr, raddr A
 			}
 		}
 
-		_, _, err = dialer.Upgrade(tlsConn, u)
+		br, hs, err := dialer.Upgrade(tlsConn, u)
 		if err != nil {
 			return nil, fmt.Errorf("failed to upgrade: %w", err)
+		}
+
+		if hs.Protocol != "sip" {
+			if br != nil {
+				ws.PutReader(br)
+			}
+			return nil, fmt.Errorf("WSS peer did not negotiate sip subprotocol")
 		}
 
 		if _, ok := ctx.Deadline(); ok {
@@ -159,7 +188,8 @@ func (t *TransportWSS) CreateConnection(ctx context.Context, laddr Addr, raddr A
 			return nil, cause
 		}
 		setupComplete = true
-		c := t.newConnection(tlsConn, 2+TransportIdleConnection, true)
+		owned = true
+		c := t.newConnection(&admittedConn{Conn: wrapWSBuffered(wrapSIPTLS(tlsConn, hostname, t.authenticated), br), release: release}, 2+TransportIdleConnection, true)
 		go t.readConnection(c, c.LocalAddr().String(), c.RemoteAddr().String(), handler)
 		return c, nil
 	})

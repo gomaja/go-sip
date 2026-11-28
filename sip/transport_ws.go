@@ -1,6 +1,7 @@
 package sip
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
@@ -9,8 +10,11 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
+	"strconv"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gobwas/ws"
 	"github.com/gobwas/ws/wsutil"
@@ -24,20 +28,40 @@ var (
 
 // TransportWS implements the WebSocket transport.
 type TransportWS struct {
-	parser     *Parser
-	log        *slog.Logger
-	transport  string
-	readFilter TransportReadFilter
-	tracer     SIPTracer
+	parser      *Parser
+	log         *slog.Logger
+	transport   string
+	readFilter  TransportReadFilter
+	tracer      SIPTracer
+	writePolicy *outboundPolicy
+	// BaseDialer is copied for every outbound TCP connection.
+	BaseDialer *net.Dialer
+	// RFC 3261 §26.1.5: zero initializes to 10-second handshake/message budgets
+	// and a 1024-connection admission limit; negative values disable time/connection limits.
+	HandshakeTimeout time.Duration
+	HeaderTimeout    time.Duration
+	MaxConnections   int
+	// MaxMessageSize caps aggregate fragmented payloads (RFC 7118 §4.2).
+	MaxMessageSize int
+	// HandshakePath restricts inbound HTTP paths and sets the default outbound path.
+	HandshakePath string
+	// PingInterval enables RFC 6455 §5.5.2 pings; PongTimeout defaults to ten seconds.
+	PingInterval time.Duration
+	PongTimeout  time.Duration
+	// KeepaliveInterval optionally schedules RFC 5626 §3.5.1 CRLF pings.
+	KeepaliveInterval time.Duration
+	// KeepaliveHandler observes received CRLF ping (true) and pong (false) messages.
+	KeepaliveHandler func(Connection, bool)
+	admission        streamAdmission
 
 	// ReadTimeout limits how long a WS or WSS connection may block waiting for
-	// a frame. It is copied when the connection is created. A non-positive
-	// value disables the timeout.
+	// a frame. It is copied when the connection is created. Zero selects
+	// the two-minute default; a negative value disables the timeout.
 	ReadTimeout time.Duration
 
 	// WriteTimeout limits how long a WS or WSS connection may block writing a
-	// frame. It is copied when the connection is created. A non-positive value
-	// disables the timeout.
+	// frame. It is copied when the connection is created. Zero selects the
+	// ten-second default; a negative value disables the timeout.
 	WriteTimeout time.Duration
 
 	connectionReuse bool
@@ -55,22 +79,56 @@ type TransportWS struct {
 }
 
 func (t *TransportWS) newConnection(conn net.Conn, refcount int, clientSide bool) *WSConnection {
-	return &WSConnection{
+	c := &WSConnection{
 		Conn:         conn,
 		tracer:       t.tracer,
 		clientSide:   clientSide,
 		readTimeout:  t.ReadTimeout,
 		writeTimeout: t.WriteTimeout,
 		refcount:     refcount,
+		pool:         t.pool, transport: t.Network(), writePolicy: t.writePolicy, maxMessageSize: t.MaxMessageSize, messageTimeout: t.HeaderTimeout,
+		done: make(chan struct{}), pongTimeout: t.PongTimeout,
 	}
+	if t.PingInterval > 0 {
+		go c.keepalive(t.PingInterval)
+	}
+	if t.KeepaliveInterval > 0 {
+		go c.crlfKeepalive(t.KeepaliveInterval)
+	}
+	return c
 }
 
 func (t *TransportWS) init(par *Parser) {
 	t.parser = par
 	t.pool = newConnectionPool()
 	t.transport = "WS"
+	if t.ReadTimeout == 0 {
+		t.ReadTimeout = 2 * time.Minute
+	}
+	if t.WriteTimeout == 0 {
+		t.WriteTimeout = 10 * time.Second
+	}
+	if t.HandshakeTimeout == 0 {
+		t.HandshakeTimeout = 10 * time.Second
+	}
+	if t.HeaderTimeout == 0 {
+		t.HeaderTimeout = 10 * time.Second
+	}
+	if t.MaxConnections == 0 {
+		t.MaxConnections = 1024
+	}
+	if t.MaxMessageSize == 0 {
+		t.MaxMessageSize = ParseMaxMessageLength
+		if par != nil && par.MaxMessageLength > 0 {
+			t.MaxMessageSize = par.MaxMessageLength
+		}
+	}
+	if t.PongTimeout == 0 {
+		t.PongTimeout = 10 * time.Second
+	}
 	t.dialer = ws.DefaultDialer
 	t.dialer.Protocols = WebSocketProtocols
+	t.dialer.Timeout = t.HandshakeTimeout
 
 	if t.log == nil {
 		t.log = DefaultLogger()
@@ -81,17 +139,17 @@ func (t *TransportWS) init(par *Parser) {
 	}
 
 	if t.DialURI == nil {
-		t.DialURI = func(addr string) string { return "ws://" + addr }
+		t.DialURI = func(addr string) string { return "ws://" + addr + t.HandshakePath }
 	}
 }
 
 func (t *TransportWS) dialerCreate(laddr net.Addr) ws.Dialer {
-	if laddr == nil {
-		return t.dialer
+	netDialer := net.Dialer{}
+	if t.BaseDialer != nil {
+		netDialer = *t.BaseDialer
 	}
-
-	netDialer := net.Dialer{
-		LocalAddr: laddr,
+	if laddr != nil {
+		netDialer.LocalAddr = laddr
 	}
 
 	dialer := t.dialer
@@ -117,26 +175,6 @@ func (t *TransportWS) Serve(l net.Listener, handler MessageHandler) error {
 	log := t.log
 	log.Debug("begin listening on", "network", t.Network(), "laddr", l.Addr().String())
 
-	// Prepare handshake header writer from http.Header mapping.
-	// Some phones want to return this
-	// TODO make this configurable
-	header := ws.HandshakeHeaderHTTP(http.Header{
-		"Sec-WebSocket-Protocol": WebSocketProtocols,
-	})
-
-	u := ws.Upgrader{
-		OnBeforeUpgrade: func() (ws.HandshakeHeader, error) {
-			return header, nil
-		},
-	}
-
-	if tracingEnabled(t.tracer) {
-		u.OnHeader = func(key, value []byte) error {
-			log.Debug("non-websocket header:", string(key), string(value))
-			return nil
-		}
-	}
-
 	for {
 		conn, err := l.Accept()
 		if err != nil {
@@ -146,15 +184,26 @@ func (t *TransportWS) Serve(l net.Listener, handler MessageHandler) error {
 			return err
 		}
 
+		release, ok := t.reserve()
+		if !ok {
+			_ = conn.Close()
+			continue
+		}
+		conn = &admittedConn{Conn: conn, release: release}
 		raddr := conn.RemoteAddr().String()
 
 		log.Debug("New connection accept", "addr", raddr)
 
 		// A slow TLS or WebSocket handshake must not block further accepts.
 		go func() {
-			err := conn.SetDeadline(time.Now().Add(10 * time.Second))
+			deadline := time.Time{}
+			if t.HandshakeTimeout > 0 {
+				deadline = time.Now().Add(t.HandshakeTimeout)
+			}
+			err := conn.SetDeadline(deadline)
 			if err == nil {
-				_, err = u.Upgrade(conn)
+				upgrader := t.upgrader()
+				_, err = upgrader.Upgrade(conn)
 			}
 			if err == nil {
 				// Established connections use their own frame timeouts.
@@ -173,6 +222,39 @@ func (t *TransportWS) Serve(l net.Listener, handler MessageHandler) error {
 	}
 }
 
+// RFC 7118 §4.1 requires negotiating the case-sensitive "sip" subprotocol.
+func (t *TransportWS) upgrader() ws.Upgrader {
+	selected := false
+	return ws.Upgrader{
+		Protocol: func(protocol []byte) bool {
+			if bytes.Equal(protocol, []byte("sip")) {
+				selected = true
+				return true
+			}
+			return false
+		},
+		OnRequest: func(uri []byte) error {
+			if t.HandshakePath == "" {
+				return nil
+			}
+			u, err := url.ParseRequestURI(string(uri))
+			if err != nil {
+				return err
+			}
+			if u.Path != t.HandshakePath {
+				return ws.RejectConnectionError(ws.RejectionStatus(http.StatusNotFound), ws.RejectionReason("unexpected WebSocket path"))
+			}
+			return nil
+		},
+		OnBeforeUpgrade: func() (ws.HandshakeHeader, error) {
+			if !selected {
+				return nil, ws.RejectConnectionError(ws.RejectionStatus(http.StatusBadRequest), ws.RejectionReason("SIP WebSocket subprotocol required"))
+			}
+			return nil, nil
+		},
+	}
+}
+
 func (t *TransportWS) initConnection(conn net.Conn, raddr string, clientSide bool, handler MessageHandler) Connection {
 	// // conn.SetKeepAlive(true)
 	// conn.SetKeepAlivePeriod(3 * time.Second)
@@ -187,7 +269,11 @@ func (t *TransportWS) initConnection(conn net.Conn, raddr string, clientSide boo
 // This should performe better to avoid any interface allocation
 func (t *TransportWS) readConnection(conn *WSConnection, laddr string, raddr string, handler MessageHandler) {
 	log := t.log
-	buf := make([]byte, TransportBufferReadSize)
+	limit := t.MaxMessageSize
+	if limit <= 0 {
+		limit = ParseMaxMessageLength
+	}
+	buf := make([]byte, limit)
 	// defer conn.Close()
 	// defer t.pool.Del(raddr)
 	defer func() {
@@ -223,10 +309,6 @@ func (t *TransportWS) readConnection(conn *WSConnection, laddr string, raddr str
 
 		data := buf[:num]
 
-		if len(bytes.Trim(data, "\x00")) == 0 {
-			continue
-		}
-
 		if t.readFilter != nil {
 			filtered, err := t.readFilter(TransportReadProps{
 				Transport:  t.Network(),
@@ -248,6 +330,9 @@ func (t *TransportWS) readConnection(conn *WSConnection, laddr string, raddr str
 			// One or 2 CRLF (RFC 5626, section 3.5.1).
 			if len(bytes.Trim(data, "\r\n")) == 0 {
 				log.Debug("Keep alive CRLF received")
+				if t.KeepaliveHandler != nil {
+					t.KeepaliveHandler(conn, len(data) == 4)
+				}
 				if bytes.Equal(data, []byte("\r\n\r\n")) {
 					if _, err := conn.Write(data[:2]); err != nil {
 						log.Error("Failed to pong keep alive", "error", err)
@@ -258,7 +343,12 @@ func (t *TransportWS) readConnection(conn *WSConnection, laddr string, raddr str
 			}
 		}
 
-		if err := t.parseMessage(data, raddr, handler); err != nil {
+		if err := t.parseMessage(data, raddr, func(msg Message) {
+			if req, ok := msg.(*Request); ok {
+				req.receivedConnection = conn
+			}
+			handler(msg)
+		}); err != nil {
 			return
 		}
 	}
@@ -287,37 +377,67 @@ func (t *TransportWS) GetConnection(addr string) Connection {
 }
 
 func (t *TransportWS) CreateConnection(ctx context.Context, laddr Addr, raddr Addr, handler MessageHandler) (Connection, error) {
-	conn, err := t.pool.addSingleflight(raddr, laddr, t.connectionReuse, false, func() (Connection, error) {
+	conn, err := t.pool.addSingleflightContext(ctx, raddr, laddr, t.connectionReuse, false, func() (Connection, error) {
+		release, ok := t.reserve()
+		if !ok {
+			return nil, ErrStreamAdmission
+		}
+		owned := false
+		defer func() {
+			if !owned {
+				release()
+			}
+		}()
 		var tladdr *net.TCPAddr = nil
 		if laddr.IP != nil {
 			tladdr = &net.TCPAddr{
 				IP:   laddr.IP,
-				Port: laddr.Port,
+				Port: laddr.Port, Zone: laddr.Zone,
 			}
 		}
 
 		traddr := &net.TCPAddr{
 			IP:   raddr.IP,
-			Port: raddr.Port,
+			Port: raddr.Port, Zone: raddr.Zone,
 		}
 
 		log := t.log
 		addr := traddr.String()
+		if raddr.Hostname != "" {
+			addr = net.JoinHostPort(raddr.Hostname, strconv.Itoa(raddr.Port))
+		}
 		log.Debug("Dialing new connection", "raddr", addr)
 
-		dialer := t.DialerCreate(tladdr)
+		dialer := t.DialerCreate(optionalTCPAddr(tladdr))
+		originalDial := dialer.NetDial
+		dialer.NetDial = func(ctx context.Context, network, _ string) (net.Conn, error) {
+			if originalDial != nil {
+				return originalDial(ctx, network, traddr.String())
+			}
+			d := net.Dialer{}
+			return d.DialContext(ctx, network, traddr.String())
+		}
 		// How to define local interface
 		if tladdr != nil {
 			log.Debug("Dialing with local IP is not supported on ws", "laddr", tladdr.String())
 		}
 
-		conn, _, _, err := dialer.Dial(ctx, t.DialURI(addr))
+		conn, br, hs, err := dialer.Dial(ctx, t.DialURI(addr))
 		if err != nil {
 			return nil, fmt.Errorf("%s dial err=%w", t, err)
 		}
 
+		if hs.Protocol != "sip" {
+			if br != nil {
+				ws.PutReader(br)
+			}
+			_ = conn.Close()
+			return nil, fmt.Errorf("SIP WebSocket subprotocol was not negotiated")
+		}
+		conn = wrapWSBuffered(conn, br)
 		t.log.Debug("New WS connection", "raddr", raddr)
-		c := t.newConnection(conn, 2+TransportIdleConnection, true)
+		owned = true
+		c := t.newConnection(&admittedConn{Conn: conn, release: release}, 2+TransportIdleConnection, true)
 		go t.readConnection(c, c.LocalAddr().String(), c.RemoteAddr().String(), handler)
 		return c, nil
 	})
@@ -328,188 +448,325 @@ func (t *TransportWS) CreateConnection(ctx context.Context, laddr Addr, raddr Ad
 	return c, nil
 }
 
+func (t *TransportWS) reserve() (func(), bool) { return t.admission.reserve(t.MaxConnections) }
+
+// ErrWSMessageTooLarge indicates that aggregate fragmented payload exceeded its budget.
+var ErrWSMessageTooLarge = errors.New("WebSocket message exceeds configured size")
+
 type WSConnection struct {
 	net.Conn
-	tracer SIPTracer
-
-	clientSide   bool
-	readTimeout  time.Duration
-	writeTimeout time.Duration
-
-	mu       sync.RWMutex
-	refcount int
-	writeMu  sync.Mutex
+	tracer               SIPTracer
+	transport            string
+	pool                 *ConnectionPool
+	writePolicy          *outboundPolicy
+	clientSide           bool
+	readTimeout          time.Duration
+	writeTimeout         time.Duration
+	maxMessageSize       int
+	messageTimeout       time.Duration
+	pongTimeout          time.Duration
+	mu                   sync.RWMutex
+	refcount             int
+	closed               bool
+	done                 chan struct{}
+	pongDeadline         time.Time
+	absoluteReadDeadline time.Time
+	pingToken            string
+	writeMu              sync.Mutex
 }
 
+func (c *WSConnection) IsClosed() bool { c.mu.RLock(); defer c.mu.RUnlock(); return c.closed }
 func (c *WSConnection) Ref(i int) int {
 	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed && i > 0 {
+		return 0
+	}
 	c.refcount += i
-	ref := c.refcount
-	c.mu.Unlock()
-	DefaultLogger().Debug("WS reference increment", "ip", c.RemoteAddr().String(), "ref", ref)
-	return ref
-
+	if c.refcount < 0 {
+		c.refcount = 0
+	}
+	return c.refcount
 }
-
 func (c *WSConnection) Close() error {
 	c.mu.Lock()
-	c.refcount = 0
+	if c.closed {
+		c.mu.Unlock()
+		return nil
+	}
+	c.closed = true
+	if c.done != nil {
+		close(c.done)
+	}
 	c.mu.Unlock()
-	DefaultLogger().Debug("WS doing hard close", "ip", c.RemoteAddr().String())
 	return c.Conn.Close()
 }
-
 func (c *WSConnection) TryClose() (int, error) {
 	c.mu.Lock()
-	c.refcount--
-	ref := c.refcount
-	c.mu.Unlock()
-	DefaultLogger().Debug("WS reference decrement", "ip", c.RemoteAddr().String(), "ref", ref)
-	if ref > 0 {
-		return ref, nil
+	if c.refcount > 0 {
+		c.refcount--
 	}
-
-	if ref < 0 {
-		DefaultLogger().Warn("WS ref went negative", "ip", c.RemoteAddr().String(), "ref", ref)
-		return 0, nil
-	}
-	DefaultLogger().Debug("WS closing", "ip", c.RemoteAddr().String(), "ref", ref)
-	return ref, c.Conn.Close()
-}
-
-func (c *WSConnection) Read(b []byte) (n int, err error) {
-	if c.readTimeout > 0 {
-		if err := c.SetReadDeadline(time.Now().Add(c.readTimeout)); err != nil {
-			return 0, err
+	n := c.refcount
+	closeSocket := n == 0 && !c.closed
+	if closeSocket {
+		c.closed = true
+		if c.done != nil {
+			close(c.done)
 		}
 	}
+	c.mu.Unlock()
+	if closeSocket {
+		return n, c.Conn.Close()
+	}
+	return n, nil
+}
+func (c *WSConnection) invalidate() {
+	if c.pool != nil {
+		_ = c.pool.Invalidate(c)
+	} else {
+		_ = c.Close()
+	}
+}
+
+// Read assembles a complete message, bounded across all fragments (RFC 7118 §4.2).
+// A buffer too small for the complete payload is an explicit overflow error.
+func (c *WSConnection) Read(b []byte) (int, error) {
+	c.mu.Lock()
+	c.absoluteReadDeadline = time.Time{}
+	if c.messageTimeout > 0 {
+		c.absoluteReadDeadline = time.Now().Add(c.messageTimeout)
+	}
+	deadline := c.absoluteReadDeadline
+	c.mu.Unlock()
+	if err := c.refreshReadDeadline(); err != nil {
+		return 0, err
+	}
+	defer func() { c.mu.Lock(); c.absoluteReadDeadline = time.Time{}; c.mu.Unlock() }()
 
 	state := ws.StateServerSide
 	if c.clientSide {
 		state = ws.StateClientSide
 	}
 	reader := wsutil.NewReader(c.Conn, state)
-	reader.MaxFrameSize = int64(ParseMaxMessageLength)
-	handleControl := func(header ws.Header, src io.Reader) error {
-		if header.OpCode == ws.OpClose {
+	limit := c.maxMessageSize
+	if limit <= 0 {
+		limit = ParseMaxMessageLength
+	}
+	reader.MaxFrameSize = int64(limit)
+	reader.CheckUTF8 = true
+	control := func(h ws.Header, src io.Reader) error {
+		if h.OpCode == ws.OpClose {
 			return net.ErrClosed
 		}
-		data := make([]byte, header.Length)
+		data := make([]byte, h.Length)
 		if _, err := io.ReadFull(src, data); err != nil {
 			return err
 		}
-		if header.OpCode == ws.OpPing {
+		switch h.OpCode {
+		case ws.OpPing:
 			_, err := c.writeFrame(ws.OpPong, data)
 			return err
+		case ws.OpPong:
+			c.mu.Lock()
+			if string(data) == c.pingToken {
+				c.pongDeadline = time.Time{}
+				c.pingToken = ""
+			}
+			c.mu.Unlock()
+			if err := c.refreshReadDeadline(); err != nil {
+				return err
+			}
 		}
 		return nil
 	}
-	reader.OnIntermediate = handleControl
+	reader.OnIntermediate = control
 	for {
-		header, err := reader.NextFrame()
+		h, err := reader.NextFrame()
 		if err != nil {
-			if errors.Is(err, io.EOF) && n > 0 {
-				return n, nil
-			}
-			return n, err
+			return 0, err
 		}
-
-		if tracingEnabled(c.tracer) {
-			str := fmt.Sprintf("WS read connection header <- %s opcode=%d len=%d", c.RemoteAddr(), header.OpCode, header.Length)
-			DefaultLogger().Debug(str, "caller", c.RemoteAddr().String())
-		}
-
-		if header.OpCode.IsControl() {
-			// NextFrame already handles control frames within fragmented messages.
-			if !reader.State.Fragmented() {
-				if err := handleControl(header, reader); err != nil {
-					return n, err
-				}
-			}
-			continue
-		}
-		// if header.OpCode.IsReserved() {
-		// 	continue
-		// }
-
-		// if !header.OpCode.IsData() {
-		// 	continue
-		// }
-
-		if header.OpCode != ws.OpText && header.OpCode != ws.OpContinuation {
-			if err := reader.Discard(); err != nil {
+		if h.OpCode.IsControl() {
+			if err := control(h, reader); err != nil {
 				return 0, err
 			}
 			continue
 		}
-
-		data := make([]byte, header.Length)
-
-		// Read until
-		_, err = io.ReadFull(reader, data)
+		if h.OpCode != ws.OpText && h.OpCode != ws.OpBinary {
+			return 0, fmt.Errorf("unexpected WebSocket opcode %d", h.OpCode)
+		}
+		// RFC 3261 §26.1.5: a trickled fragmented message has an absolute budget.
+		if !deadline.IsZero() {
+			if err := c.refreshReadDeadline(); err != nil {
+				return 0, err
+			}
+		}
+		data, err := io.ReadAll(io.LimitReader(reader, int64(limit)+1))
 		if err != nil {
-			return n, err
+			return 0, err
 		}
-
-		// header.Masked = false
+		if len(data) > limit || len(data) > len(b) {
+			return 0, ErrWSMessageTooLarge
+		}
 		if tracingEnabled(c.tracer) {
-			traceSIPRead(c.tracer, "WS", c.Conn.LocalAddr().String(), c.Conn.RemoteAddr().String(), data)
+			traceSIPRead(c.tracer, c.transport, c.LocalAddr().String(), c.RemoteAddr().String(), data)
 		}
-
-		n += copy(b[n:], data)
-
-		if header.Fin {
-			break
-		}
+		return copy(b, data), nil
 	}
-
-	return n, nil
 }
-
-func (c *WSConnection) Write(b []byte) (n int, err error) {
-	return c.writeFrame(ws.OpText, b)
+func (c *WSConnection) Write(b []byte) (int, error) {
+	op := ws.OpText
+	if !utf8.Valid(b) {
+		op = ws.OpBinary
+	}
+	return c.writeFrame(op, b)
 }
-
 func (c *WSConnection) writeFrame(op ws.OpCode, b []byte) (n int, err error) {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
-
+	defer func() {
+		if err != nil {
+			c.invalidate()
+		}
+	}()
+	if c.IsClosed() {
+		return 0, net.ErrClosed
+	}
 	if c.writeTimeout > 0 {
 		if err := c.SetWriteDeadline(time.Now().Add(c.writeTimeout)); err != nil {
 			return 0, err
 		}
 	}
-
-	if tracingEnabled(c.tracer) && op == ws.OpText {
-		traceSIPWrite(c.tracer, "WS", c.Conn.LocalAddr().String(), c.Conn.RemoteAddr().String(), b)
-	}
-
-	fs := ws.NewFrame(op, true, b)
+	// RFC 7118 §4.2: SIP bodies can require Binary rather than UTF-8 Text framing.
+	frame := ws.NewFrame(op, true, bytes.Clone(b))
 	if c.clientSide {
-		fs = ws.MaskFrameInPlace(fs)
+		frame = ws.MaskFrameInPlace(frame)
 	}
-	err = ws.WriteFrame(c.Conn, fs)
-
-	return len(b), err
+	writer := shortWriteDetector{Writer: c.Conn}
+	if err = ws.WriteFrame(writer, frame); err != nil {
+		return 0, err
+	}
+	if tracingEnabled(c.tracer) && op.IsData() {
+		traceSIPWrite(c.tracer, c.transport, c.LocalAddr().String(), c.RemoteAddr().String(), b)
+	}
+	return len(b), nil
 }
 
+type shortWriteDetector struct{ io.Writer }
+
+func (w shortWriteDetector) Write(b []byte) (int, error) {
+	n, err := w.Writer.Write(b)
+	if err == nil && n != len(b) {
+		err = io.ErrShortWrite
+	}
+	return n, err
+}
 func (c *WSConnection) WriteMsg(msg Message) error {
 	data, err := msg.Marshal()
 	if err != nil {
 		return err
 	}
-
-	n, err := c.Write(data)
+	info := TransportWriteProps{Transport: c.transport, LocalAddr: c.LocalAddr(), RemoteAddr: c.RemoteAddr()}
+	original := data
+	data, err = c.writePolicy.apply(msg, info, data)
 	if err != nil {
-		return fmt.Errorf("conn %s write err=%w", c.RemoteAddr().String(), err)
+		c.writePolicy.observe(info, original, err)
+		return err
 	}
-
-	if n == 0 {
-		return fmt.Errorf("wrote 0 bytes")
-	}
-
-	if n != len(data) {
-		return fmt.Errorf("fail to write full message")
-	}
-	return nil
+	_, err = c.Write(data)
+	c.writePolicy.observe(info, data, err)
+	return err
 }
+
+// RFC 6455 §§5.5.2–5.5.3: match Pong payload to the outstanding Ping.
+func (c *WSConnection) keepalive(interval time.Duration) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-c.done:
+			return
+		case now := <-ticker.C:
+			c.mu.Lock()
+			expired := !c.pongDeadline.IsZero() && !now.Before(c.pongDeadline)
+			pending := !c.pongDeadline.IsZero()
+			if !expired && !pending {
+				c.pingToken = strconv.FormatInt(now.UnixNano(), 10)
+				c.pongDeadline = now.Add(c.pongTimeout)
+			}
+			token := c.pingToken
+			c.mu.Unlock()
+			if expired {
+				c.invalidate()
+				return
+			}
+			if !pending {
+				if err := c.refreshReadDeadline(); err != nil {
+					c.invalidate()
+					return
+				}
+				if _, err := c.writeFrame(ws.OpPing, []byte(token)); err != nil {
+					return
+				}
+			}
+		}
+	}
+}
+
+func (c *WSConnection) refreshReadDeadline() error {
+	deadline := time.Time{}
+	if c.readTimeout > 0 {
+		deadline = time.Now().Add(c.readTimeout)
+	}
+	c.mu.RLock()
+	pong := c.pongDeadline
+	absolute := c.absoluteReadDeadline
+	c.mu.RUnlock()
+	if !absolute.IsZero() && (deadline.IsZero() || absolute.Before(deadline)) {
+		deadline = absolute
+	}
+	if !pong.IsZero() && (deadline.IsZero() || pong.Before(deadline)) {
+		deadline = pong
+	}
+	if deadline.IsZero() && c.readTimeout <= 0 && c.messageTimeout <= 0 && c.pongTimeout <= 0 {
+		return nil
+	}
+	return c.SetReadDeadline(deadline)
+}
+
+func (c *WSConnection) crlfKeepalive(interval time.Duration) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-c.done:
+			return
+		case <-ticker.C:
+			if _, err := c.Write([]byte("\r\n\r\n")); err != nil {
+				return
+			}
+		}
+	}
+}
+
+// Preserve frames that arrived in the same read as the HTTP upgrade response.
+func wrapWSBuffered(conn net.Conn, br *bufio.Reader) net.Conn {
+	if br == nil {
+		return conn
+	}
+	if br.Buffered() == 0 {
+		ws.PutReader(br)
+		return conn
+	}
+	data := make([]byte, br.Buffered())
+	n, _ := br.Read(data)
+	ws.PutReader(br)
+	return &wsBufferedConn{Conn: conn, reader: io.MultiReader(bytes.NewReader(data[:n]), conn)}
+}
+
+type wsBufferedConn struct {
+	net.Conn
+	reader io.Reader
+}
+
+func (c *wsBufferedConn) Read(b []byte) (int, error) { return c.reader.Read(b) }
+func (c *wsBufferedConn) Unwrap() net.Conn           { return c.Conn }

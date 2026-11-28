@@ -3,6 +3,7 @@ package sip
 import (
 	"fmt"
 	"io"
+	"net"
 	"slices"
 	"strconv"
 	"strings"
@@ -16,6 +17,16 @@ type Request struct {
 
 	// Laddr is Connection local Addr used to sent request
 	Laddr Addr
+	// TLSPeerName authorizes an explicitly selected TLS peer independently of the dial IP.
+	// It must come from trusted dialog or routing policy, never an untrusted Contact.
+	TLSPeerName        string
+	receivedConnection Connection
+	viaNormalized      bool
+	// Flow selects an explicitly bound established flow for this request.
+	Flow string
+	// TransportDiscovery permits DNS transport discovery when a client generated
+	// the provisional Via transport. Explicit SetTransport and URI parameters win.
+	TransportDiscovery bool
 	// raddr is address set after resolving Via
 	raddr Addr
 }
@@ -130,7 +141,7 @@ func (req *Request) Transport() string {
 
 	if uri.IsEncrypted() {
 		switch tp {
-		case "TCP":
+		case "UDP", "TCP":
 			tp = "TLS"
 		case "WS":
 			tp = "WSS"
@@ -210,11 +221,11 @@ func (req *Request) Destination() string {
 
 	host := uri.Host
 	if uri.Port > 0 {
-		return fmt.Sprintf("%v:%v", host, uri.Port)
+		return net.JoinHostPort(strings.Trim(host, "[]"), strconv.Itoa(uri.Port))
 	}
 
 	port := DefaultPort(req.Transport())
-	return fmt.Sprintf("%v:%v", host, port)
+	return net.JoinHostPort(strings.Trim(host, "[]"), strconv.Itoa(port))
 }
 
 // newAckRequestNon2xx follows rules as here. This is not dialog ACK instead it is transaction ACK.
@@ -293,11 +304,16 @@ func cloneRequest(req *Request) *Request {
 		newReq.AppendHeader(h)
 	}
 	newReq.SetBody(slices.Clone(req.Body()))
-	newReq.SetTransport(req.Transport())
+	newReq.SetTransport(req.MessageData.Transport())
 	newReq.SetSource(req.Source())
-	newReq.SetDestination(req.Destination())
+	newReq.SetDestination(req.MessageData.Destination())
 	newReq.raddr = req.raddr
 	newReq.Laddr = req.Laddr
+	newReq.TLSPeerName = req.TLSPeerName
+	newReq.Flow = req.Flow
+	newReq.TransportDiscovery = req.TransportDiscovery
+	newReq.receivedConnection = req.receivedConnection
+	newReq.viaNormalized = req.viaNormalized
 
 	return newReq
 }

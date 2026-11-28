@@ -19,7 +19,7 @@ import (
 	"github.com/arl/statsviz"
 	"github.com/gomaja/go-sip/sip"
 
-	"github.com/gomaja/go-sip"
+	gosip "github.com/gomaja/go-sip"
 
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/rs/zerolog"
@@ -40,7 +40,6 @@ func main() {
 	transportType := flag.String("t", "udp", "Transport, default will be determined by request")
 	flag.Parse()
 
-	sip.UDPMTUSize = 10000
 	if *pprof {
 		runtime.SetBlockProfileRate(1)
 		runtime.SetMutexProfileFraction(1)
@@ -109,7 +108,7 @@ func setupSipProxy(proxydst string, ip string) *gosip.Server {
 	log := slog.Default()
 	// Prepare all variables we need for our service
 	host, port, _ := sip.ParseAddr(ip)
-	ua, err := gosip.NewUA()
+	ua, err := gosip.NewUA(gosip.WithUserAgentTransportLayerOptions(sip.WithTransportLayerUDPMTU(9800, "TCP")))
 	if err != nil {
 		log.Error("Fail to setup user agent", "error", err)
 		return nil

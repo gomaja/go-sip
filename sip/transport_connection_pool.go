@@ -1,6 +1,7 @@
 package sip
 
 import (
+	"context"
 	"errors"
 	"net"
 	"sync"
@@ -25,9 +26,10 @@ type Connection interface {
 // sockets can also index by local address. Obtain the live pool through TransportLayer.Pool.
 type ConnectionPool struct {
 	// TODO consider sync.Map way with atomic checks to reduce mutex contention
-	mu sync.RWMutex
-	m  map[string]Connection
-	sf singleflight.Group
+	mu     sync.RWMutex
+	closed bool
+	m      map[string]Connection
+	sf     singleflight.Group
 }
 
 func newConnectionPool() *ConnectionPool {
@@ -41,13 +43,30 @@ func (p *ConnectionPool) init() {
 }
 
 func (p *ConnectionPool) addSingleflight(raddr Addr, laddr Addr, reuse, reuseByLocalAddr bool, do func() (Connection, error)) (Connection, error) {
-	a := raddr.String()
+	return p.addSingleflightContext(context.Background(), raddr, laddr, reuse, reuseByLocalAddr, do)
+}
+func (p *ConnectionPool) addSingleflightContext(ctx context.Context, raddr Addr, laddr Addr, reuse, reuseByLocalAddr bool, do func() (Connection, error)) (Connection, error) {
+	return p.addSingleflightAttempt(ctx, raddr, laddr, reuse, reuseByLocalAddr, do, true)
+}
+func (p *ConnectionPool) addSingleflightAttempt(ctx context.Context, raddr, laddr Addr, reuse, reuseByLocalAddr bool, do func() (Connection, error), retry bool) (Connection, error) {
+	p.mu.RLock()
+	closed := p.closed
+	p.mu.RUnlock()
+	if closed {
+		return nil, net.ErrClosed
+	}
+
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	a := raddr.poolKey()
 
 	if laddr.Port > 0 || reuse {
 		// TODO: implement singleflight without  type conversion
 		laddrStr := laddr.String()
 		// We create or return existing
-		conn, err, _ := p.sf.Do(laddrStr+a, func() (any, error) {
+		resultCh := p.sf.DoChan(laddrStr+a, func() (any, error) {
 			key := a
 			if reuseByLocalAddr && laddr.Port > 0 {
 				key = laddrStr
@@ -65,7 +84,15 @@ func (p *ConnectionPool) addSingleflight(raddr Addr, laddr Addr, reuse, reuseByL
 			c.Ref(-1)
 
 			p.mu.Lock()
+			if p.closed {
+				p.mu.Unlock()
+				_ = c.Close()
+				return nil, net.ErrClosed
+			}
 			defer p.mu.Unlock()
+			if connectionClosed(c) {
+				return nil, net.ErrClosed
+			}
 
 			p.m[a] = c
 			if reuseByLocalAddr {
@@ -73,11 +100,26 @@ func (p *ConnectionPool) addSingleflight(raddr Addr, laddr Addr, reuse, reuseByL
 			}
 			return c, nil
 		})
-		if err != nil {
+		var result singleflight.Result
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case result = <-resultCh:
+		}
+		if result.Err != nil {
+			// A canceled owner must not cancel another caller with a live context.
+			if retry && ctx.Err() == nil && (errors.Is(result.Err, context.Canceled) || errors.Is(result.Err, context.DeadlineExceeded)) {
+				return p.addSingleflightAttempt(ctx, raddr, laddr, reuse, reuseByLocalAddr, do, false)
+			}
+			return nil, result.Err
+		}
+		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		c := conn.(Connection)
-		c.Ref(1)
+		c := result.Val.(Connection)
+		if c.Ref(1) <= 0 {
+			return nil, net.ErrClosed
+		}
 		return c, nil
 	}
 
@@ -91,6 +133,11 @@ func (p *ConnectionPool) addSingleflight(raddr Addr, laddr Addr, reuse, reuseByL
 		c.Ref(1) // Make 1 reference count by default
 	}
 	p.mu.Lock()
+	if p.closed || connectionClosed(c) {
+		p.mu.Unlock()
+		_ = c.Close()
+		return nil, net.ErrClosed
+	}
 	p.m[a] = c
 	if reuseByLocalAddr {
 		p.m[c.LocalAddr().String()] = c
@@ -100,6 +147,9 @@ func (p *ConnectionPool) addSingleflight(raddr Addr, laddr Addr, reuse, reuseByL
 }
 
 func (p *ConnectionPool) Add(a string, c Connection) {
+	if connectionClosed(c) {
+		return
+	}
 	// TODO how about multi connection support for same remote address
 	// We can then check ref count
 
@@ -107,6 +157,11 @@ func (p *ConnectionPool) Add(a string, c Connection) {
 		c.Ref(1) // Make 1 reference count by default
 	}
 	p.mu.Lock()
+	if p.closed || connectionClosed(c) {
+		p.mu.Unlock()
+		_ = c.Close()
+		return
+	}
 	p.m[a] = c
 	p.mu.Unlock()
 }
@@ -117,14 +172,17 @@ func (p *ConnectionPool) Get(a string) (c Connection) {
 	// p.RLock()
 	// c, exists := p.m[a]
 	// p.RUnlock()
-	// if !exists {
+	// if !exists || connectionClosed(c) {
 	// 	return nil
 	// }
 	c = p.getUnref(a)
 	if c == nil {
 		return nil
 	}
-	c.Ref(1)
+	if c.Ref(1) <= 0 {
+		p.deleteExact(a, c)
+		return nil
+	}
 	return c
 }
 
@@ -132,7 +190,7 @@ func (p *ConnectionPool) getUnref(a string) (c Connection) {
 	p.mu.RLock()
 	c, exists := p.m[a]
 	p.mu.RUnlock()
-	if !exists {
+	if !exists || connectionClosed(c) {
 		return nil
 	}
 	return c
@@ -140,15 +198,31 @@ func (p *ConnectionPool) getUnref(a string) (c Connection) {
 
 // CloseAndDelete closes c and removes addr only if it still refers to c.
 // A replacement connection registered at addr is left in the pool.
-func (p *ConnectionPool) CloseAndDelete(c Connection, addr string) error {
+func (p *ConnectionPool) CloseAndDelete(c Connection, _ string) error {
+	return p.Invalidate(c)
+}
+
+// Invalidate removes every alias for this exact connection and closes its socket.
+// A successor registered at the same address is never removed.
+func (p *ConnectionPool) Invalidate(c Connection) error {
 	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.deleteIfCurrentLocked(addr, c)
-	ref, _ := c.TryClose() // Be nice. Saves from double closing
-	if ref > 0 {
-		return c.Close()
+	for key, current := range p.m {
+		if current == c {
+			delete(p.m, key)
+		}
 	}
-	return nil
+	p.mu.Unlock()
+	return c.Close()
+}
+
+func connectionClosed(c Connection) bool {
+	if c == nil {
+		return true
+	}
+	if state, ok := c.(interface{ IsClosed() bool }); ok {
+		return state.IsClosed()
+	}
+	return false
 }
 
 // Delete removes addr regardless of which connection it refers to.
@@ -173,14 +247,6 @@ func (p *ConnectionPool) deleteExact(addr string, c Connection) {
 	p.deleteIfCurrentLocked(addr, c)
 }
 
-func (p *ConnectionPool) deleteExactN(addrs []string, c Connection) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	for _, addr := range addrs {
-		p.deleteIfCurrentLocked(addr, c)
-	}
-}
-
 // deleteIfCurrentLocked requires p.mu to be held for writing.
 func (p *ConnectionPool) deleteIfCurrentLocked(addr string, c Connection) {
 	if p.m[addr] == c {
@@ -191,21 +257,18 @@ func (p *ConnectionPool) deleteIfCurrentLocked(addr string, c Connection) {
 // Clear will clear all connection from pool and close them
 func (p *ConnectionPool) Clear() error {
 	p.mu.Lock()
-	defer p.mu.Unlock()
-
-	defer func() {
-		// Remove all
-		p.m = make(map[string]Connection)
-	}()
-
-	var werr error
+	p.closed = true
+	connections := make(map[Connection]struct{}, len(p.m))
 	for _, c := range p.m {
-		if c.Ref(0) <= 0 {
-			continue
-		}
-		werr = errors.Join(werr, c.Close())
+		connections[c] = struct{}{}
 	}
-	return werr
+	p.m = make(map[string]Connection)
+	p.mu.Unlock()
+	var err error
+	for c := range connections {
+		err = errors.Join(err, c.Close())
+	}
+	return err
 }
 
 // Size returns the number of address entries in the pool. A connection may

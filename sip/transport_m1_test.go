@@ -153,10 +153,13 @@ func (t *m1Tracer) SIPTraceWrite(string, string, string, []byte) { t.writes.Add(
 
 type m1TraceConn struct{ net.Conn }
 
-func (m1TraceConn) Write(b []byte) (int, error) { return len(b), nil }
-func (m1TraceConn) Read([]byte) (int, error)    { return 0, io.EOF }
-func (m1TraceConn) LocalAddr() net.Addr         { return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 1} }
-func (m1TraceConn) RemoteAddr() net.Addr        { return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 2} }
+func (m1TraceConn) SetReadDeadline(time.Time) error  { return nil }
+func (m1TraceConn) SetWriteDeadline(time.Time) error { return nil }
+func (m1TraceConn) Close() error                     { return nil }
+func (m1TraceConn) Write(b []byte) (int, error)      { return len(b), nil }
+func (m1TraceConn) Read([]byte) (int, error)         { return 0, io.EOF }
+func (m1TraceConn) LocalAddr() net.Addr              { return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 1} }
+func (m1TraceConn) RemoteAddr() net.Addr             { return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 2} }
 
 func TestTracerConcurrentConfiguration(t *testing.T) {
 	defer SIPDebug.Store(false)
@@ -301,7 +304,7 @@ func TestWSSClosesConnectionOnDeadlineResetFailure(t *testing.T) {
 	resetErr := errors.New("reset deadline failed")
 	conn := &wssResetFailureConn{Conn: client, resetErr: resetErr}
 	done := make(chan error, 1)
-	go func() { _, err := ws.Upgrade(server); _ = server.Close(); done <- err }()
+	go func() { _, err := m1UpgradeSIP(server); _ = server.Close(); done <- err }()
 	tr := &TransportWSS{TransportWS: &TransportWS{}}
 	tr.init(NewParser(), &tls.Config{})
 	tr.DialerCreate = func(net.Addr) ws.Dialer {
@@ -381,7 +384,7 @@ func TestWSSSuccessfulSetupSurvivesLaterCancellation(t *testing.T) {
 	client, server := net.Pipe()
 	defer func() { _ = client.Close(); _ = server.Close() }()
 	serverUpgraded := make(chan error, 1)
-	go func() { _, err := ws.Upgrade(server); serverUpgraded <- err }()
+	go func() { _, err := m1UpgradeSIP(server); serverUpgraded <- err }()
 	tr := m1WSSWithPipe(client)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -464,4 +467,9 @@ func TestWSSCancellationWaitsForSocketClose(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("setup remained blocked after cancellation cleanup finished")
 	}
+}
+
+func m1UpgradeSIP(conn net.Conn) (ws.Handshake, error) {
+	upgrader := ws.Upgrader{Protocol: func(protocol []byte) bool { return bytes.Equal(protocol, []byte("sip")) }}
+	return upgrader.Upgrade(conn)
 }

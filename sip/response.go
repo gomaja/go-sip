@@ -14,8 +14,9 @@ import (
 type Response struct {
 	MessageData
 
-	Reason     string // e.g. "200 OK"
-	StatusCode int    // e.g. 200
+	Reason             string // e.g. "200 OK"
+	StatusCode         int    // e.g. 200
+	receivedConnection Connection
 }
 
 // NewResponse creates base structure of response.
@@ -177,7 +178,7 @@ func (res *Response) Destination() string {
 		}
 	}
 
-	return fmt.Sprintf("%v:%v", host, port)
+	return numericAddress(host, port)
 }
 
 // NewResponseFromRequest constructs a response according to RFC 3261 §8.2.6.
@@ -245,6 +246,7 @@ func NewResponseFromRequest(
 		}
 	}
 
+	res.receivedConnection = req.receivedConnection
 	res.SetBody(body)
 	res.SetTransport(req.Transport())
 
@@ -252,7 +254,9 @@ func NewResponseFromRequest(
 	if req.raddr.IP != nil {
 		res.SetDestination(req.raddr.String())
 	} else {
-		res.SetDestination(req.Source())
+		if IsReliable(req.Transport()) {
+			res.SetDestination(req.Source())
+		}
 	}
 
 	return res

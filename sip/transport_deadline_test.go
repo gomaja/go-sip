@@ -8,15 +8,15 @@ import (
 	"time"
 )
 
-func TestTransportTimeoutDefaultDisabled(t *testing.T) {
+func TestTransportTimeoutDefaults(t *testing.T) {
 	layer := NewTransportLayer(net.DefaultResolver, NewParser(), nil)
 	t.Cleanup(func() { _ = layer.Close() })
 
-	if layer.tcp.ReadTimeout != 0 || layer.tcp.WriteTimeout != 0 {
-		t.Fatalf("default TCP timeouts = (%v, %v), want both disabled", layer.tcp.ReadTimeout, layer.tcp.WriteTimeout)
+	if layer.tcp.ReadTimeout != 2*time.Minute || layer.tcp.WriteTimeout != 10*time.Second {
+		t.Fatalf("default TCP timeouts = (%v, %v), want idle 2m and write 10s", layer.tcp.ReadTimeout, layer.tcp.WriteTimeout)
 	}
-	if layer.ws.ReadTimeout != 0 || layer.ws.WriteTimeout != 0 {
-		t.Fatalf("default WS timeouts = (%v, %v), want both disabled", layer.ws.ReadTimeout, layer.ws.WriteTimeout)
+	if layer.ws.ReadTimeout != 2*time.Minute || layer.ws.WriteTimeout != 10*time.Second {
+		t.Fatalf("default WS timeouts = (%v, %v), want idle 2m and write 10s", layer.ws.ReadTimeout, layer.ws.WriteTimeout)
 	}
 }
 

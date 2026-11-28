@@ -120,7 +120,8 @@ func TestTransportLayerClosing(t *testing.T) {
 
 			require.NoError(t, tp.Close())
 			c := conn.(*UDPConnection)
-			require.Error(t, c.Close(), "It is not closed already")
+			require.NoError(t, c.Close())
+			require.True(t, c.IsClosed())
 		})
 	}
 }
@@ -480,6 +481,6 @@ func TestTransportLayerResolving(t *testing.T) {
 	err := tp.resolveAddr(context.TODO(), "udp", "localhost", "sip", &addr)
 	require.NoError(t, err)
 
-	assert.True(t, addr.IP.To4() != nil)
-	assert.Equal(t, "127.0.0.1:0", addr.String())
+	assert.True(t, addr.IP.IsLoopback())
+	assert.Equal(t, 0, addr.Port)
 }

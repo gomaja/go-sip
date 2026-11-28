@@ -14,7 +14,8 @@ type TransportTLS struct {
 	*TransportTCP
 
 	// rootPool *x509.CertPool
-	tlsClient func(conn net.Conn, hostname string) *tls.Conn
+	authenticated bool
+	tlsClient     func(conn net.Conn, hostname string) *tls.Conn
 }
 
 func (t *TransportTLS) init(par *Parser, dialTLSConf *tls.Config) {
@@ -22,14 +23,10 @@ func (t *TransportTLS) init(par *Parser, dialTLSConf *tls.Config) {
 	t.transport = "TLS"
 	// p.rootPool = roots
 	t.tlsClient = func(conn net.Conn, hostname string) *tls.Conn {
-		config := dialTLSConf
-
-		if config.ServerName == "" {
-			config = config.Clone()
-			config.ServerName = hostname
-		}
-		return tls.Client(conn, config)
+		return tls.Client(conn, SIPTLSConfig(dialTLSConf, hostname))
 	}
+	t.authenticated = dialTLSConf == nil || !dialTLSConf.InsecureSkipVerify || dialTLSConf.VerifyConnection != nil
+
 }
 
 func (t *TransportTLS) String() string {
@@ -38,8 +35,24 @@ func (t *TransportTLS) String() string {
 
 // CreateConnection creates TLS connection for TCP transport
 func (t *TransportTLS) CreateConnection(ctx context.Context, laddr Addr, raddr Addr, handler MessageHandler) (Connection, error) {
+	if t.HandshakeTimeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, t.HandshakeTimeout)
+		defer cancel()
+	}
+	raddr.poolDomain = raddr.Hostname
 	isNew := false
-	conn, err := t.pool.addSingleflight(raddr, laddr, t.connectionReuse, false, func() (Connection, error) {
+	conn, err := t.pool.addSingleflightContext(ctx, raddr, laddr, t.connectionReuse, false, func() (Connection, error) {
+		release, ok := t.reserve()
+		if !ok {
+			return nil, ErrStreamAdmission
+		}
+		owned := false
+		defer func() {
+			if !owned {
+				release()
+			}
+		}()
 		hostname := raddr.Hostname
 		if hostname == "" {
 			hostname = raddr.IP.String()
@@ -50,15 +63,17 @@ func (t *TransportTLS) CreateConnection(ctx context.Context, laddr Addr, raddr A
 			tladdr = &net.TCPAddr{
 				IP:   laddr.IP,
 				Port: laddr.Port,
+				Zone: laddr.Zone,
 			}
 		}
 
 		traddr := &net.TCPAddr{
 			IP:   raddr.IP,
 			Port: raddr.Port,
+			Zone: raddr.Zone,
 		}
 
-		netDialer := t.DialerCreate(tladdr)
+		netDialer := t.DialerCreate(optionalTCPAddr(tladdr))
 
 		addr := traddr.String()
 		t.log.Debug("Dialing new connection", "raddr", addr)
@@ -76,7 +91,8 @@ func (t *TransportTLS) CreateConnection(ctx context.Context, laddr Addr, raddr A
 		}
 
 		t.log.Debug("New connection", "raddr", raddr)
-		c := t.newConnection(tlsConn, 2+TransportIdleConnection)
+		owned = true
+		c := t.newConnection(&admittedConn{Conn: wrapSIPTLS(tlsConn, hostname, t.authenticated), release: release}, 2+TransportIdleConnection)
 		isNew = true
 		return c, nil
 	})

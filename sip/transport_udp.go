@@ -5,15 +5,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"sync"
-)
-
-var (
-	UDPMTUSize = 1500
-
-	ErrUDPMTUCongestion = errors.New("size of packet larger than MTU")
 )
 
 // TransportUDP implements the UDP transport.
@@ -25,6 +20,7 @@ type TransportUDP struct {
 	connectionReuse bool
 	readFilter      TransportReadFilter
 	tracer          SIPTracer
+	writePolicy     *outboundPolicy
 }
 
 func (t *TransportUDP) init(par *Parser) {
@@ -59,10 +55,11 @@ func (t *TransportUDP) serveWithReady(conn net.PacketConn, handler MessageHandle
 		Multiple readers makes problem, which can delay writing response
 	*/
 	c := &UDPConnection{
-		PacketConn: conn,
-		tracer:     t.tracer,
-		PacketAddr: conn.LocalAddr().String(),
-		Listener:   true,
+		PacketConn:  conn,
+		tracer:      t.tracer,
+		writePolicy: t.writePolicy,
+		PacketAddr:  conn.LocalAddr().String(),
+		Listener:    true,
 	}
 
 	t.pool.Add(c.PacketAddr, c)
@@ -102,16 +99,17 @@ func (t *TransportUDP) createConnection(ctx context.Context, laddr Addr, raddr A
 	}
 	addr := raddr.String()
 
-	conn, err := t.pool.addSingleflight(raddr, laddr, t.connectionReuse, true, func() (Connection, error) {
+	conn, err := t.pool.addSingleflightContext(ctx, raddr, laddr, t.connectionReuse, true, func() (Connection, error) {
 		udpconn, err := lc.ListenPacket(ctx, protocol, laddrStr)
 		if err != nil {
 			return nil, err
 		}
 
 		c := &UDPConnection{
-			PacketConn: udpconn,
-			tracer:     t.tracer,
-			PacketAddr: udpconn.LocalAddr().String(),
+			PacketConn:  udpconn,
+			tracer:      t.tracer,
+			writePolicy: t.writePolicy,
+			PacketAddr:  udpconn.LocalAddr().String(),
 			// 1 ref for current return , 2 ref for reader
 			refcount: 2 + TransportIdleConnection,
 		}
@@ -139,18 +137,6 @@ func (t *TransportUDP) readListenerConnection(conn *UDPConnection, laddr string,
 		}
 	}()
 	defer t.log.Debug("Read listener connection stopped", "laddr", laddr)
-
-	var lastRaddr string
-	// NOTE: consider to refactor, but for cleanup
-	// We are reusing UDP listener as dial connection
-	acceptedAddr := make(map[string]struct{})
-	defer func() {
-		addrs := make([]string, 0, len(acceptedAddr))
-		for addr := range acceptedAddr {
-			addrs = append(addrs, addr)
-		}
-		t.pool.deleteExactN(addrs, conn)
-	}()
 
 	for {
 		num, raddr, err := conn.ReadFrom(buf)
@@ -188,15 +174,14 @@ func (t *TransportUDP) readListenerConnection(conn *UDPConnection, laddr string,
 			data = filtered
 		}
 
-		if lastRaddr != rastr {
-			// In most cases we are in single connection mode so no need to keep adding in pool
-			// In case of server and multiple UDP listeners, this makes sure right one is used
-			t.pool.Add(rastr, conn)
-			acceptedAddr[rastr] = struct{}{}
-		}
-
-		t.parseAndHandle(data, rastr, handler)
-		lastRaddr = rastr
+		// A datagram's source is untrusted. Keep the receiving socket on the parsed
+		// request rather than growing a persistent per-source pool (RFC 3261 §26.1.5).
+		t.parseAndHandle(data, rastr, func(msg Message) {
+			if req, ok := msg.(*Request); ok {
+				req.receivedConnection = conn
+			}
+			handler(msg)
+		})
 	}
 }
 
@@ -251,27 +236,29 @@ func (t *TransportUDP) parseAndHandle(data []byte, src string, handler MessageHa
 }
 
 type UDPConnection struct {
-	PacketConn net.PacketConn
-	PacketAddr string // For faster matching
-	Listener   bool
-	tracer     SIPTracer
+	PacketConn  net.PacketConn
+	PacketAddr  string // For faster matching
+	Listener    bool
+	tracer      SIPTracer
+	writePolicy *outboundPolicy
+	closed      bool
 
-	mu       sync.RWMutex
-	refcount int
+	mu        sync.RWMutex
+	refcount  int
+	closeOnce sync.Once
+	closeErr  error
 }
 
 func (c *UDPConnection) close() error {
 	c.mu.Lock()
-	c.refcount = 0
+	c.closed = true
 	c.mu.Unlock()
-
-	if c.Listener {
-		// In case this UDP created as listener from Serve. Avoid double closing.
-		// Closing is done by read connection and it will return already error
-		return nil
-	}
-	DefaultLogger().Debug("UDP reference doing hard close", "ip", c.LocalAddr().String(), "ref", 0)
-	return c.PacketConn.Close()
+	c.closeOnce.Do(func() {
+		if !c.Listener {
+			c.closeErr = c.PacketConn.Close()
+		}
+	})
+	return c.closeErr
 }
 
 func (c *UDPConnection) LocalAddr() net.Addr {
@@ -280,7 +267,14 @@ func (c *UDPConnection) LocalAddr() net.Addr {
 
 func (c *UDPConnection) Ref(i int) int {
 	c.mu.Lock()
+	if c.closed && i > 0 {
+		c.mu.Unlock()
+		return 0
+	}
 	c.refcount += i
+	if c.refcount < 0 {
+		c.refcount = 0
+	}
 	ref := c.refcount
 	c.mu.Unlock()
 	return ref
@@ -290,28 +284,22 @@ func (c *UDPConnection) Close() error {
 	return c.close()
 }
 
+func (c *UDPConnection) IsClosed() bool { c.mu.RLock(); defer c.mu.RUnlock(); return c.closed }
 func (c *UDPConnection) TryClose() (int, error) {
 	c.mu.Lock()
-	c.refcount--
+	if c.refcount > 0 {
+		c.refcount--
+	}
 	ref := c.refcount
+	closeSocket := ref == 0 && !c.Listener && !c.closed
+	if closeSocket {
+		c.closed = true
+	}
 	c.mu.Unlock()
-
-	if c.Listener {
-		// Listeners must be closed manually or by forcing error
-		return ref, nil
+	if closeSocket {
+		return ref, c.close()
 	}
-
-	DefaultLogger().Debug("UDP reference decrement", "src", c.LocalAddr().String(), "ref", ref)
-	if ref > 0 {
-		return ref, nil
-	}
-
-	if ref < 0 {
-		DefaultLogger().Warn("UDP ref went negative on try close", "src", c.LocalAddr().String(), "ref", ref)
-		return 0, nil
-	}
-
-	return ref, c.close()
+	return ref, nil
 }
 
 func (c *UDPConnection) ReadFrom(b []byte) (n int, addr net.Addr, err error) {
@@ -338,9 +326,7 @@ func (c *UDPConnection) WriteMsg(msg Message) error {
 		return err
 	}
 
-	if len(data) > UDPMTUSize-200 {
-		return ErrUDPMTUCongestion
-	}
+	// The TransportLayer selects congestion-controlled fallback before dialing.
 
 	var n int
 
@@ -364,7 +350,18 @@ func (c *UDPConnection) WriteMsg(msg Message) error {
 		raddr.Port = DefaultUdpPort
 	}
 
+	info := TransportWriteProps{Transport: "UDP", LocalAddr: c.LocalAddr(), RemoteAddr: &raddr}
+	original := data
+	data, err = c.writePolicy.apply(msg, info, data)
+	if err != nil {
+		c.writePolicy.observe(info, original, err)
+		return err
+	}
 	n, err = c.WriteTo(data, &raddr)
+	if err == nil && n != len(data) {
+		err = io.ErrShortWrite
+	}
+	c.writePolicy.observe(info, data, err)
 	if err != nil {
 		return fmt.Errorf("udp conn %s err. %w", c.PacketConn.LocalAddr().String(), err)
 	}

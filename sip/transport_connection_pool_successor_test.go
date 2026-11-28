@@ -138,7 +138,7 @@ func TestUDPReaderCleanupPreservesSuccessor(t *testing.T) {
 				handled := false
 				handler := func(Message) {
 					handled = true
-					require.Same(t, old, pool.getUnref(peer))
+					require.Nil(t, pool.getUnref(peer), "UDP source addresses must not become persistent pool entries")
 					if replace {
 						pool.Add(local, next)
 						pool.Add(peer, next)

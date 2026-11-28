@@ -175,6 +175,7 @@ func TestDialogServerRequestsWithinDialog(t *testing.T) {
 		require.NoError(t, err)
 
 		bye := newByeRequestUAC(invite, sip.NewResponseFromRequest(invite, 200, "OK", nil), nil)
+		bye.AppendHeader(sip.HeaderClone(invite.Via()))
 		tx = sip.NewServerTx("test-bye", bye, conn, slog.Default())
 		require.NoError(t, tx.Init())
 		err = dialog.ReadBye(bye, tx)

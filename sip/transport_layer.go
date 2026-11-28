@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
-	"net/netip"
+	"strings"
 	"sync"
 	"time"
+
+	"github.com/gomaja/go-sctp"
 )
 
 var (
@@ -24,11 +26,20 @@ var (
 
 // TransportLayer implementation.
 type TransportLayer struct {
-	udp *TransportUDP
-	tcp *TransportTCP
-	tls *TransportTLS
-	ws  *TransportWS
-	wss *TransportWSS
+	udp           *TransportUDP
+	tcp           *TransportTCP
+	tls           *TransportTLS
+	ws            *TransportWS
+	wss           *TransportWSS
+	sctp          *TransportSCTP
+	resolver      Resolver
+	writePolicy   outboundPolicy
+	baseDialer    *net.Dialer
+	wsPath        string
+	udpMTU        int
+	allowLargeUDP bool
+	udpFallback   string
+	natSourcePort bool
 
 	listenPorts   map[string][]int
 	listenPortsMu sync.RWMutex
@@ -83,11 +94,12 @@ func WithTransportLayerReadFilter(f TransportReadFilter) TransportLayerOption {
 }
 
 type TransportsConfig struct {
-	UDP *TransportUDP
-	TCP *TransportTCP
-	TLS *TransportTLS
-	WS  *TransportWS
-	WSS *TransportWSS
+	UDP  *TransportUDP
+	TCP  *TransportTCP
+	TLS  *TransportTLS
+	WS   *TransportWS
+	WSS  *TransportWSS
+	SCTP *TransportSCTP
 }
 
 func WithTransportLayerTransports(conf TransportsConfig) TransportLayerOption {
@@ -106,18 +118,29 @@ func NewTransportLayer(
 	tlsConfig *tls.Config,
 	option ...TransportLayerOption,
 ) *TransportLayer {
+	if sipparser == nil {
+		sipparser = NewParser()
+	}
 	l := &TransportLayer{
 		listenPorts:     make(map[string][]int),
 		dnsResolver:     dnsResolver,
 		connectionReuse: true,
 		log:             DefaultLogger().With("caller", "TransportLayer"),
-		dnsPreferIP:     1, // IPV4
+		dnsPreferIP:     0, // Preserve host address ordering (RFC 7984).
+		udpMTU:          1300,
+		udpFallback:     "TCP",
 	}
 
 	for _, o := range option {
 		o(l)
 	}
 
+	if l.udpFallback != "TCP" && l.udpFallback != "SCTP" {
+		panic("UDP fallback must be TCP or SCTP")
+	}
+	if dnsResolver == nil {
+		l.dnsResolver = net.DefaultResolver
+	}
 	if tlsConfig == nil {
 		// Use empty tls config
 		tlsConfig = &tlsEmptyConf
@@ -151,13 +174,20 @@ func NewTransportLayer(
 			TransportWS: &TransportWS{
 				log:             l.log.With("caller", "Transport<WSS>"),
 				connectionReuse: l.connectionReuse,
-				DialURI:         func(host string) string { return "wss://" + host },
 				readFilter:      l.readFilter,
 			},
 		},
 	}
 
 	l.withTransports(transports)
+	if l.sctp == nil {
+		l.sctp = &TransportSCTP{}
+	}
+	l.sctp.connectionReuse = l.connectionReuse
+	l.sctp.readFilter = l.readFilter
+	l.sctp.tracer = l.tracer
+	l.sctp.writePolicy = &l.writePolicy
+	l.sctp.init(sipparser)
 
 	// Apply the final tracer option to custom transports regardless of option order.
 	l.udp.tracer = l.tracer
@@ -166,6 +196,22 @@ func NewTransportLayer(
 	l.ws.tracer = l.tracer
 	l.wss.tracer = l.tracer
 
+	l.udp.writePolicy = &l.writePolicy
+	l.tcp.writePolicy = &l.writePolicy
+	l.tls.writePolicy = &l.writePolicy
+	l.ws.writePolicy = &l.writePolicy
+	l.wss.writePolicy = &l.writePolicy
+	if l.baseDialer != nil {
+		l.tcp.BaseDialer = l.baseDialer
+		l.tls.BaseDialer = l.baseDialer
+		l.ws.BaseDialer = l.baseDialer
+		l.wss.BaseDialer = l.baseDialer
+	}
+
+	if l.wsPath != "" {
+		l.ws.HandshakePath = l.wsPath
+		l.wss.HandshakePath = l.wsPath
+	}
 	l.udp.init(sipparser)
 	l.tcp.init(sipparser)
 	l.tls.init(sipparser, tlsConfig)
@@ -176,6 +222,9 @@ func NewTransportLayer(
 }
 
 func (l *TransportLayer) withTransports(conf TransportsConfig) {
+	if conf.SCTP != nil && l.sctp == nil {
+		l.sctp = conf.SCTP
+	}
 	if conf.UDP != nil && l.udp == nil {
 		l.udp = conf.UDP
 		l.udp.connectionReuse = l.connectionReuse
@@ -189,6 +238,9 @@ func (l *TransportLayer) withTransports(conf TransportsConfig) {
 		l.tcp.tracer = l.tracer
 	}
 	if conf.TLS != nil && l.tls == nil {
+		if conf.TLS.TransportTCP == nil {
+			conf.TLS.TransportTCP = &TransportTCP{}
+		}
 		l.tls = conf.TLS
 		l.tls.connectionReuse = l.connectionReuse
 		l.tls.readFilter = l.readFilter
@@ -201,6 +253,9 @@ func (l *TransportLayer) withTransports(conf TransportsConfig) {
 		l.ws.tracer = l.tracer
 	}
 	if conf.WSS != nil && l.wss == nil {
+		if conf.WSS.TransportWS == nil {
+			conf.WSS.TransportWS = &TransportWS{}
+		}
 		l.wss = conf.WSS
 		l.wss.connectionReuse = l.connectionReuse
 		l.wss.readFilter = l.readFilter
@@ -228,6 +283,9 @@ func (l *TransportLayer) OnMessage(h MessageHandler) {
 
 // handleMessage is transport layer for handling messages
 func (l *TransportLayer) handleMessage(msg Message) {
+	if req, ok := msg.(*Request); ok {
+		l.normalizeRequestVia(req)
+	}
 	// We have to consider
 	// https://datatracker.ietf.org/doc/html/rfc3261#section-18.2.1 for some message editing
 	// Proxy further to other
@@ -394,7 +452,11 @@ func (l *TransportLayer) WriteMsgTo(msg Message, addr string, network string) er
 
 	case *Response:
 
-		conn, err = l.GetConnection(network, addr)
+		if m.receivedConnection != nil && !connectionClosed(m.receivedConnection) && m.receivedConnection.Ref(1) > 0 {
+			conn = m.receivedConnection
+		} else {
+			conn, err = l.GetConnection(network, addr)
+		}
 		if err != nil {
 			return err
 		}
@@ -419,75 +481,162 @@ func (l *TransportLayer) WriteMsgTo(msg Message, addr string, network string) er
 //
 // In case req destination is DNS resolved, destination will be cached or in
 // other words SetDestination will be called
-func (l *TransportLayer) ClientRequestConnection(ctx context.Context, req *Request) (c Connection, err error) {
-	network := NetworkToLower(req.Transport())
-	transport := l.getTransport(network)
-	if transport == nil {
-		return nil, fmt.Errorf("transport %s is not supported", network)
+func (l *TransportLayer) ClientRequestConnection(ctx context.Context, req *Request) (Connection, error) {
+	uri := req.Recipient
+	if route := req.Route(); route != nil {
+		uri = route.Address
 	}
-
-	raddr := Addr{}
-	dhost, dport, err := ParseAddr(req.Destination())
-	if err != nil {
-		return nil, fmt.Errorf("parse address failed for %s: %w", req.Destination(), err)
+	secure := req.Recipient.IsEncrypted() || uri.IsEncrypted()
+	network := NetworkToUpper(req.Transport())
+	if secure && req.MessageData.Transport() == "" && !uri.UriParams.Has("transport") {
+		if network != "WSS" {
+			network = "TLS"
+		}
 	}
-
-	if err := l.resolveRemoteAddr(ctx, network, dhost, dport, req.Recipient.Scheme, &raddr); err != nil {
-		return nil, err
+	// RFC 5630 §3: explicit plaintext transport overrides cannot downgrade SIPS.
+	if secure {
+		if explicit := req.MessageData.Transport(); explicit != "" && NetworkToUpper(explicit) != "TLS" && NetworkToUpper(explicit) != "WSS" {
+			return nil, fmt.Errorf("SIPS forbids transport %s", explicit)
+		}
+		if explicit, ok := uri.UriParams.Get("transport"); ok && NetworkToUpper(explicit) != "TLS" && NetworkToUpper(explicit) != "WSS" && NetworkToUpper(explicit) != "TCP" && NetworkToUpper(explicit) != "WS" {
+			return nil, fmt.Errorf("SIPS forbids transport %s", explicit)
+		}
+		if network != "TLS" && network != "WSS" {
+			return nil, fmt.Errorf("SIPS forbids transport %s", network)
+		}
 	}
-
-	// Now use Via header to determine our local address
-	// Here is from RFC statement:
-	//   Before a request is sent, the client transport MUST insert a value of
-	//   the "sent-by" field into the Via header field.  This field contains
-	//   an IP address or host name, and port.
-	viaHop := req.Via()
-	if viaHop == nil {
-		// NOTE: We are enforcing that client creates this header
+	via := req.Via()
+	if via == nil {
 		return nil, fmt.Errorf("missing Via Header")
 	}
-
-	// Clients need to be able to bind request to IP:port.
-	// Via host and port may not be same, as client would use some advertised host:port if present
-	// In case not present in VIA, transport will override with real connection and IP
-	// This makes sure that always valid Via Header is set.
-	// Client must guarantee that Via Header is added and present in each request.
-
-	// Should we use default transport ports here?
-	laddr := req.Laddr
-	req.raddr = raddr
-
-	fixedLocalAddr := laddr.IP != nil && laddr.Port > 0
-	if fixedLocalAddr && network == "udp" {
-		c = transport.GetConnection(laddr.String())
-	} else if fixedLocalAddr || l.connectionReuse {
-		c = transport.GetConnection(raddr.String())
-		if c != nil && fixedLocalAddr && c.LocalAddr().String() != laddr.String() {
-			func() {
-				if _, closeErr := c.TryClose(); closeErr != nil {
-					l.log.Debug("release connection failed", "error", closeErr)
-				}
-			}()
-			c = nil
-		}
-	}
-
-	if c == nil {
-		if l.log.Enabled(ctx, slog.LevelDebug) {
-			// printing laddr adds some execution
-			l.log.Debug("Creating connection", "laddr", laddr.String(), "raddr", raddr.String(), "network", network)
-		}
-		c, err = transport.CreateConnection(ctx, laddr, raddr, l.handleMessage)
+	// RFC 3261 §18.1.1: measure serialized bytes, not body size.
+	if network == "UDP" && !l.allowLargeUDP {
+		data, err := requestSizeBytes(req)
 		if err != nil {
 			return nil, err
 		}
+		if len(data) > l.udpMTU {
+			network = l.udpFallback
+			req.SetTransport(network)
+			via.Transport = network
+			via.Host = ""
+			via.Port = 0
+		}
 	}
-
-	if err := l.overrideSentBy(c, viaHop); err != nil {
+	host, port, explicit := strings.Trim(uri.Host, "[]"), uri.Port, uri.Port > 0
+	if maddr, ok := uri.UriParams.Get("maddr"); ok && maddr != "" {
+		host = strings.Trim(maddr, "[]")
+	}
+	if destination := req.MessageData.Destination(); destination != "" {
+		var err error
+		host, port, err = ParseAddr(destination)
+		if err != nil {
+			return nil, fmt.Errorf("parse destination: %w", err)
+		}
+		explicit = true
+	}
+	peerName := strings.Trim(uri.Host, "[]")
+	if req.TLSPeerName != "" {
+		peerName = req.TLSPeerName
+	}
+	if req.Flow != "" {
+		c, err := l.getConnection(NetworkToLower(network), "flow:"+req.Flow)
+		if err != nil {
+			return nil, err
+		}
+		if (network == "TLS" || network == "WSS") && !secureConnectionAuthorized(c, peerName) {
+			_, _ = c.TryClose()
+			return nil, fmt.Errorf("flow is not authorized for SIP domain %s", peerName)
+		}
+		via.Transport = network
+		if err := l.overrideSentBy(c, via); err != nil {
+			_, _ = c.TryClose()
+			return nil, err
+		}
+		return c, nil
+	}
+	resolver := l.resolver
+	if resolver == nil {
+		resolver = &DNSResolver{DNS: l.dnsResolver, PreferIP: l.dnsPreferIP}
+	}
+	discoveryTransport := network
+	// An explicit Via or URI transport constrains discovery. Otherwise permit NAPTR.
+	if req.MessageData.Transport() == "" && (via.Transport == "" || req.TransportDiscovery) && !uri.UriParams.Has("transport") {
+		discoveryTransport = ""
+	}
+	candidates, err := resolver.Resolve(ctx, ResolveTarget{Host: host, Transport: discoveryTransport, Port: port, ExplicitPort: explicit, Secure: secure})
+	if err != nil {
 		return nil, err
 	}
-
-	return c, nil
+	var failures error
+	for _, candidate := range candidates {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		network = NetworkToUpper(candidate.Transport)
+		if secure && network != "TLS" && network != "WSS" {
+			return nil, fmt.Errorf("SIPS resolver returned insecure transport %s", network)
+		}
+		transport := l.getTransport(NetworkToLower(network))
+		if transport == nil {
+			failures = errors.Join(failures, fmt.Errorf("transport %s is not supported", network))
+			continue
+		}
+		if req.Laddr.IP != nil && candidate.IP != nil && (req.Laddr.IP.To4() != nil) != (candidate.IP.To4() != nil) {
+			failures = errors.Join(failures, fmt.Errorf("candidate %s does not match local IP family %s", candidate.IP, req.Laddr.IP))
+			continue
+		}
+		remote := Addr{IP: candidate.IP, Port: candidate.Port, Zone: candidate.Zone, Hostname: peerName}
+		if network == "TLS" || network == "WSS" {
+			remote.poolDomain = peerName
+		}
+		c := Connection(nil)
+		fixed := req.Laddr.IP != nil && req.Laddr.Port > 0
+		if fixed && network == "UDP" {
+			c = transport.GetConnection(req.Laddr.String())
+		} else if fixed || l.connectionReuse {
+			c = transport.GetConnection(remote.poolKey())
+		}
+		if c != nil && (fixed && c.LocalAddr().String() != req.Laddr.String() || (network == "TLS" || network == "WSS") && !secureConnectionAuthorized(c, peerName)) {
+			_, _ = c.TryClose()
+			c = nil
+		}
+		if c == nil {
+			c, err = transport.CreateConnection(ctx, req.Laddr, remote, l.handleMessage)
+			if err != nil {
+				failures = errors.Join(failures, err)
+				continue
+			}
+		}
+		req.raddr = remote
+		req.SetTransport(network)
+		via.Transport = network
+		if err := l.overrideSentBy(c, via); err != nil {
+			_, _ = c.TryClose()
+			return nil, err
+		}
+		// The final sent-by can push a near-threshold datagram over the budget.
+		if network == "UDP" && !l.allowLargeUDP {
+			data, err := requestSizeBytes(req)
+			if err != nil {
+				_, _ = c.TryClose()
+				return nil, err
+			}
+			if len(data) > l.udpMTU {
+				_, _ = c.TryClose()
+				req.SetTransport(l.udpFallback)
+				via.Transport = l.udpFallback
+				via.Host = ""
+				via.Port = 0
+				return l.ClientRequestConnection(ctx, req)
+			}
+		}
+		return c, nil
+	}
+	if failures == nil {
+		failures = fmt.Errorf("resolver returned no SIP destinations")
+	}
+	return nil, failures
 }
 
 // serverRequestConnection implements serving connection when response needs to be returned
@@ -496,12 +645,22 @@ func (l *TransportLayer) ClientRequestConnection(ctx context.Context, req *Reque
 // NOTE: this normally should be called one time for request transaction
 func (l *TransportLayer) serverRequestConnection(ctx context.Context, req *Request) (c Connection, err error) {
 	network := NetworkToLower(req.Transport())
+	l.normalizeRequestVia(req)
 	transport := l.getTransport(network)
 	if transport == nil {
 		return nil, fmt.Errorf("transport %s is not supported", network)
 	}
 
 	sourceAddr := req.MessageData.Source()
+	if req.receivedConnection != nil && !connectionClosed(req.receivedConnection) {
+		if network == "udp" {
+			h, p := req.sourceViaHostPort()
+			req.raddr = Addr{IP: net.ParseIP(h), Port: p, Hostname: h}
+		}
+		if req.receivedConnection.Ref(1) > 0 {
+			return req.receivedConnection, nil
+		}
+	}
 	if IsReliable(network) && sourceAddr != "" {
 		// If the "sent-protocol" is a reliable transport protocol such as
 		//  TCP or SCTP, or TLS over those, the response MUST be sent using
@@ -605,34 +764,20 @@ func (l *TransportLayer) serverRequestConnection(ctx context.Context, req *Reque
 	return c, err
 }
 
-func (l *TransportLayer) resolveRemoteAddr(ctx context.Context, network string, host string, port int, sipScheme string, raddr *Addr) error {
-	raddr.Hostname = host
-	raddr.Port = port
-	if raddr.Port == 0 {
-		// Use default port for transport
-		raddr.Port = DefaultPort(network)
+func (l *TransportLayer) resolveRemoteAddr(ctx context.Context, network, host string, port int, sipScheme string, raddr *Addr) error {
+	resolver := l.resolver
+	if resolver == nil {
+		resolver = &DNSResolver{DNS: l.dnsResolver, PreferIP: l.dnsPreferIP}
 	}
-
-	netaddr, err := netip.ParseAddr(host)
-	// dns srv lookup
-	if err != nil || !netaddr.IsValid() {
-		// 	// https://datatracker.ietf.org/doc/html/rfc3263#section-5
-		// 	// NOTE: Full RFC may require we do this differentely
-		// 	// Whe port exists AAAA is used otherwise it should go immediately by SRV
-		// 	// In our case we do both by default
-
-		if err := l.resolveAddr(ctx, network, host, sipScheme, raddr); err != nil {
-			return err
-		}
-
-		// We have did this before. This fixes only UDP as it is connectionless protocol
-		// Now this is fixed with extra raddr var, in order to avoid Destination changes done by user
-		// req.SetDestination(raddr.String())
-		return nil
+	candidates, err := resolver.Resolve(ctx, ResolveTarget{Host: host, Transport: network, Port: port, ExplicitPort: port > 0, Secure: strings.EqualFold(sipScheme, "sips")})
+	if err != nil {
+		return err
 	}
-
-	ipBytes := netaddr.As16()
-	raddr.IP = net.IP(ipBytes[:])
+	if len(candidates) == 0 {
+		return fmt.Errorf("no resolved SIP destinations")
+	}
+	candidate := candidates[0]
+	*raddr = Addr{Hostname: host, IP: candidate.IP, Port: candidate.Port, Zone: candidate.Zone}
 	return nil
 }
 
@@ -644,7 +789,7 @@ func (l *TransportLayer) overrideSentBy(c Connection, viaHop *ViaHeader) error {
 
 	// TODO: can we have non string LAddr to avoid parsing
 	la := c.LocalAddr()
-	laStr := la.String()
+	laStr := sctpPrimaryAddress(la)
 
 	host, port, err := ParseAddr(laStr)
 	if err != nil {
@@ -725,6 +870,9 @@ func (l *TransportLayer) resolveAddrIP(ctx context.Context, hostname string, add
 		}
 	}
 
+	if len(ips) == 0 {
+		return fmt.Errorf("no IP records for %s", hostname)
+	}
 	addr.IP = ips[0].IP
 	addr.Zone = ips[0].Zone
 	return nil
@@ -732,26 +880,24 @@ func (l *TransportLayer) resolveAddrIP(ctx context.Context, hostname string, add
 
 func (l *TransportLayer) resolveAddrSRV(ctx context.Context, network string, hostname string, sipScheme string, addr *Addr) error {
 	log := l.log
-	var proto string
-	switch network {
-	case "udp", "udp4", "udp6":
-		proto = "udp"
-	case "tls":
-		proto = "tls"
-	default:
-		proto = "tcp"
+	service, proto, err := SIPSRVService(network)
+	if err != nil {
+		return err
 	}
 
 	log.Debug("Doing SRV lookup", "scheme", sipScheme, "proto", proto, "host", hostname)
 
 	// The returned records are sorted by priority and randomized
 	// by weight within a priority.
-	_, addrs, err := l.dnsResolver.LookupSRV(ctx, sipScheme, proto, hostname)
+	_, addrs, err := l.dnsResolver.LookupSRV(ctx, service, proto, hostname)
 	if err != nil {
 		return fmt.Errorf("fail to lookup SRV for %q: %w", hostname, err)
 	}
 
 	log.Debug("SRV resolved", "addrs", addrs)
+	if len(addrs) == 0 {
+		return fmt.Errorf("no SRV records for %s", hostname)
+	}
 	record := addrs[0]
 
 	ips, err := l.dnsResolver.LookupIP(ctx, "ip", record.Target)
@@ -760,6 +906,9 @@ func (l *TransportLayer) resolveAddrSRV(ctx context.Context, network string, hos
 	}
 
 	log.Debug("SRV resolved IPS", "ips", ips, "target", record.Target)
+	if len(ips) == 0 {
+		return fmt.Errorf("no IP records for %s", record.Target)
+	}
 	addr.IP = ips[0]
 	addr.Port = int(record.Port)
 
@@ -789,6 +938,8 @@ func (l *TransportLayer) Pool(network string) *ConnectionPool {
 		return l.tls.pool
 	case "ws":
 		return l.ws.pool
+	case "sctp":
+		return l.sctp.pool
 	case "wss":
 		return l.wss.pool
 	default:
@@ -838,6 +989,8 @@ func (l *TransportLayer) getTransport(network string) transport {
 		return l.tls
 	case "ws":
 		return l.ws
+	case "sctp":
+		return l.sctp
 	case "wss":
 		return l.wss
 	}
@@ -845,7 +998,7 @@ func (l *TransportLayer) getTransport(network string) transport {
 }
 
 func (l *TransportLayer) allTransports() []transport {
-	return []transport{l.udp, l.tcp, l.tls, l.ws, l.wss}
+	return []transport{l.udp, l.tcp, l.tls, l.ws, l.wss, l.sctp}
 }
 
 func IsReliable(network string) bool {
@@ -893,4 +1046,19 @@ func NetworkToUpper(network string) string {
 	default:
 		return ASCIIToUpper(network)
 	}
+}
+
+// SCTPTransport returns the configured SCTP transport, including on unsupported platforms.
+func (l *TransportLayer) SCTPTransport() *TransportSCTP    { return l.sctp }
+func (l *TransportLayer) ServeSCTP(c *sctp.Listener) error { return l.ServeSCTPWithReady(c, nil) }
+func (l *TransportLayer) ServeSCTPWithReady(c *sctp.Listener, ready func()) error {
+	addr, ok := c.Addr().(*sctp.Addr)
+	if !ok {
+		return fmt.Errorf("invalid SCTP listener address")
+	}
+	l.addListenPort("sctp", int(addr.Port))
+	if ready != nil {
+		ready()
+	}
+	return l.sctp.Serve(c, l.handleMessage)
 }

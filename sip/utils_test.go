@@ -66,13 +66,29 @@ func TestResolveInterfaceIP(t *testing.T) {
 	assert.False(t, ip.IsLoopback())
 	assert.NotNil(t, ip.To4())
 
-	ip, iface, err = ResolveInterfacesIP("ip6", nil)
-	require.NoError(t, err)
-	require.NotNil(t, ip)
+	hasIPv6 := false
+	if ifaces, ifErr := net.Interfaces(); ifErr == nil {
+		for _, ifc := range ifaces {
+			if ifc.Flags&net.FlagUp == 0 || ifc.Flags&net.FlagLoopback != 0 {
+				continue
+			}
+			addrs, _ := ifc.Addrs()
+			for _, a := range addrs {
+				if ipn, ok := a.(*net.IPNet); ok && ipn.IP.To4() == nil && !ipn.IP.IsLoopback() {
+					hasIPv6 = true
+				}
+			}
+		}
+	}
+	if hasIPv6 {
+		ip, iface, err = ResolveInterfacesIP("ip6", nil)
+		require.NoError(t, err)
+		require.NotNil(t, ip)
 
-	t.Log(ip.String(), len(ip), iface.Name)
-	assert.False(t, ip.IsLoopback())
-	assert.Nil(t, ip.To4())
+		t.Log(ip.String(), len(ip), iface.Name)
+		assert.False(t, ip.IsLoopback())
+		assert.Nil(t, ip.To4())
+	}
 
 	ipnet := net.IPNet{
 		IP:   net.ParseIP("127.0.0.1"),

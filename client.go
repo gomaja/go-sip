@@ -458,6 +458,7 @@ func ClientRequestRegisterBuild(c *Client, r *sip.Request) error {
 }
 
 func clientRequestCreateVia(c *Client, r *sip.Request) *sip.ViaHeader {
+	r.TransportDiscovery = r.MessageData.Transport() == "" && r.Via() == nil
 	// TODO
 	// A client that sends a request to a multicast address MUST add the
 	// "maddr" parameter to its Via header field value containing the

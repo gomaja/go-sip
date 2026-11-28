@@ -124,7 +124,8 @@ func poolTestConnection() *TCPConnection {
 func BenchmarkConnectionPool(b *testing.B) {
 	pool := newConnectionPool()
 
-	for i := 0; i < b.N; i++ {
+	i := 0
+	for b.Loop() {
 		conn := &TCPConnection{Conn: &fakes.TCPConn{
 			LAddr:  net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 5060},
 			RAddr:  net.TCPAddr{IP: net.ParseIP("127.0.0.2"), Port: 5060},
@@ -140,5 +141,6 @@ func BenchmarkConnectionPool(b *testing.B) {
 		if c != conn {
 			b.Fatal("mismatched function")
 		}
+		i++
 	}
 }

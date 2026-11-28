@@ -10,6 +10,7 @@ import (
 	"net"
 	"strings"
 
+	"github.com/gomaja/go-sctp"
 	"github.com/gomaja/go-sip/sip"
 )
 
@@ -98,7 +99,7 @@ func newBaseServer(ua *UserAgent, options ...ServerOption) (*Server, error) {
 }
 
 // ListenAndServe starts an unsecured listener.
-// Network supported: udp, tcp, ws
+// Network supported: udp, tcp, ws, sctp (including their address-family variants).
 func (srv *Server) ListenAndServe(ctx context.Context, network string, addr string) error {
 	network = strings.ToLower(network)
 
@@ -122,6 +123,14 @@ func (srv *Server) ListenAndServe(ctx context.Context, network string, addr stri
 		defer stopWatch()
 		return srv.tp.ServeUDPWithReady(udpConn, func() { listenReadyCtx(ctx, "udp", udpConn.LocalAddr().String()) })
 
+	case "sctp", "sctp4", "sctp6":
+		listener, err := srv.tp.SCTPTransport().Listen(network, addr)
+		if err != nil {
+			return fmt.Errorf("listen SCTP: %w", err)
+		}
+		stopWatch := srv.watchServeContext(ctx, listener)
+		defer stopWatch()
+		return srv.tp.ServeSCTPWithReady(listener, func() { listenReadyCtx(ctx, "sctp", listener.Addr().String()) })
 	case "tcp", "tcp4", "tcp6":
 		laddr, err := net.ResolveTCPAddr(network, addr)
 		if err != nil {
@@ -177,7 +186,7 @@ func (srv *Server) ListenAndServeTLS(ctx context.Context, network string, addr s
 			return fmt.Errorf("fail to resolve address. err=%w", err)
 		}
 
-		listener, err := tls.Listen(tcpNetwork, laddr.String(), conf)
+		listener, err := tls.Listen(tcpNetwork, laddr.String(), listenerTLSConfig(conf))
 		if err != nil {
 			return fmt.Errorf("listen tls error. err=%w", err)
 		}
@@ -194,6 +203,18 @@ func (srv *Server) ListenAndServeTLS(ctx context.Context, network string, addr s
 	}
 
 	return sip.ErrTransportNotSuported
+}
+
+func listenerTLSConfig(conf *tls.Config) *tls.Config {
+	if conf == nil {
+		return nil
+	}
+	conf = conf.Clone()
+	// RFC 8996 §3: TLS 1.0 and TLS 1.1 must not be negotiated.
+	if conf.MinVersion == 0 {
+		conf.MinVersion = tls.VersionTLS12
+	}
+	return conf
 }
 
 // watchServeContext closes the listener on cancellation and joins its watcher on return.
@@ -237,6 +258,11 @@ func (srv *Server) ServeUDP(l net.PacketConn) error {
 // ServeTCP starts serving request on TCP type listener.
 func (srv *Server) ServeTCP(l net.Listener) error {
 	return srv.tp.ServeTCP(l)
+}
+
+// ServeSCTP starts serving SIP messages on an SCTP association listener.
+func (srv *Server) ServeSCTP(l *sctp.Listener) error {
+	return srv.tp.ServeSCTP(l)
 }
 
 // ServeTLS starts serving request on TLS type listener.

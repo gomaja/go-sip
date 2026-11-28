@@ -5,6 +5,7 @@ import (
 	"io"
 	"net"
 	"testing"
+	"time"
 )
 
 type TCPConn struct {
@@ -92,3 +93,8 @@ func (c *TCPListener) Close() error {
 func (c *TCPListener) Addr() net.Addr {
 	return &c.LAddr
 }
+
+// SetDeadline is inert on the in-memory reader and writer.
+func (c *TCPConn) SetDeadline(time.Time) error      { return nil }
+func (c *TCPConn) SetReadDeadline(time.Time) error  { return nil }
+func (c *TCPConn) SetWriteDeadline(time.Time) error { return nil }
