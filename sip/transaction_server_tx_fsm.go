@@ -327,6 +327,14 @@ func (tx *ServerTx) passResp() {
 	if lastResp == nil {
 		return
 	}
+	wireResp := lastResp
+	if tx.responsePrepared {
+		tx.lastResponseTemplate = tx.responseTemplate
+	} else if lastResp == tx.lastResponse && tx.lastResponseTemplate != nil {
+		wireResp = tx.lastResponseTemplate
+	} else {
+		tx.lastResponseTemplate = lastResp
+	}
 	tx.lastResponse = lastResp
 	if tx.accepted && lastResp.IsSuccess() && lastResp.To() != nil {
 		if tx.acceptedResponses == nil {
@@ -335,5 +343,5 @@ func (tx *ServerTx) passResp() {
 		tag, _ := lastResp.To().Params.Get("tag")
 		tx.acceptedResponses[tag] = lastResp.Clone()
 	}
-	tx.deferWrite(lastResp, func(err error) { tx.spinFsmWithError(server_input_transport_err, err) })
+	tx.deferWrite(wireResp, func(err error) { tx.spinFsmWithError(server_input_transport_err, err) }, tx.responsePrepared)
 }

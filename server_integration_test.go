@@ -123,13 +123,14 @@ func TestIntegrationClientServer(t *testing.T) {
 		srv, err := NewServer(ua)
 		require.NoError(t, err)
 
-		srv.OnInvite(func(req *sip.Request, tx sip.ServerTransaction) {
+		srv.OnInvite(func(ctx context.Context, req *sip.Request, tx sip.ServerTransaction) error {
 			t.Log("Invite received")
 			res := sip.NewResponseFromRequest(req, 200, "OK", nil)
 			if err := tx.Respond(res); err != nil {
 				t.Fatal(err)
 			}
 			<-tx.Done()
+			return nil
 		})
 
 		// Trick to make sure we are listening
@@ -204,11 +205,12 @@ func TestIntegrationServerResponse(t *testing.T) {
 	srv, _ := NewServer(ua)
 
 	serverResDestination := atomic.Pointer[string]{}
-	srv.OnOptions(func(req *sip.Request, tx sip.ServerTransaction) {
+	srv.OnOptions(func(ctx context.Context, req *sip.Request, tx sip.ServerTransaction) error {
 		res := sip.NewResponseFromRequest(req, 200, "", nil)
 		dst := res.Destination()
 		serverResDestination.Store(&dst)
 		require.NoError(t, tx.Respond(res))
+		return nil
 	})
 
 	ludp, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 15151})
@@ -288,12 +290,13 @@ func BenchmarkIntegrationClientServer(t *testing.B) {
 		srv, err := NewServer(ua)
 		require.NoError(t, err)
 
-		srv.OnInvite(func(req *sip.Request, tx sip.ServerTransaction) {
+		srv.OnInvite(func(ctx context.Context, req *sip.Request, tx sip.ServerTransaction) error {
 			res := sip.NewResponseFromRequest(req, 200, "OK", nil)
 			if err := tx.Respond(res); err != nil {
 				t.Fatal(err)
 			}
 			<-tx.Done()
+			return nil
 		})
 
 		// Trick to make sure we are listening

@@ -12,13 +12,13 @@ type ServerTxRecorder struct {
 	c *connRecorder
 }
 
-func NewServerTxRecorder(req *sip.Request) *ServerTxRecorder {
+func NewServerTxRecorder(req *sip.Request, timers ...sip.TimerConfig) *ServerTxRecorder {
 	key, err := sip.ServerTxKeyMake(req)
 	if err != nil {
 		panic(err)
 	}
 	conn := newConnRecorder()
-	stx := sip.NewServerTx(key.String(), req, conn, slog.Default())
+	stx := sip.NewServerTx(key.String(), req, conn, slog.Default(), timers...)
 	if err := stx.Init(); err != nil {
 		panic(err)
 	}

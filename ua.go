@@ -1,14 +1,21 @@
 package gosip
 
 import (
+	"context"
 	"crypto/tls"
+	"errors"
 	"net"
+	"sync"
 
 	"github.com/gomaja/go-sip/sip"
 )
 
 type UserAgent struct {
 	name        string
+	product     string
+	mu          sync.Mutex
+	servers     []*Server
+	stopping    bool
 	timers      *sip.TimerConfig
 	hostname    string
 	dnsResolver *net.Resolver
@@ -128,6 +135,19 @@ func NewUA(options ...UserAgentOption) (*UserAgent, error) {
 }
 
 func (ua *UserAgent) Close() error {
+	ua.mu.Lock()
+	ua.stopping = true
+	servers := append([]*Server(nil), ua.servers...)
+	ua.mu.Unlock()
+	for _, srv := range servers {
+		srv.mu.Lock()
+		srv.stopping = true
+		srv.shutdownCancel()
+		for closer := range srv.listeners {
+			_ = closer.Close()
+		}
+		srv.mu.Unlock()
+	}
 	// stop transaction layer
 	ua.tx.Close()
 
@@ -153,3 +173,25 @@ func (ua *UserAgent) TransactionLayer() *sip.TransactionLayer {
 
 // Timers returns a value copy of the UA configuration.
 func (ua *UserAgent) Timers() sip.TimerConfig { return ua.tx.Timers() }
+
+// WithUserAgentProduct sets the User-Agent and Server product identification.
+func WithUserAgentProduct(product string) UserAgentOption {
+	return func(ua *UserAgent) error { ua.product = product; return nil }
+}
+
+// Shutdown drains servers and transactions, then releases all transports.
+func (ua *UserAgent) Shutdown(ctx context.Context) error {
+	ua.mu.Lock()
+	ua.stopping = true
+	servers := append([]*Server(nil), ua.servers...)
+	ua.mu.Unlock()
+	for _, srv := range servers {
+		srv.beginShutdown()
+	}
+	var err error
+	for _, srv := range servers {
+		err = errors.Join(err, srv.Shutdown(ctx))
+	}
+	err = errors.Join(err, ua.tx.Shutdown(ctx))
+	return errors.Join(err, ua.tp.Close())
+}

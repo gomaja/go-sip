@@ -4,12 +4,13 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
+	"strings"
 
 	"github.com/google/uuid"
-	"github.com/icholy/digest"
 
 	"github.com/gomaja/go-sip/sip"
 )
@@ -17,6 +18,10 @@ import (
 func Init() {
 	uuid.EnableRandPool()
 }
+
+// ClientRequestWriter is an optional direct-write test seam. ACK must bypass
+// client transactions (RFC 3261 §13.2.2.4).
+type ClientRequestWriter interface{ WriteRequest(req *sip.Request) error }
 
 type ClientTransactionRequester interface {
 	Request(ctx context.Context, req *sip.Request) (sip.ClientTransaction, error)
@@ -29,7 +34,9 @@ type Client struct {
 	rport bool
 	log   *slog.Logger
 
-	connAddr sip.Addr
+	connAddr      sip.Addr
+	outboundProxy *sip.Uri
+	Digest        *DigestClient
 
 	// TxRequester allows you to use your transaction requester instead default from transaction layer
 	// Useful only for testing
@@ -39,6 +46,40 @@ type Client struct {
 }
 
 type ClientOption func(c *Client) error
+
+// WithClientOutboundProxy adds a loose route only to requests outside a dialog.
+// RFC 3261 §§8.1.1.1, 12.2.1.1.
+func WithClientOutboundProxy(uri sip.Uri) ClientOption {
+	return func(c *Client) error {
+		if uri.Host == "" || (uri.Scheme != "" && !strings.EqualFold(uri.Scheme, "sip") && !strings.EqualFold(uri.Scheme, "sips")) {
+			return fmt.Errorf("invalid outbound proxy URI")
+		}
+		c.outboundProxy = uri.Clone()
+		c.outboundProxy.UriParams.Add("lr", "")
+		return nil
+	}
+}
+
+func (c *Client) prepareWireRequest(req *sip.Request) {
+	c.applyOutboundProxy(req)
+	if c.UserAgent != nil && c.product != "" && req.GetHeader("User-Agent") == nil {
+		req.AppendHeader(sip.NewHeader("User-Agent", c.product))
+	}
+}
+
+func (c *Client) applyOutboundProxy(req *sip.Request) {
+	if c.outboundProxy == nil {
+		return
+	}
+	if to := req.To(); to != nil && to.Params.Has("tag") {
+		return
+	}
+	// Repeated retries must not accumulate the configured route.
+	if route := req.Route(); route != nil && route.Address.String() == c.outboundProxy.String() {
+		return
+	}
+	req.PrependHeader(&sip.RouteHeader{Address: *c.outboundProxy.Clone()})
+}
 
 // WithClientLogger allows customizing client logger
 func WithClientLogger(logger *slog.Logger) ClientOption {
@@ -112,6 +153,7 @@ func WithClientAddr(addr string) ClientOption {
 func NewClient(ua *UserAgent, options ...ClientOption) (*Client, error) {
 	c := &Client{
 		UserAgent: ua,
+		Digest:    &DigestClient{},
 		log:       sip.DefaultLogger().With("caller", "Client"),
 	}
 
@@ -162,6 +204,8 @@ func (c *Client) TransactionRequest(ctx context.Context, req *sip.Request, optio
 		}
 	}
 
+	c.prepareWireRequest(req)
+
 	if c.TxRequester != nil {
 		return c.TxRequester.Request(ctx, req)
 	}
@@ -189,6 +233,8 @@ func (c *Client) newTransaction(ctx context.Context, req *sip.Request, onConnect
 			}
 		}
 	}
+
+	c.prepareWireRequest(req)
 
 	if c.TxRequester != nil {
 		return c.TxRequester.Request(ctx, req)
@@ -241,28 +287,59 @@ func (c *Client) Do(ctx context.Context, req *sip.Request, opts ...ClientRequest
 }
 
 type DigestAuth struct {
+	// AllowMD5 explicitly permits legacy MD5 challenges (RFC 8760 §2.4).
+	AllowMD5 bool
 	Username string
 	Password string
 }
 
 // DoDigestAuth  will apply digest authentication if initial request is chalenged by 401 or 407.
 func (c *Client) DoDigestAuth(ctx context.Context, req *sip.Request, res *sip.Response, auth DigestAuth) (*sip.Response, error) {
-	tx, err := c.TransactionDigestAuth(ctx, req, res, auth)
-	if err != nil {
-		return nil, err
+	failures, stales := 0, 0
+	for {
+		challenge, _, err := selectDigestChallenge(res, auth.AllowMD5)
+		if err != nil {
+			return nil, err
+		}
+		if challenge.Stale {
+			stales++
+			if stales > 16 {
+				return nil, ErrAuthRetriesExhausted
+			}
+		} else {
+			failures++
+			if failures > maxAuthAttempts {
+				return nil, ErrAuthRetriesExhausted
+			}
+		}
+		tx, err := c.TransactionDigestAuth(ctx, req, res, auth)
+		if err != nil {
+			return nil, err
+		}
+		res, err = waitDigestResponse(ctx, tx)
+		tx.Terminate()
+		if err != nil {
+			return nil, err
+		}
+		if res.StatusCode != sip.StatusUnauthorized && res.StatusCode != sip.StatusProxyAuthRequired {
+			return res, nil
+		}
 	}
-	defer tx.Terminate()
+}
+
+func waitDigestResponse(ctx context.Context, tx sip.ClientTransaction) (*sip.Response, error) {
 	for {
 		select {
-		case res := <-tx.Responses():
+		case res, ok := <-tx.Responses():
+			if !ok || res == nil {
+				return nil, fmt.Errorf("digest transaction closed: %w", tx.Err())
+			}
 			if res.IsProvisional() {
 				continue
 			}
 			return res, nil
-
 		case <-tx.Done():
-			return nil, tx.Err()
-
+			return nil, errors.Join(errors.New("digest transaction terminated"), tx.Err())
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
@@ -272,35 +349,15 @@ func (c *Client) DoDigestAuth(ctx context.Context, req *sip.Request, res *sip.Re
 // TransactionDigestAuth will apply digest authentication if initial request is chalenged by 401 or 407.
 // It returns new transaction that is created for this request
 func (c *Client) TransactionDigestAuth(ctx context.Context, req *sip.Request, res *sip.Response, auth DigestAuth) (sip.ClientTransaction, error) {
-	if res.StatusCode == sip.StatusProxyAuthRequired {
-		return digestProxyAuthRequest(ctx, c, req, res, digest.Options{
-			Method:   req.Method.String(),
-			URI:      req.Recipient.Addr(),
-			Username: auth.Username,
-			Password: auth.Password,
-		})
-	}
-
-	return c.digestTransactionRequest(ctx, req, res, digest.Options{
-		Method:   req.Method.String(),
-		URI:      req.Recipient.Addr(),
-		Username: auth.Username,
-		Password: auth.Password,
-	})
-}
-
-// digestTransactionRequest does basic digest auth
-func (c *Client) digestTransactionRequest(ctx context.Context, req *sip.Request, res *sip.Response, opts digest.Options) (sip.ClientTransaction, error) {
-	if err := digestAuthApply(req, res, opts); err != nil {
+	if _, err := c.Digest.Apply(req, res, auth); err != nil {
 		return nil, err
 	}
-
-	cseq := req.CSeq()
-	cseq.SeqNo++
-
+	if req.CSeq() == nil {
+		return nil, fmt.Errorf("digest retry requires CSeq")
+	}
+	req.CSeq().SeqNo++
 	req.RemoveHeader("Via")
-	tx, err := c.TransactionRequest(ctx, req, ClientRequestAddVia)
-	return tx, err
+	return c.TransactionRequest(ctx, req, ClientRequestAddVia)
 }
 
 // WriteRequest sends request directly to transport layer
@@ -323,8 +380,15 @@ func (c *Client) WriteRequest(req *sip.Request, options ...ClientRequestOption) 
 }
 
 func (c *Client) writeReq(req *sip.Request) error {
+	c.prepareWireRequest(req)
+	if writer, ok := c.TxRequester.(ClientRequestWriter); ok {
+		return writer.WriteRequest(req)
+	}
 	if c.TxRequester != nil {
-		_, err := c.TxRequester.Request(context.TODO(), req)
+		tx, err := c.TxRequester.Request(context.TODO(), req)
+		if tx != nil {
+			tx.Terminate()
+		}
 		return err
 	}
 	return c.tp.WriteMsg(req)
@@ -407,6 +471,9 @@ func clientRequestBuildReq(c *Client, req *sip.Request) error {
 	}
 
 	req.PrependHeader(mustHeader...)
+	if req.GetHeader("User-Agent") == nil && c.product != "" {
+		req.AppendHeader(sip.NewHeader("User-Agent", c.product))
+	}
 
 	if req.Body() == nil {
 		req.SetBody(nil)
@@ -536,69 +603,6 @@ func ClientRequestIncreaseCSEQ(c *Client, req *sip.Request) error {
 		cseq.MethodName = req.Method
 	}
 	return nil
-}
-
-func digestProxyAuthApply(req *sip.Request, res *sip.Response, opts digest.Options) error {
-	authHeader := res.GetHeader("Proxy-Authenticate")
-	if authHeader == nil {
-		return fmt.Errorf("no Proxy-Authenticate header present")
-	}
-	chal, err := digest.ParseChallenge(authHeader.Value())
-	if err != nil {
-		return fmt.Errorf("fail to parse challenge authHeader=%q: %w", authHeader.Value(), err)
-	}
-
-	// Fix lower case algorithm although not supported by rfc
-	chal.Algorithm = sip.ASCIIToUpper(chal.Algorithm)
-
-	// Reply with digest
-	cred, err := digest.Digest(chal, opts)
-	if err != nil {
-		return fmt.Errorf("fail to build digest: %w", err)
-	}
-
-	req.RemoveHeader("Proxy-Authorization")
-	req.AppendHeader(sip.NewHeader("Proxy-Authorization", cred.String()))
-	return nil
-}
-
-func digestAuthApply(req *sip.Request, res *sip.Response, opts digest.Options) error {
-	wwwAuth := res.GetHeader("WWW-Authenticate")
-	if wwwAuth == nil {
-		return fmt.Errorf("no WWW-Authenticate header present")
-	}
-
-	chal, err := digest.ParseChallenge(wwwAuth.Value())
-	if err != nil {
-		return fmt.Errorf("fail to parse chalenge wwwauth=%q: %w", wwwAuth.Value(), err)
-	}
-
-	// Fix lower case algorithm although not supported by rfc
-	chal.Algorithm = sip.ASCIIToUpper(chal.Algorithm)
-
-	// Reply with digest
-	cred, err := digest.Digest(chal, opts)
-	if err != nil {
-		return fmt.Errorf("fail to build digest: %w", err)
-	}
-
-	req.RemoveHeader("Authorization")
-	req.AppendHeader(sip.NewHeader("Authorization", cred.String()))
-	return nil
-}
-
-// digestProxyAuthRequest does basic digest auth with proxy header
-func digestProxyAuthRequest(ctx context.Context, client *Client, req *sip.Request, res *sip.Response, opts digest.Options) (sip.ClientTransaction, error) {
-	if err := digestProxyAuthApply(req, res, opts); err != nil {
-		return nil, err
-	}
-
-	cseq := req.CSeq()
-	cseq.SeqNo++
-
-	req.RemoveHeader("Via")
-	tx, err := client.TransactionRequest(ctx, req, ClientRequestAddVia)
-	return tx, err
 }
 
 func randUniform32() uint32 {

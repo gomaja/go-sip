@@ -148,17 +148,15 @@ func setupSipProxy(proxydst string, ip string) *gosip.Server {
 		}
 	}
 
-	var route = func(req *sip.Request, tx sip.ServerTransaction) {
+	var route = func(ctx context.Context, req *sip.Request, tx sip.ServerTransaction) error {
 		// If we are proxying to asterisk or other proxy -dst must be set
 		// Otherwise we will look on our registration entries
 		dst := getDestination(req)
 
 		if dst == "" {
 			reply(tx, req, 404, "Not found")
-			return
+			return nil
 		}
-
-		ctx := context.Background()
 
 		// The server transaction retains the inbound request for automatic responses.
 		// RFC 3261 §16.6: apply forwarding changes to a separate outgoing request.
@@ -169,7 +167,7 @@ func setupSipProxy(proxydst string, ip string) *gosip.Server {
 		if err != nil {
 			log.Error("RequestWithContext  failed", "error", err)
 			reply(tx, req, 500, "")
-			return
+			return nil
 		}
 		defer clTx.Terminate()
 
@@ -180,7 +178,7 @@ func setupSipProxy(proxydst string, ip string) *gosip.Server {
 
 			case res, more := <-clTx.Responses():
 				if !more {
-					return
+					return nil
 				}
 
 				res = res.Clone()
@@ -203,11 +201,11 @@ func setupSipProxy(proxydst string, ip string) *gosip.Server {
 			case <-clTx.Done():
 				if err := tx.Err(); err != nil {
 					if errors.Is(err, sip.ErrTransactionTerminated) {
-						return
+						return nil
 					}
 					log.Error("Client Transaction done with error", "error", err, "req", req.Method.String(), "callid", req.CallID().Value())
 				}
-				return
+				return nil
 
 			case m := <-tx.Acks():
 				// Acks can not be send directly trough destination
@@ -228,42 +226,42 @@ func setupSipProxy(proxydst string, ip string) *gosip.Server {
 							res, err := client.Do(ctx, r)
 							if err != nil {
 								log.Error("Canceling transaction failed", "error", err, "req", req.Method.String())
-								return
+								return nil
 							}
 							if res.StatusCode != 200 {
 								log.Error("Canceling transaction failed with non 200 code", "error", err, "req", req.Method.String())
-								return
+								return nil
 							}
-							return
+							return nil
 						}
 					}
 
 					if errors.Is(err, sip.ErrTransactionTerminated) {
-						return
+						return nil
 					}
 
 					log.Error("Transaction done with error", "error", err, "req", req.Method.String(), "callid", req.CallID().Value())
-					return
+					return nil
 				}
 				log.Debug("Transaction done", "req", req.Method.String())
-				return
+				return nil
 			}
 		}
 	}
 
-	var registerHandler = func(req *sip.Request, tx sip.ServerTransaction) {
+	var registerHandler = func(ctx context.Context, req *sip.Request, tx sip.ServerTransaction) error {
 		// https://www.rfc-editor.org/rfc/rfc3261#section-10.3
 		cont := req.Contact()
 		if cont == nil {
 			reply(tx, req, 404, "Missing address of record")
-			return
+			return nil
 		}
 
 		// We have a list of uris
 		uri := cont.Address
 		if uri.Host == host && uri.Port == port {
 			reply(tx, req, 401, "Contact address not provided")
-			return
+			return nil
 		}
 
 		addr := uri.Host + ":" + strconv.Itoa(uri.Port)
@@ -280,18 +278,19 @@ func setupSipProxy(proxydst string, ip string) *gosip.Server {
 
 		if err := tx.Respond(res); err != nil {
 			log.Error("Sending REGISTER OK failed", "error", err)
-			return
+			return nil
 		}
+		return nil
 	}
 
-	var inviteHandler = func(req *sip.Request, tx sip.ServerTransaction) {
-		route(req, tx)
+	var inviteHandler = func(ctx context.Context, req *sip.Request, tx sip.ServerTransaction) error {
+		return route(ctx, req, tx)
 	}
 
-	var ackHandler = func(req *sip.Request, tx sip.ServerTransaction) {
+	var ackHandler = func(ctx context.Context, req *sip.Request, tx sip.ServerTransaction) error {
 		dst := getDestination(req)
 		if dst == "" {
-			return
+			return nil
 		}
 		forwarded := req.Clone()
 		forwarded.SetDestination(dst)
@@ -299,14 +298,15 @@ func setupSipProxy(proxydst string, ip string) *gosip.Server {
 			log.Error("Send failed", "error", err)
 			reply(tx, req, 500, "")
 		}
+		return nil
 	}
 
-	var cancelHandler = func(req *sip.Request, tx sip.ServerTransaction) {
-		route(req, tx)
+	var cancelHandler = func(ctx context.Context, req *sip.Request, tx sip.ServerTransaction) error {
+		return route(ctx, req, tx)
 	}
 
-	var byeHandler = func(req *sip.Request, tx sip.ServerTransaction) {
-		route(req, tx)
+	var byeHandler = func(ctx context.Context, req *sip.Request, tx sip.ServerTransaction) error {
+		return route(ctx, req, tx)
 	}
 
 	srv.OnRegister(registerHandler)

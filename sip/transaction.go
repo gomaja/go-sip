@@ -31,8 +31,6 @@ func NewTimers(t1, t2, t4 time.Duration) TimerConfig {
 		TimerL: 64 * t1, TimerM: 64 * t1, Timer1xx: 200 * time.Millisecond}
 }
 
-const txSeparator = "__" // Dialog identifier separator; transaction matching uses typed keys.
-
 var TransactionFSMDebug bool
 
 var (
@@ -121,6 +119,7 @@ type baseTx struct {
 	ioReserved   bool
 	awaitWrite   bool
 	controlWrite bool
+	prepareWrite func(Message) (Message, error)
 	onClosed     func()
 	protocolDone chan struct{}
 	ioFinished   bool
@@ -444,6 +443,7 @@ type txIOJob struct {
 	onError  func(error)
 	result   chan error
 	usesSlot bool
+	prepared bool
 	cleanup  func()
 }
 
@@ -465,7 +465,7 @@ func (tx *baseTx) reserveIO() bool {
 
 // Writes are published in FSM order under mu; the sole worker never owns mu
 // while calling the transport. Cleanup has a reserved queue slot after writes.
-func (tx *baseTx) deferWrite(msg Message, onError func(error)) {
+func (tx *baseTx) deferWrite(msg Message, onError func(error), prepared ...bool) {
 	control := tx.controlWrite
 	tx.controlWrite = false
 	if !tx.ioReserved && !control {
@@ -478,7 +478,7 @@ func (tx *baseTx) deferWrite(msg Message, onError func(error)) {
 	}
 	tx.ioReserved = false
 	result := make(chan error, 1)
-	job := txIOJob{message: msg, onError: onError, result: result, usesSlot: !control}
+	job := txIOJob{message: msg, onError: onError, result: result, usesSlot: !control, prepared: len(prepared) > 0 && prepared[0]}
 	select {
 	case tx.ioQueue <- job:
 	default:
@@ -495,7 +495,13 @@ func (tx *baseTx) runIO() {
 			job.cleanup()
 			return
 		}
-		_, err := job.message.Marshal()
+		var err error
+		if tx.prepareWrite != nil && !job.prepared {
+			job.message, err = tx.prepareWrite(job.message)
+		}
+		if err == nil {
+			_, err = job.message.Marshal()
+		}
 		if err == nil {
 			if cause := tx.conn.WriteMsg(job.message); cause != nil {
 				err = wrapTransportError(cause)

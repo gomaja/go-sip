@@ -109,15 +109,15 @@ func TestDialogClientRequestRecordRouteHeaders(t *testing.T) {
 		assert.Equal(t, "uas.p2.com:5060", ack.Destination())
 		assert.NoError(t, s.WriteAck(ctx, ack))
 		assert.Equal(t, "sip:p1.com", ack.Recipient.String())
-		assert.Equal(t, "<sip:p1.com>", ack.Route().Value())
-		assert.Equal(t, "<sip:p2.com;lr>", ack.GetHeaders("Route")[1].Value())
+		assert.Equal(t, "<sip:p2.com;lr>", ack.Route().Value())
+		assert.Equal(t, "<sip:uas@uas.p2.com>", ack.GetHeaders("Route")[1].Value())
 
 		bye := newByeRequestUAC(s.InviteRequest, s.InviteResponse, nil)
 		_, err := s.Do(ctx, bye)
 		assert.ErrorIs(t, err, context.Canceled)
 		assert.Equal(t, "sip:p1.com", bye.Recipient.String())
-		assert.Equal(t, "<sip:p1.com>", bye.Route().Value())
-		assert.Equal(t, "<sip:p2.com;lr>", bye.GetHeaders("Route")[1].Value())
+		assert.Equal(t, "<sip:p2.com;lr>", bye.Route().Value())
+		assert.Equal(t, "<sip:uas@uas.p2.com>", bye.GetHeaders("Route")[1].Value())
 	})
 
 }
@@ -165,12 +165,13 @@ func TestDialogClientMultiResponses(t *testing.T) {
 		require.NoError(t, err)
 		go func() {
 			// Receive more provisional
-			for i := 0; i < 10; i++ {
+			for i := 0; i < 20; i++ {
 				d.inviteTx.(*sip.ClientTx).Receive(sip.NewResponseFromRequest(d.InviteRequest, 100, "Trying", nil))
 			}
+			d.inviteTx.(*sip.ClientTx).Receive(sip.NewResponseFromRequest(d.InviteRequest, 200, "OK", nil))
 		}()
 		err = d.WaitAnswer(context.TODO(), AnswerOptions{})
-		require.Error(t, err)
+		require.NoError(t, err)
 	})
 	t.Run("ProxyAuthLoop", func(t *testing.T) {
 		var sentReq *sip.Request
@@ -188,7 +189,7 @@ func TestDialogClientMultiResponses(t *testing.T) {
 		d, err := dua.Invite(context.TODO(), sip.Uri{User: "test", Host: "localhost"}, nil)
 		require.NoError(t, err)
 
-		err = d.WaitAnswer(context.TODO(), AnswerOptions{Password: "secret"})
+		err = d.WaitAnswer(context.TODO(), AnswerOptions{Username: "user", Password: "secret"})
 		require.Error(t, err)
 		assert.Equal(t, d.InviteRequest.CSeq().SeqNo, sentReq.CSeq().SeqNo)
 	})
@@ -209,7 +210,7 @@ func TestDialogClientMultiResponses(t *testing.T) {
 		d, err := dua.Invite(context.TODO(), sip.Uri{User: "test", Host: "localhost"}, nil)
 		require.NoError(t, err)
 
-		err = d.WaitAnswer(context.TODO(), AnswerOptions{Password: "secret"})
+		err = d.WaitAnswer(context.TODO(), AnswerOptions{Username: "user", Password: "secret"})
 		require.Error(t, err)
 		assert.Equal(t, d.InviteRequest.CSeq().SeqNo, sentReq.CSeq().SeqNo)
 	})
@@ -235,7 +236,7 @@ func TestDialogClientMultiResponses(t *testing.T) {
 		dua := DialogUA{Client: client}
 		d, err := dua.Invite(context.TODO(), sip.Uri{User: "test", Host: "localhost"}, nil)
 		require.NoError(t, err)
-		require.NoError(t, d.WaitAnswer(context.TODO(), AnswerOptions{Username: "user", Password: "secret"}))
+		require.NoError(t, d.WaitAnswer(context.TODO(), AnswerOptions{Username: "user", Password: "secret", AllowMD5: true}))
 		assert.Equal(t, 3, attempts)
 		auth := d.InviteRequest.GetHeaders("Proxy-Authorization")
 		require.Len(t, auth, 1)
@@ -263,7 +264,7 @@ func TestDialogClientMultiResponses(t *testing.T) {
 		dua := DialogUA{Client: client}
 		d, err := dua.Invite(context.TODO(), sip.Uri{User: "test", Host: "localhost"}, nil)
 		require.NoError(t, err)
-		require.NoError(t, d.WaitAnswer(context.TODO(), AnswerOptions{Username: "user", Password: "secret"}))
+		require.NoError(t, d.WaitAnswer(context.TODO(), AnswerOptions{Username: "user", Password: "secret", AllowMD5: true}))
 		assert.Equal(t, 3, attempts)
 		auth := d.InviteRequest.GetHeaders("Authorization")
 		require.Len(t, auth, 1)

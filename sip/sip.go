@@ -156,6 +156,8 @@ func getDialogIDFromMessage(msg Message, callId, toHeaderTag, fromHeaderTag *str
 	return nil
 }
 
+// DialogIDMake encodes the RFC 3261 §12 dialog tuple without delimiter collisions.
+// The returned identifier is opaque; callers must not split it into components.
 func DialogIDMake(callID, innerID, externalID string) string {
-	return strings.Join([]string{callID, innerID, externalID}, txSeparator)
+	return fmt.Sprintf("%q/%q/%q", callID, innerID, externalID)
 }

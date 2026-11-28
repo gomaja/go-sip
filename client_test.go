@@ -24,8 +24,8 @@ import (
 func TestClientRequestDecreaseMaxForward(t *testing.T) {
 	for _, value := range []uint32{0, 1, 2, 70} {
 		t.Run(fmt.Sprint(value), func(t *testing.T) {
-			req, err := sip.NewParser().ParseSIP([]byte(fmt.Sprintf(
-				"OPTIONS sip:example.com SIP/2.0\r\nMax-Forwards: %d\r\nContent-Length: 0\r\n\r\n", value)))
+			req, err := sip.NewParser().ParseSIP(fmt.Appendf(nil,
+				"OPTIONS sip:example.com SIP/2.0\r\nMax-Forwards: %d\r\nContent-Length: 0\r\n\r\n", value))
 			require.NoError(t, err)
 			request := req.(*sip.Request)
 			err = ClientRequestDecreaseMaxForward(nil, request)
@@ -323,9 +323,10 @@ func TestIntegrationClientViaBindHost(t *testing.T) {
 		require.NoError(t, err)
 
 		startTestServer(t, ctx, srv, "127.0.0.1:15099")
-		srv.OnOptions(func(req *sip.Request, tx sip.ServerTransaction) {
+		srv.OnOptions(func(ctx context.Context, req *sip.Request, tx sip.ServerTransaction) error {
 			res := sip.NewResponseFromRequest(req, 200, "OK", nil)
 			require.NoError(t, tx.Respond(res))
+			return nil
 		})
 	}
 
@@ -423,7 +424,7 @@ func BenchmarkClientTransactionRequestBuild(t *testing.B) {
 		WithClientHostname("10.0.0.0"),
 	)
 	require.NoError(t, err)
-	for i := 0; i < t.N; i++ {
+	for t.Loop() {
 		req := sip.NewRequest(sip.INVITE, sip.Uri{User: "test", Host: "localhost"})
 		require.NoError(t, clientRequestBuildReq(c, req))
 	}

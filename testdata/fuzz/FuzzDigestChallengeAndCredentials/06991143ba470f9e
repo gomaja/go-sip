@@ -1,0 +1,2 @@
+go test fuzz v1
+string("Digest reAlm=\"0\",nonCe=\"0\",Algorithm=SHA-256")

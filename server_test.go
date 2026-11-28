@@ -1,6 +1,7 @@
 package gosip
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -162,12 +163,13 @@ func TestUDPUAS(t *testing.T) {
 	// Register all handlers
 	var serverTxs []sip.ServerTransaction
 	for _, method := range allmethods {
-		srv.OnRequest(method, func(req *sip.Request, tx sip.ServerTransaction) {
+		srv.OnRequest(method, func(ctx context.Context, req *sip.Request, tx sip.ServerTransaction) error {
 			t.Log("New " + req.Method.String())
 			serverTxs = append(serverTxs, tx)
 			// Make all responses
 			res := sip.NewResponseFromRequest(req, 200, "OK", nil)
 			require.NoError(t, tx.Respond(res))
+			return nil
 		})
 	}
 
@@ -198,9 +200,9 @@ func TestUDPUAS(t *testing.T) {
 	}
 
 	// Test SIP NON allowed
-	srv.noRouteHandler = func(req *sip.Request, tx sip.ServerTransaction) {
+	srv.noRouteHandler = func(ctx context.Context, req *sip.Request, tx sip.ServerTransaction) error {
 		serverTxs = append(serverTxs, tx)
-		srv.defaultUnhandledHandler(req, tx)
+		return srv.defaultUnhandledHandler(ctx, req, tx)
 	}
 
 	req := createSimpleRequest("NONALLOWED", sender, recipment, "UDP")
@@ -211,7 +213,7 @@ func TestUDPUAS(t *testing.T) {
 
 	// Check are all server transaction dead
 	for _, tx := range serverTxs {
-		t.Logf("Waiting tx %q termination", tx.(*sip.ServerTx).Key())
+		t.Logf("Waiting tx %q termination", fmt.Sprintf("%v", tx))
 		<-tx.Done()
 	}
 }
@@ -264,12 +266,13 @@ func TestTCPUAS(t *testing.T) {
 	// Register all handlers
 	var serverTxs []sip.ServerTransaction
 	for _, method := range allmethods {
-		srv.OnRequest(method, func(req *sip.Request, tx sip.ServerTransaction) {
+		srv.OnRequest(method, func(ctx context.Context, req *sip.Request, tx sip.ServerTransaction) error {
 			t.Log("New " + req.Method.String())
 			serverTxs = append(serverTxs, tx)
 			// Make all responses
 			res := sip.NewResponseFromRequest(req, 200, "OK", nil)
 			require.NoError(t, tx.Respond(res))
+			return nil
 		})
 	}
 
@@ -299,9 +302,9 @@ func TestTCPUAS(t *testing.T) {
 	}
 
 	// Test SIP NON allowed
-	srv.noRouteHandler = func(req *sip.Request, tx sip.ServerTransaction) {
+	srv.noRouteHandler = func(ctx context.Context, req *sip.Request, tx sip.ServerTransaction) error {
 		serverTxs = append(serverTxs, tx)
-		srv.defaultUnhandledHandler(req, tx)
+		return srv.defaultUnhandledHandler(ctx, req, tx)
 	}
 
 	req := createSimpleRequest("NONALLOWED", sender, recipment, "TCP")
@@ -312,7 +315,7 @@ func TestTCPUAS(t *testing.T) {
 
 	// Check are all server transaction dead
 	for _, tx := range serverTxs {
-		t.Logf("Waiting tx %q termination", tx.(*sip.ServerTx).Key())
+		t.Logf("Waiting tx %q termination", fmt.Sprintf("%v", tx))
 		<-tx.Done()
 	}
 }
@@ -403,11 +406,12 @@ func ExampleServer_OnNoRoute() {
 	ua, _ := NewUA()
 	srv, _ := NewServer(ua)
 
-	srv.OnNoRoute(func(req *sip.Request, tx sip.ServerTransaction) {
+	srv.OnNoRoute(func(ctx context.Context, req *sip.Request, tx sip.ServerTransaction) error {
 		res := sip.NewResponseFromRequest(req, 405, "Method Not Allowed", nil)
 		// Send response directly and let transaction terminate
 		if err := srv.WriteResponse(res); err != nil {
 			srv.log.Error("respond '405 Method Not Allowed' failed", "error", err)
 		}
+		return nil
 	})
 }

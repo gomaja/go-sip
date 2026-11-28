@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -20,9 +22,12 @@ func defaultUnhandledRespHandler(r *Response) {
 }
 
 type TransactionLayer struct {
-	tpl           *TransportLayer
-	reqHandler    TransactionRequestHandler
-	unRespHandler UnhandledResponseHandler
+	responseHookMu      sync.RWMutex
+	responseHookFactory func(*Request, *ServerTx) (func(*Response) error, error)
+	stopping            atomic.Bool
+	tpl                 *TransportLayer
+	reqHandler          TransactionRequestHandler
+	unRespHandler       UnhandledResponseHandler
 
 	clientTransactions *transactionStore[ClientTxKey, *ClientTx]
 	serverTransactions *transactionStore[ServerTxKey, *ServerTx]
@@ -219,6 +224,20 @@ func (txl *TransactionLayer) rejectMalformedRequest(req *Request, reason error) 
 	res := NewResponseFromRequest(req, StatusBadRequest, "Bad Request", nil)
 
 	var err error
+	txl.responseHookMu.RLock()
+	factory := txl.responseHookFactory
+	txl.responseHookMu.RUnlock()
+	if factory != nil {
+		var hook func(*Response) error
+		hook, err = factory(req, nil)
+		if err == nil && hook != nil {
+			err = hook(res)
+		}
+	}
+	if err != nil {
+		txl.log.Error("Stateless response middleware failed", "error", err)
+		return
+	}
 	if req.receivedConnection != nil {
 		err = req.receivedConnection.WriteMsg(res)
 	} else {
@@ -270,8 +289,25 @@ func (txl *TransactionLayer) serverTxRequest(req *Request, key ServerTxKey) erro
 		return nil
 	}
 
+	if txl.stopping.Load() {
+		txl.serverTransactions.unlock()
+		_, _ = conn.TryClose()
+		return ErrTransactionTerminated
+	}
 	tx = NewServerTx(key.String(), req, conn, txl.log, txl.timers)
 	tx.allowNonInviteProvisional = txl.allowNonInviteProvisional
+	txl.responseHookMu.RLock()
+	factory := txl.responseHookFactory
+	txl.responseHookMu.RUnlock()
+	if factory != nil {
+		hook, hookErr := factory(req, tx)
+		if hookErr != nil {
+			txl.serverTransactions.unlock()
+			tx.Terminate()
+			return hookErr
+		}
+		tx.SetResponseHook(hook)
+	}
 	tx.onClosed = func() { txl.serverTransactions.drop(key) }
 	if err := tx.Init(); err != nil {
 		txl.serverTransactions.unlock()
@@ -376,12 +412,20 @@ func (txl *TransactionLayer) NewClientTransaction(ctx context.Context, req *Requ
 }
 
 func (txl *TransactionLayer) clientTxRequest(ctx context.Context, req *Request, key ClientTxKey) (*ClientTx, error) {
+	if txl.stopping.Load() {
+		return nil, ErrTransactionTerminated
+	}
 	conn, err := txl.tpl.ClientRequestConnection(ctx, req)
 	if err != nil {
 		return nil, fmt.Errorf("client transcation failed to request connection: %w", err)
 	}
 
 	txl.clientTransactions.lock()
+	if txl.stopping.Load() {
+		txl.clientTransactions.unlock()
+		_, _ = conn.TryClose()
+		return nil, ErrTransactionTerminated
+	}
 	_, exists := txl.clientTransactions.items[key]
 	if exists {
 		txl.clientTransactions.unlock()
@@ -426,6 +470,7 @@ func (txl *TransactionLayer) getServerTx(key ServerTxKey) (*ServerTx, bool) {
 }
 
 func (txl *TransactionLayer) Close() {
+	txl.stopping.Store(true)
 	txl.clientTransactions.terminateAll()
 	txl.serverTransactions.terminateAll()
 	txl.log.Debug("transaction layer closed")
@@ -466,4 +511,39 @@ func sameAckDialog(req *Request, res *Response) bool {
 	resTo, _ := res.To().Params.Get("tag")
 	resFrom, _ := res.From().Params.Get("tag")
 	return ok && remoteOK && to != "" && remote != "" && to == resTo && remote == resFrom && req.CallID().Value() == res.CallID().Value() && req.CSeq().SeqNo == res.CSeq().SeqNo
+}
+
+// Shutdown prevents new transactions and waits for existing transactions to finish.
+// A deadline forces termination of the remaining transactions.
+func (txl *TransactionLayer) Shutdown(ctx context.Context) error {
+	txl.stopping.Store(true)
+	var pending []Transaction
+	txl.clientTransactions.mu.RLock()
+	for _, tx := range txl.clientTransactions.items {
+		pending = append(pending, tx)
+	}
+	txl.clientTransactions.mu.RUnlock()
+	txl.serverTransactions.mu.RLock()
+	for _, tx := range txl.serverTransactions.items {
+		pending = append(pending, tx)
+	}
+	txl.serverTransactions.mu.RUnlock()
+	for _, tx := range pending {
+		select {
+		case <-tx.Done():
+		case <-ctx.Done():
+			txl.Close()
+			return ctx.Err()
+		}
+	}
+	return nil
+}
+
+// SetServerResponseHook configures a per-transaction hook before Init, including
+// automatically generated responses and retransmissions. The transaction is nil
+// for stateless malformed-request responses. A nil factory disables it.
+func (txl *TransactionLayer) SetServerResponseHook(factory func(*Request, *ServerTx) (func(*Response) error, error)) {
+	txl.responseHookMu.Lock()
+	txl.responseHookFactory = factory
+	txl.responseHookMu.Unlock()
 }

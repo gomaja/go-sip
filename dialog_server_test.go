@@ -46,9 +46,10 @@ func TestDialogServerByeRequest(t *testing.T) {
 	require.Equal(t, invite.CallID(), bye.CallID())
 
 	routes := bye.GetHeaders("Route")
-	assert.Equal(t, "<sip:P1:5060>", routes[0].Value())
-	assert.Equal(t, "<sip:P2:5060>", routes[1].Value())
-	assert.Equal(t, "<sip:P3:5060>", routes[2].Value())
+	assert.Equal(t, "sip:P1:5060", bye.Recipient.String())
+	assert.Equal(t, "<sip:P2:5060>", routes[0].Value())
+	assert.Equal(t, "<sip:P3:5060>", routes[1].Value())
+	assert.Equal(t, "<sip:uas:1234>", routes[2].Value())
 }
 
 func TestDialogServerTransactionCanceled(t *testing.T) {
@@ -118,6 +119,7 @@ func TestDialogServerRequestsWithinDialog(t *testing.T) {
 	ua, _ := NewUA()
 	defer testClose(t, ua)
 	cli, _ := NewClient(ua)
+	cli.TxRequester = &siptest.ClientTxRequester{OnRequest: func(req *sip.Request) *sip.Response { return sip.NewResponseFromRequest(req, 200, "OK", nil) }}
 
 	uasContact := sip.ContactHeader{
 		Address: sip.Uri{User: "test", Host: "127.0.0.200", Port: 5099},
@@ -146,9 +148,9 @@ func TestDialogServerRequestsWithinDialog(t *testing.T) {
 
 		byeWrongCseq := newByeRequestUAC(invite, sip.NewResponseFromRequest(invite, 200, "OK", nil), nil)
 		byeWrongCseq.CSeq().SeqNo--
-		tx = sip.NewServerTx("test", byeWrongCseq, conn, slog.Default())
-		require.NoError(t, tx.Init())
-		err = dialog.ReadBye(byeWrongCseq, tx)
+		byeWrongCseq.AppendHeader(sip.HeaderClone(invite.Via()))
+		recorder := siptest.NewServerTxRecorder(byeWrongCseq)
+		err = dialog.ReadBye(byeWrongCseq, recorder)
 		require.ErrorIs(t, err, ErrDialogInvalidCseq)
 	})
 
@@ -174,10 +176,10 @@ func TestDialogServerRequestsWithinDialog(t *testing.T) {
 		require.NoError(t, err)
 
 		bye := newByeRequestUAC(invite, sip.NewResponseFromRequest(invite, 200, "OK", nil), nil)
+		bye.CSeq().SeqNo++
 		bye.AppendHeader(sip.HeaderClone(invite.Via()))
-		tx = sip.NewServerTx("test-bye", bye, conn, slog.Default())
-		require.NoError(t, tx.Init())
-		err = dialog.ReadBye(bye, tx)
+		recorder := siptest.NewServerTxRecorder(bye)
+		err = dialog.ReadBye(bye, recorder)
 		require.NoError(t, err)
 	})
 }

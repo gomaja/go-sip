@@ -7,10 +7,14 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+
+	"github.com/google/uuid"
 )
 
 // Request RFC 3261 - 7.1.
 type Request struct {
+	localTag *requestLocalTag
 	MessageData
 	Method    RequestMethod
 	Recipient Uri
@@ -44,7 +48,7 @@ func NewRequest(method RequestMethod, recipient Uri) *Request {
 		recipient.Headers = recipient.Headers.clone()
 	}
 
-	req := &Request{}
+	req := &Request{localTag: &requestLocalTag{}}
 	req.SipVersion = "SIP/2.0"
 	// req.headers = newHeaders()
 	req.headers = headers{
@@ -298,6 +302,7 @@ func cloneRequest(req *Request) *Request {
 		req.Method,
 		*req.Recipient.Clone(),
 	)
+	newReq.localTag = req.localTagState()
 	newReq.SipVersion = req.SipVersion
 
 	for _, h := range req.CloneHeaders() {
@@ -316,4 +321,37 @@ func cloneRequest(req *Request) *Request {
 	newReq.viaNormalized = req.viaNormalized
 
 	return newReq
+}
+
+// LocalToTag returns one stable local tag for this request exchange, shared by
+// clones and all responses (RFC 3261 §8.2.6.2). It never modifies request headers.
+func (req *Request) LocalToTag() string {
+	state := req.localTagState()
+	state.once.Do(func() {
+		if to := req.To(); to != nil {
+			state.tag, _ = to.Params.Get("tag")
+		}
+		if state.tag == "" {
+			state.tag = uuid.NewString()
+		}
+	})
+	return state.tag
+}
+
+type requestLocalTag struct {
+	once sync.Once
+	tag  string
+}
+
+// Protect lazy initialization for requests constructed with struct literals.
+// The per-exchange sync.Once lives behind a pointer and is never copied.
+var requestLocalTagMu sync.Mutex
+
+func (req *Request) localTagState() *requestLocalTag {
+	requestLocalTagMu.Lock()
+	defer requestLocalTagMu.Unlock()
+	if req.localTag == nil {
+		req.localTag = &requestLocalTag{}
+	}
+	return req.localTag
 }

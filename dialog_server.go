@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/gomaja/go-sip/sip"
-	"github.com/icholy/digest"
 )
 
 type DialogServerSession struct {
@@ -17,22 +16,41 @@ type DialogServerSession struct {
 	// s        *DialogServer
 	ua *DialogUA
 
-	onClose func()
+	onClose        func()
+	exchangeMu     sync.Mutex
+	pendingRequest *sip.Request
+	pendingTx      sip.ServerTransaction
+	ackMu          sync.Mutex
+	ackWaiters     map[uint32]chan struct{}
 }
 
 // ReadAck changes dialog state to confiremed
 func (s *DialogServerSession) ReadAck(req *sip.Request, tx sip.ServerTransaction) error {
 	// cseq must match to our last dialog cseq
-	if req.CSeq().SeqNo != s.remoteCSeqNo.Load() {
+	if req.CSeq() == nil {
 		return ErrDialogInvalidCseq
 	}
+	s.pendingMu.Lock()
+	_, ok := s.ackSequences[req.CSeq().SeqNo]
+	s.pendingMu.Unlock()
+	if !ok && req.CSeq().SeqNo != s.InviteRequest.CSeq().SeqNo {
+		return ErrDialogInvalidCseq
+	}
+	s.ackMu.Lock()
+	if ch := s.ackWaiters[req.CSeq().SeqNo]; ch != nil {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+	s.ackMu.Unlock()
 	s.setState(sip.DialogStateConfirmed)
 	return nil
 }
 
 func (s *DialogServerSession) ReadBye(req *sip.Request, tx sip.ServerTransaction) error {
 	// Make sure this is bye for this dialog
-	if err := s.validateRequest(req); err != nil {
+	if err := s.ReadRequest(req, tx); err != nil {
 		return err
 	}
 
@@ -49,36 +67,38 @@ func (s *DialogServerSession) ReadBye(req *sip.Request, tx sip.ServerTransaction
 }
 
 // Do does request response pattern. For more control over transaction use TransactionRequest
-func (s *DialogServerSession) Do(ctx context.Context, req *sip.Request) (*sip.Response, error) {
-	tx, err := s.TransactionRequest(ctx, req)
-	if err != nil {
-		return nil, err
-	}
-	defer tx.Terminate()
-	for {
-		select {
-		case res := <-tx.Responses():
-			if res.IsProvisional() {
-				continue
-			}
-			return res, nil
-
-		case <-tx.Done():
-			return nil, tx.Err()
-
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
-	}
+func (s *DialogServerSession) Do(ctx context.Context, req *sip.Request, options ...DialogRequestOption) (*sip.Response, error) {
+	return s.doRequest(ctx, req, s.ua.Client, s.ua.DigestAuth, false, s.ua.GlareRetryScale, func(ctx context.Context, req *sip.Request, challenge *sip.Response) (sip.ClientTransaction, error) {
+		return s.transactionRequest(ctx, req, challenge, options...)
+	}, s.buildDialogACK)
 }
 
 // TransactionRequest is doing client DIALOG request based on RFC
 // https://www.rfc-editor.org/rfc/rfc3261#section-12.2.1
 // This ensures that you have proper request done within dialog
-func (s *DialogServerSession) TransactionRequest(ctx context.Context, req *sip.Request) (sip.ClientTransaction, error) {
+func (s *DialogServerSession) TransactionRequest(ctx context.Context, req *sip.Request, options ...DialogRequestOption) (sip.ClientTransaction, error) {
+	return s.transactionRequest(ctx, req, nil, options...)
+}
+
+func (s *DialogServerSession) transactionRequest(ctx context.Context, req *sip.Request, challenge *sip.Response, options ...DialogRequestOption) (sip.ClientTransaction, error) {
+	s.sendMu.Lock()
+	defer s.sendMu.Unlock()
+	if err := s.beginLocalInvite(req); err != nil {
+		return nil, err
+	}
 	s.buildReq(req)
+	sequence := s.ownLocalInvite(req)
+	for _, option := range options {
+		option(req)
+	}
+	if challenge != nil {
+		if _, err := s.ua.Client.Digest.Apply(req, challenge, s.ua.DigestAuth); err != nil {
+			s.finishLocalInvite(req)
+			return nil, err
+		}
+	}
 	// Passing option to avoid CSEQ apply
-	return s.ua.Client.TransactionRequest(ctx, req, func(c *Client, req *sip.Request) error {
+	tx, err := s.ua.Client.TransactionRequest(ctx, req, func(c *Client, req *sip.Request) error {
 		if req.Via() == nil {
 			if err := ClientRequestAddVia(c, req); err != nil {
 				return err
@@ -90,14 +110,29 @@ func (s *DialogServerSession) TransactionRequest(ctx context.Context, req *sip.R
 		}
 		return nil
 	})
+	if err != nil {
+		s.finishLocalInvite(req)
+		return nil, err
+	}
+	if req.IsInvite() {
+		tx.OnTerminate(func(_ string, _ error) { s.finishLocalInviteSequence(sequence) })
+	}
+	return tx, nil
 }
 
-func (s *DialogServerSession) WriteRequest(req *sip.Request) error {
+func (s *DialogServerSession) WriteRequest(req *sip.Request, options ...DialogRequestOption) error {
+	s.sendMu.Lock()
+	defer s.sendMu.Unlock()
 	s.buildReq(req)
+	for _, option := range options {
+		option(req)
+	}
 	return s.ua.Client.WriteRequest(req)
 }
 
 func (s *DialogServerSession) buildReq(req *sip.Request) {
+	s.prepareMu.Lock()
+	defer s.prepareMu.Unlock()
 	// Keep any request inside dialog
 	mustHaveHeaders := make([]sip.Header, 0, 5)
 	if h, invH := req.From(), s.InviteResponse; h == nil && invH != nil {
@@ -131,48 +166,32 @@ func (s *DialogServerSession) buildReq(req *sip.Request) {
 		req.PrependHeader(mustHaveHeaders...)
 	}
 
-	// For safety make sure we are starting with our last dialog cseq num
-	cseq.SeqNo = s.lastCSeqNo.Load()
-
 	if !req.IsAck() && !req.IsCancel() {
-		// Do cseq increment within dialog
-		cseq.SeqNo++
+		cseq.SeqNo = s.lastCSeqNo.Add(1)
+	} else if cseq.SeqNo == 0 {
+		cseq.SeqNo = s.InviteRequest.CSeq().SeqNo
 	}
-
-	// https://datatracker.ietf.org/doc/html/rfc3261#section-16.12.1.2
+	cseq.MethodName = req.Method
 	rrs := s.InviteRequest.GetHeaders("Record-Route")
-	for i := range rrs {
-		recordRoute := rrs[i]
-		req.AppendHeader(sip.NewHeader("Route", recordRoute.Value()))
+	target := req.Recipient
+	if h := s.InviteRequest.Contact(); h != nil {
+		target = h.Address
 	}
-
-	// Check Route Header
-	// Should be handled by transport layer but here we are making this explicit
-	if rr := req.Route(); rr != nil {
-		req.SetDestination(rr.Address.HostPort())
+	s.targetMu.Lock()
+	if s.remoteTarget != nil {
+		target = *s.remoteTarget.Clone()
 	}
-	// TODO check correct behavior strict routing vs loose routing
-	// recordRoute := req.RecordRoute()
-	// if recordRoute != nil {
-	// 	if recordRoute.Address.UriParams.Has("lr") {
-	// 		bye.AppendHeader(&sip.RouteHeader{Address: recordRoute.Address})
-	// 	} else {
-	// 		/* TODO
-	// 		   If the route set is not empty, and its first URI does not contain the
-	// 		   lr parameter, the UAC MUST place the first URI from the route set
-	// 		   into the Request-URI, stripping any parameters that are not allowed
-	// 		   in a Request-URI.  The UAC MUST add a Route header field containing
-	// 		   the remainder of the route set values in order, including all
-	// 		   parameters.  The UAC MUST then place the remote target URI into the
-	// 		   Route header field as the last value.
-	// 		*/
-	// 	}
-	// }
-
-	s.lastCSeqNo.Store(cseq.SeqNo)
+	s.targetMu.Unlock()
+	applyDialogRoute(req, target, dialogRouteSet(rrs, false))
 
 	if h := req.Contact(); h == nil && dialogMethodWantsDefaultContact(req.Method) && s.ua.ContactHDR.Address.Host != "" {
-		req.AppendHeader(sip.HeaderClone(&s.ua.ContactHDR))
+		localContact := s.ua.ContactHDR.Clone()
+		s.targetMu.Lock()
+		if s.localTarget != nil {
+			localContact.Address = *s.localTarget.Clone()
+		}
+		s.targetMu.Unlock()
+		req.AppendHeader(localContact)
 	}
 
 	if s.ua.RewriteContact && len(rrs) == 0 {
@@ -181,7 +200,12 @@ func (s *DialogServerSession) buildReq(req *sip.Request) {
 
 	// TODO check is contact header routable
 	// If not then we should force destination as source address
-	req.SetTransport(s.InviteRequest.Transport())
+	if req.MessageData.Transport() == "" {
+		req.SetTransport(s.InviteRequest.Transport())
+	}
+	if req.Flow == "" {
+		req.Flow = s.InviteRequest.Flow
+	}
 }
 
 // Close is always good to call for cleanup or terminating dialog state
@@ -199,7 +223,8 @@ func (s *DialogServerSession) Close() error {
 // In case Cancel request received: ErrDialogCanceled is responded
 func (s *DialogServerSession) Respond(statusCode int, reason string, body []byte, headers ...sip.Header) error {
 	// Must copy Record-Route headers. Done by this command
-	res := sip.NewResponseFromRequest(s.InviteRequest, statusCode, reason, body)
+	req := s.responseRequest()
+	res := sip.NewResponseFromRequest(req, statusCode, reason, body)
 
 	for _, h := range headers {
 		res.AppendHeader(h)
@@ -214,160 +239,182 @@ func (s *DialogServerSession) RespondSDP(sdp []byte) error {
 	if sdp == nil {
 		return fmt.Errorf("sdp not provided")
 	}
-	res := sip.NewSDPResponseFromRequest(s.InviteRequest, sdp)
+	res := sip.NewSDPResponseFromRequest(s.responseRequest(), sdp)
 	return s.WriteResponse(res)
-}
-
-var errDialogUnauthorized = errors.New("unathorized")
-
-func (s *DialogServerSession) authDigest(chal *digest.Challenge, opts digest.Options) error {
-	authorized := func() bool {
-		authorizationHDR := s.InviteRequest.GetHeader("Authorization")
-		if authorizationHDR == nil {
-			return false
-		}
-
-		hdrVal := authorizationHDR.Value()
-		creds, err := digest.ParseCredentials(hdrVal)
-		if err != nil {
-			return false
-		}
-
-		digCred, err := digest.Digest(chal, opts)
-		if err != nil {
-			return false
-		}
-
-		return creds.Response == digCred.Response
-	}()
-
-	if authorized {
-		return nil
-	}
-
-	hdrVal := chal.String()
-	hdr := sip.NewHeader("WWW-Authenticate", hdrVal)
-
-	res := sip.NewResponseFromRequest(s.InviteRequest, sip.StatusUnauthorized, "Unauthorized", nil)
-	res.AppendHeader(hdr)
-	if err := s.WriteResponse(res); err != nil {
-		return err
-	}
-
-	return errDialogUnauthorized
 }
 
 // WriteResponse allows passing you custom response
 // NOTE: Make sure you have built response based on dialog.InviteRequest which makes sure
 // that dialog ID do match
 func (s *DialogServerSession) WriteResponse(res *sip.Response) error {
-	tx := s.inviteTx
-
-	if res.Contact() == nil {
-		// Add our default contact header
-		res.AppendHeader(s.ua.ContactHDR.Clone())
+	req, tx, reinvite := s.responseExchange(res)
+	if res.StatusCode > 100 && res.To() != nil && req != nil && req.To() != nil {
+		if tag, ok := req.To().Params.Get("tag"); ok {
+			res.To().Params.Add("tag", tag)
+		}
 	}
-
-	s.InviteResponse = res
-
-	// Do we have cancel in meantime
+	if res.Contact() == nil {
+		contact := s.ua.ContactHDR.Clone()
+		s.targetMu.Lock()
+		if s.localTarget != nil {
+			contact.Address = *s.localTarget.Clone()
+		}
+		s.targetMu.Unlock()
+		res.AppendHeader(contact)
+	}
+	if !reinvite {
+		s.prepareMu.Lock()
+		s.InviteResponse = res
+		s.prepareMu.Unlock()
+	}
 	select {
 	case <-tx.Done():
-		// There must be some error
 		return tx.Err()
 	default:
 	}
-
 	if !res.IsSuccess() {
 		if res.IsProvisional() {
-			// This will not create dialog so we will just respond
 			return tx.Respond(res)
 		}
-
-		// For final response we want to set dialog ended state
-		if err := tx.Respond(res); err != nil {
+		if err := s.RespondRequest(req, tx, res); err != nil {
 			return err
 		}
-
-		// We should wait ACK for cleaner exit
+		if reinvite {
+			s.clearExchange(req.CSeq().SeqNo)
+		}
 		select {
 		case <-tx.Acks():
 		case <-tx.Done():
-			// This means tx moved to terminated state and no more invite retransmissions is accepted
 		}
-		s.setState(sip.DialogStateEnded)
+		if !reinvite {
+			s.setState(sip.DialogStateEnded)
+		}
 		return nil
 	}
-
 	id, err := sip.DialogIDFromResponse(res)
 	if err != nil {
 		return err
 	}
-
 	if id != s.ID {
-		return fmt.Errorf("ID do not match. Invite request has changed headers?")
+		return errors.New("response dialog identity changed")
 	}
-
-	s.setState(sip.DialogStateEstablished)
-
-	// Register dialog state read channel before transmitting 200 OK. This prevents a race
-	// condition where the ACK is received before we start waiting for it.
-	readStateCh := s.StateRead()
-
-	if err := tx.Respond(res); err != nil {
+	if !reinvite {
+		s.setState(sip.DialogStateEstablished)
+	}
+	sequence := req.CSeq().SeqNo
+	ack := make(chan struct{}, 1)
+	s.ackMu.Lock()
+	if s.ackWaiters == nil {
+		s.ackWaiters = make(map[uint32]chan struct{})
+	}
+	s.ackWaiters[sequence] = ack
+	s.ackMu.Unlock()
+	defer func() { s.ackMu.Lock(); delete(s.ackWaiters, sequence); s.ackMu.Unlock() }()
+	if err := s.RespondRequest(req, tx, res); err != nil {
+		s.endWithCause(err)
 		return err
 	}
-
-	// Wait now for ACK for our 2xx
-	// https://datatracker.ietf.org/doc/html/rfc3261#section-13.3.1.4
-
-	// We are following RFC 6026, which states that this is TU thing and not Transaction layer.
+	if reinvite {
+		s.clearExchange(sequence)
+	}
+	// RFC 3261 §13.3.1.4, RFC 6026 §8.7: TU-owned retransmission is
+	// exponential, capped at T2, with one absolute 64*T1 deadline.
 	timers := s.ua.Client.Timers()
 	interval := timers.T1
 	timer := time.NewTimer(interval)
 	deadline := time.NewTimer(64 * timers.T1)
-	defer deadline.Stop()
 	defer timer.Stop()
-
-	state := sip.DialogStateEstablished
-	for state == sip.DialogStateEstablished {
+	defer deadline.Stop()
+	for {
 		select {
+		case <-ack:
+			return nil
+		default:
+		}
+		select {
+		case <-ack:
+			return nil
+		case <-tx.Done():
+			select {
+			case <-ack:
+				return nil
+			default:
+			}
+			return s.terminateUnacknowledgedInvite(timers)
+		case <-s.Context().Done():
+			return s.err()
 		case <-timer.C:
 			if err := tx.Respond(res); err != nil {
-				return err
+				select {
+				case <-ack:
+					return nil
+				default:
+				}
+				return errors.Join(err, s.terminateUnacknowledgedInvite(timers))
 			}
-			// 2xx response is passed to the transport with an
-			//    interval that starts at T1 seconds and doubles for each
-			//    retransmission until it reaches T2 seconds (T1 and T2 are defined in
-			//    Section 17).
 			interval = min(2*interval, timers.T2)
 			timer.Reset(interval)
-
 		case <-deadline.C:
-			// If the server retransmits the 2xx response for 64*T1 seconds without
-			// receiving an ACK, the dialog is confirmed, but the session SHOULD be
-			// terminated.  This is accomplished with a BYE, as described in Section
-			// 15.
-			state = sip.DialogStateConfirmed
-		case state = <-readStateCh:
+			select {
+			case <-ack:
+				return nil
+			default:
+			}
+			return s.terminateUnacknowledgedInvite(timers)
 		}
 	}
-	if state != sip.DialogStateConfirmed {
-		return fmt.Errorf("no ACK received")
+}
+
+func (s *DialogServerSession) responseRequest() *sip.Request {
+	s.exchangeMu.Lock()
+	defer s.exchangeMu.Unlock()
+	if s.pendingRequest != nil {
+		return s.pendingRequest
 	}
+	return s.InviteRequest
+}
+func (s *DialogServerSession) responseExchange(res *sip.Response) (*sip.Request, sip.ServerTransaction, bool) {
+	s.exchangeMu.Lock()
+	defer s.exchangeMu.Unlock()
+	if res.CSeq() != nil && s.pendingRequest != nil && res.CSeq().SeqNo == s.pendingRequest.CSeq().SeqNo {
+		return s.pendingRequest, s.pendingTx, true
+	}
+	return s.InviteRequest, s.inviteTx, false
+}
+func (s *DialogServerSession) clearExchange(sequence uint32) {
+	s.exchangeMu.Lock()
+	defer s.exchangeMu.Unlock()
+	if s.pendingRequest != nil && s.pendingRequest.CSeq().SeqNo == sequence {
+		s.pendingRequest = nil
+		s.pendingTx = nil
+	}
+}
+
+// ReadInvite accepts a new exchange within this dialog while retaining its
+// original route set, local sequence space, and existing ACK exchanges.
+func (s *DialogServerSession) ReadInvite(req *sip.Request, tx sip.ServerTransaction) error {
+	if err := s.ReadRequest(req, tx); err != nil {
+		return err
+	}
+	s.exchangeMu.Lock()
+	s.pendingRequest = req.Clone()
+	s.pendingTx = tx
+	s.exchangeMu.Unlock()
+	sequence := req.CSeq().SeqNo
+	tx.OnTerminate(func(_ string, _ error) { s.clearExchange(sequence) })
 	return nil
 }
 
-func (s *DialogServerSession) Bye(ctx context.Context) error {
+func (s *DialogServerSession) Bye(ctx context.Context, options ...DialogRequestOption) error {
 	req := s.InviteRequest
 	cont := s.InviteRequest.Contact()
 	bye := sip.NewRequest(sip.BYE, cont.Address)
 	bye.SetTransport(req.Transport())
 
-	return s.WriteBye(ctx, bye)
+	return s.WriteBye(ctx, bye, options...)
 }
 
-func (s *DialogServerSession) WriteBye(ctx context.Context, bye *sip.Request) error {
+func (s *DialogServerSession) WriteBye(ctx context.Context, bye *sip.Request, options ...DialogRequestOption) error {
 	state := s.state.Load()
 	// In case dialog terminated
 	if sip.DialogState(state) == sip.DialogStateEnded {
@@ -407,33 +454,14 @@ func (s *DialogServerSession) WriteBye(ctx context.Context, bye *sip.Request) er
 		break
 	}
 
-	tx, err := s.TransactionRequest(ctx, bye)
+	res, err := s.Do(ctx, bye, options...)
 	if err != nil {
 		return err
 	}
-	defer tx.Terminate() // Terminates current transaction
-
-	// Wait 200
-	select {
-	case res := <-tx.Responses():
-		if res.StatusCode != 200 {
-			return &ErrDialogResponse{Res: res}
-		}
-		s.setState(sip.DialogStateEnded)
-		return nil
-	case <-tx.Done():
-		return tx.Err()
-	case <-ctx.Done():
-		return ctx.Err()
+	if res.StatusCode != 200 {
+		return &ErrDialogResponse{Res: res}
 	}
-}
-
-func (s *DialogServerSession) validateRequest(req *sip.Request) (err error) {
-	// Make sure this is bye for this dialog
-
-	if req.CSeq().SeqNo < s.InviteRequest.CSeq().SeqNo {
-		return ErrDialogInvalidCseq
-	}
+	s.setState(sip.DialogStateEnded)
 	return nil
 }
 
@@ -488,6 +516,16 @@ func NewDialogServerCache(client *Client, contactHDR sip.ContactHeader) *DialogS
 // You need to use DialogServerSession for all further responses
 // Do not forget to add ReadAck and ReadBye for confirming dialog and terminating
 func (s *DialogServerCache) ReadInvite(req *sip.Request, tx sip.ServerTransaction) (*DialogServerSession, error) {
+	if to := req.To(); to != nil && to.Params.Has("tag") {
+		existing, err := s.MatchDialogRequest(req)
+		if err != nil {
+			return nil, err
+		}
+		if err := existing.ReadInvite(req, tx); err != nil {
+			return nil, err
+		}
+		return existing, nil
+	}
 	dtx, err := s.ua.ReadInvite(req, tx)
 	if err != nil {
 		return nil, err
@@ -517,4 +555,27 @@ func (s *DialogServerCache) ReadBye(req *sip.Request, tx sip.ServerTransaction) 
 		return err
 	}
 	return dt.ReadBye(req, tx)
+}
+
+func (s *DialogServerSession) buildDialogACK(inv *sip.Request, res *sip.Response) *sip.Request {
+	ack := newAckRequestUAC(inv, res, nil)
+	target := ack.Recipient
+	s.targetMu.Lock()
+	if res.Contact() == nil && s.remoteTarget != nil {
+		target = *s.remoteTarget.Clone()
+	}
+	s.targetMu.Unlock()
+	applyDialogRoute(ack, target, dialogRouteSet(s.InviteRequest.GetHeaders("Record-Route"), false))
+	ack.Flow = inv.Flow
+	ack.SetTransport(inv.Transport())
+	return ack
+}
+
+func (s *DialogServerSession) terminateUnacknowledgedInvite(timers sip.TimerConfig) error {
+	s.setState(sip.DialogStateEnded)
+	ctx, cancel := context.WithTimeout(context.Background(), 64*timers.T1)
+	defer cancel()
+	bye := sip.NewRequest(sip.BYE, s.InviteRequest.Contact().Address)
+	_, err := s.Do(ctx, bye)
+	return errors.Join(errors.New("no ACK received before 64*T1"), err)
 }

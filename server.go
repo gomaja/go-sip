@@ -8,7 +8,9 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"sort"
 	"strings"
+	"sync"
 
 	"github.com/gomaja/go-sctp"
 	"github.com/gomaja/go-sip/sip"
@@ -38,7 +40,7 @@ func listenReadyCtx(ctx context.Context, network, addr string) {
 }
 
 // RequestHandler is a callback that will be called on the incoming request
-type RequestHandler func(req *sip.Request, tx sip.ServerTransaction)
+type RequestHandler func(ctx context.Context, req *sip.Request, tx sip.ServerTransaction) error
 
 // Server is a SIP server
 type Server struct {
@@ -50,7 +52,18 @@ type Server struct {
 
 	log *slog.Logger
 
-	requestMiddlewares []func(r *sip.Request)
+	requestMiddlewares  []func(context.Context, *sip.Request) error
+	responseMiddlewares []func(context.Context, *sip.Request, *sip.Response) error
+	allow               []sip.RequestMethod
+	supported           []string
+	mu                  sync.Mutex
+	configMu            sync.RWMutex
+	shutdownCtx         context.Context
+	shutdownCancel      context.CancelFunc
+	stopping            bool
+	active              int
+	drained             chan struct{}
+	listeners           map[io.Closer]bool
 }
 
 type ServerOption func(s *Server) error
@@ -73,6 +86,7 @@ func NewServer(ua *UserAgent, options ...ServerOption) (*Server, error) {
 	}
 
 	// Handle our transaction layer requests
+	s.tx.SetServerResponseHook(s.newResponseHook)
 	s.tx.OnRequest(s.handleRequest)
 	return s, nil
 }
@@ -82,18 +96,30 @@ func newBaseServer(ua *UserAgent, options ...ServerOption) (*Server, error) {
 		UserAgent: ua,
 		// userAgent:           "go-sip",
 		// dnsResolver:         net.DefaultResolver,
-		requestMiddlewares: make([]func(r *sip.Request), 0),
-		requestHandlers:    make(map[sip.RequestMethod]RequestHandler),
+		listeners:       make(map[io.Closer]bool),
+		requestHandlers: make(map[sip.RequestMethod]RequestHandler),
 		// log:                 log.Logger.With().Str("caller", "Server").Logger(),
 		log: sip.DefaultLogger().With("caller", "Server"),
 	}
+	s.shutdownCtx, s.shutdownCancel = context.WithCancel(context.Background())
+	s.drained = make(chan struct{})
+	close(s.drained)
 	for _, o := range options {
 		if err := o(s); err != nil {
+			s.shutdownCancel()
 			return nil, err
 		}
 	}
 
 	s.noRouteHandler = s.defaultUnhandledHandler
+	ua.mu.Lock()
+	if ua.stopping {
+		ua.mu.Unlock()
+		s.shutdownCancel()
+		return nil, ErrServerShutdown
+	}
+	ua.servers = append(ua.servers, s)
+	ua.mu.Unlock()
 
 	return s, nil
 }
@@ -101,6 +127,9 @@ func newBaseServer(ua *UserAgent, options ...ServerOption) (*Server, error) {
 // ListenAndServe starts an unsecured listener.
 // Network supported: udp, tcp, ws, sctp (including their address-family variants).
 func (srv *Server) ListenAndServe(ctx context.Context, network string, addr string) error {
+	if srv.isStopping() {
+		return ErrServerShutdown
+	}
 	network = strings.ToLower(network)
 
 	ctx, cancel := context.WithCancel(ctx)
@@ -168,6 +197,9 @@ func (srv *Server) ListenAndServe(ctx context.Context, network string, addr stri
 // ListenAndServeTLS starts a secured listener.
 // Network supported: tls, wss, tcp, tcp4, tcp6, ws, ws4, ws6
 func (srv *Server) ListenAndServeTLS(ctx context.Context, network string, addr string, conf *tls.Config) error {
+	if srv.isStopping() {
+		return ErrServerShutdown
+	}
 	network = strings.ToLower(network)
 
 	ctx, cancel := context.WithCancel(ctx)
@@ -220,6 +252,16 @@ func listenerTLSConfig(conf *tls.Config) *tls.Config {
 // watchServeContext closes the listener on cancellation and joins its watcher on return.
 func (srv *Server) watchServeContext(ctx context.Context, closer io.Closer) func() {
 	ctx, cancel := context.WithCancel(ctx)
+	srv.mu.Lock()
+	if srv.stopping {
+		_ = closer.Close()
+	}
+	_, packet := closer.(net.PacketConn)
+	if srv.listeners == nil {
+		srv.listeners = make(map[io.Closer]bool)
+	}
+	srv.listeners[closer] = packet
+	srv.mu.Unlock()
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -228,7 +270,7 @@ func (srv *Server) watchServeContext(ctx context.Context, closer io.Closer) func
 			srv.log.Error("Failed to close listener", "error", err)
 		}
 	}()
-	return func() { cancel(); <-done }
+	return func() { cancel(); <-done; srv.mu.Lock(); delete(srv.listeners, closer); srv.mu.Unlock() }
 }
 
 // tlsListenNetwork separates the application protocol from the TCP address family.
@@ -252,147 +294,212 @@ func tlsListenNetwork(network string) (transport, tcpNetwork string, err error) 
 
 // ServeUDP starts serving request on UDP type listener.
 func (srv *Server) ServeUDP(l net.PacketConn) error {
+	if srv.isStopping() {
+		return ErrServerShutdown
+	}
+	stop := srv.watchServeContext(context.Background(), l)
+	defer stop()
 	return srv.tp.ServeUDP(l)
 }
 
 // ServeTCP starts serving request on TCP type listener.
 func (srv *Server) ServeTCP(l net.Listener) error {
+	if srv.isStopping() {
+		return ErrServerShutdown
+	}
+	stop := srv.watchServeContext(context.Background(), l)
+	defer stop()
 	return srv.tp.ServeTCP(l)
 }
 
 // ServeSCTP starts serving SIP messages on an SCTP association listener.
 func (srv *Server) ServeSCTP(l *sctp.Listener) error {
+	if srv.isStopping() {
+		return ErrServerShutdown
+	}
+	stop := srv.watchServeContext(context.Background(), l)
+	defer stop()
 	return srv.tp.ServeSCTP(l)
 }
 
 // ServeTLS starts serving request on TLS type listener.
 func (srv *Server) ServeTLS(l net.Listener) error {
+	if srv.isStopping() {
+		return ErrServerShutdown
+	}
+	stop := srv.watchServeContext(context.Background(), l)
+	defer stop()
 	return srv.tp.ServeTLS(l)
 }
 
 // ServeWS starts serving request on WS type listener.
 func (srv *Server) ServeWS(l net.Listener) error {
+	if srv.isStopping() {
+		return ErrServerShutdown
+	}
+	stop := srv.watchServeContext(context.Background(), l)
+	defer stop()
 	return srv.tp.ServeWS(l)
 }
 
 // ServeWSS starts serving requests on a WSS listener.
 func (srv *Server) ServeWSS(l net.Listener) error {
+	if srv.isStopping() {
+		return ErrServerShutdown
+	}
+	stop := srv.watchServeContext(context.Background(), l)
+	defer stop()
 	return srv.tp.ServeWSS(l)
 }
 
 // handleRequest is handling transaction layer
 func (srv *Server) handleRequest(req *sip.Request, tx *sip.ServerTx) {
-	for _, mid := range srv.requestMiddlewares {
-		mid(req)
+	if !srv.admit() {
+		if tx != nil {
+			tx.Terminate()
+		}
+		return
 	}
-
-	handler := srv.getHandler(req.Method)
+	defer srv.release()
+	ctx, cancel := context.WithCancel(srv.shutdownCtx)
+	defer cancel()
 	var serverTx sip.ServerTransaction
 	if tx != nil {
-		serverTx = tx
+		if tx.HasResponseHook() {
+			if !tx.OnTerminate(func(_ string, _ error) { cancel() }) {
+				cancel()
+			}
+		} else {
+			srv.admitTransaction()
+			if !tx.OnTerminate(func(_ string, _ error) { cancel(); srv.release() }) {
+				srv.release()
+				cancel()
+			}
+		}
+		defer tx.TerminateGracefully()
+		serverTx = &responseTransaction{ServerTransaction: tx, server: srv, ctx: ctx, req: req}
 	}
-	handler(req, serverTx)
-	if tx != nil {
-		// Must be called to prevent any transaction leaks
-		tx.TerminateGracefully()
+	srv.configMu.RLock()
+	middlewares := append([]func(context.Context, *sip.Request) error(nil), srv.requestMiddlewares...)
+	srv.configMu.RUnlock()
+	for _, mid := range middlewares {
+		if err := mid(ctx, req); err != nil {
+			srv.log.Error("Request middleware failed", "error", err)
+			return
+		}
+	}
+	if err := srv.getHandler(req.Method)(ctx, req, serverTx); err != nil {
+		srv.log.Error("Request handler failed", "error", err)
 	}
 }
 
 // WriteResponse will proxy message to transport layer. Use it in stateless mode
 func (srv *Server) WriteResponse(r *sip.Response) error {
-	return srv.tp.WriteMsg(r)
+	prepared := r.Clone()
+	if err := srv.applyResponseMiddleware(srv.shutdownCtx, nil, prepared); err != nil {
+		return err
+	}
+	return srv.tp.WriteMsg(prepared)
 }
 
-// Close server handle. UserAgent must be closed for full transaction and transport layer closing.
+// Close immediately stops the server and closes its shared transaction and transport layers.
 func (srv *Server) Close() error {
-	return nil
+	srv.beginShutdown()
+	srv.tx.Close()
+	return srv.tp.Close()
 }
 
 // OnRequest registers new request callback. Can be used as generic way to add handler
 func (srv *Server) OnRequest(method sip.RequestMethod, handler RequestHandler) {
+	srv.configMu.Lock()
+	defer srv.configMu.Unlock()
 	srv.requestHandlers[method] = handler
 }
 
 // OnInvite registers Invite request handler
 func (srv *Server) OnInvite(handler RequestHandler) {
-	srv.requestHandlers[sip.INVITE] = handler
+	srv.OnRequest(sip.INVITE, handler)
 }
 
 // OnAck registers Ack request handler
 func (srv *Server) OnAck(handler RequestHandler) {
-	srv.requestHandlers[sip.ACK] = handler
+	srv.OnRequest(sip.ACK, handler)
 }
 
 // OnCancel registers Cancel request handler
 func (srv *Server) OnCancel(handler RequestHandler) {
-	srv.requestHandlers[sip.CANCEL] = handler
+	srv.OnRequest(sip.CANCEL, handler)
 }
 
 // OnBye registers Bye request handler
 func (srv *Server) OnBye(handler RequestHandler) {
-	srv.requestHandlers[sip.BYE] = handler
+	srv.OnRequest(sip.BYE, handler)
 }
 
 // OnRegister registers Register request handler
 func (srv *Server) OnRegister(handler RequestHandler) {
-	srv.requestHandlers[sip.REGISTER] = handler
+	srv.OnRequest(sip.REGISTER, handler)
 }
 
 // OnOptions registers Options request handler
 func (srv *Server) OnOptions(handler RequestHandler) {
-	srv.requestHandlers[sip.OPTIONS] = handler
+	srv.OnRequest(sip.OPTIONS, handler)
 }
 
 // OnSubscribe registers Subscribe request handler
 func (srv *Server) OnSubscribe(handler RequestHandler) {
-	srv.requestHandlers[sip.SUBSCRIBE] = handler
+	srv.OnRequest(sip.SUBSCRIBE, handler)
 }
 
 // OnNotify registers Notify request handler
 func (srv *Server) OnNotify(handler RequestHandler) {
-	srv.requestHandlers[sip.NOTIFY] = handler
+	srv.OnRequest(sip.NOTIFY, handler)
 }
 
 // OnRefer registers Refer request handler
 func (srv *Server) OnRefer(handler RequestHandler) {
-	srv.requestHandlers[sip.REFER] = handler
+	srv.OnRequest(sip.REFER, handler)
 }
 
 // OnInfo registers Info request handler
 func (srv *Server) OnInfo(handler RequestHandler) {
-	srv.requestHandlers[sip.INFO] = handler
+	srv.OnRequest(sip.INFO, handler)
 }
 
 // OnMessage registers Message request handler
 func (srv *Server) OnMessage(handler RequestHandler) {
-	srv.requestHandlers[sip.MESSAGE] = handler
+	srv.OnRequest(sip.MESSAGE, handler)
 }
 
 // OnPrack registers Prack request handler
 func (srv *Server) OnPrack(handler RequestHandler) {
-	srv.requestHandlers[sip.PRACK] = handler
+	srv.OnRequest(sip.PRACK, handler)
 }
 
 // OnUpdate registers Update request handler
 func (srv *Server) OnUpdate(handler RequestHandler) {
-	srv.requestHandlers[sip.UPDATE] = handler
+	srv.OnRequest(sip.UPDATE, handler)
 }
 
 // OnPublish registers Publish request handler
 func (srv *Server) OnPublish(handler RequestHandler) {
-	srv.requestHandlers[sip.PUBLISH] = handler
+	srv.OnRequest(sip.PUBLISH, handler)
 }
 
 // OnNoRoute registers no route handler
 // default is handling is responding 405 Method Not allowed
 // This allows customizing your response for any non handled message
 func (srv *Server) OnNoRoute(handler RequestHandler) {
+	srv.configMu.Lock()
+	defer srv.configMu.Unlock()
 	srv.noRouteHandler = handler
 }
 
 // RegisteredMethods returns list of registered handlers.
 // Can be used for constructing Allow header
 func (srv *Server) RegisteredMethods() []string {
+	srv.configMu.RLock()
+	defer srv.configMu.RUnlock()
 	r := make([]string, 0, len(srv.requestHandlers))
 	for k := range srv.requestHandlers {
 		r = append(r, k.String())
@@ -401,6 +508,8 @@ func (srv *Server) RegisteredMethods() []string {
 }
 
 func (srv *Server) getHandler(method sip.RequestMethod) (handler RequestHandler) {
+	srv.configMu.RLock()
+	defer srv.configMu.RUnlock()
 	handler, ok := srv.requestHandlers[method]
 	if !ok {
 		return srv.noRouteHandler
@@ -408,24 +517,194 @@ func (srv *Server) getHandler(method sip.RequestMethod) (handler RequestHandler)
 	return handler
 }
 
-func (srv *Server) defaultUnhandledHandler(req *sip.Request, tx sip.ServerTransaction) {
+func (srv *Server) defaultUnhandledHandler(_ context.Context, req *sip.Request, tx sip.ServerTransaction) error {
 	if req.IsAck() {
-		return
+		return nil
 	} // RFC 3261 §8.2.6: never respond to ACK.
 	srv.log.Warn("SIP request handler not found", "method", req.Method)
 	res := sip.NewResponseFromRequest(req, 405, "Method Not Allowed", nil)
-	if err := tx.Respond(res); err != nil {
-		srv.log.Error("respond '405 Method Not Allowed' failed", "error", err)
+	// RFC 3261 §21.4.6: every 405 response includes Allow.
+	res.AppendHeader(sip.NewHeader("Allow", strings.Join(srv.allowedMethods(), ", ")))
+	if tx == nil {
+		return srv.WriteResponse(res)
 	}
+	return tx.Respond(res)
 }
 
 // serveRequest can be used as middleware for preprocessing message
 func (srv *Server) serveRequest(f func(r *sip.Request)) {
-	srv.requestMiddlewares = append(srv.requestMiddlewares, f)
+	srv.UseRequest(func(_ context.Context, req *sip.Request) error { f(req); return nil })
 }
 
 // TransportLayer returns the transport layer of the server
 // Can be used for modifying
 func (srv *Server) TransportLayer() *sip.TransportLayer {
 	return srv.tp
+}
+
+// ErrServerShutdown indicates that shutdown has stopped request admission.
+var ErrServerShutdown = errors.New("server is shutting down")
+
+func WithServerAllow(methods ...sip.RequestMethod) ServerOption {
+	return func(s *Server) error { s.allow = append([]sip.RequestMethod(nil), methods...); return nil }
+}
+func WithServerSupported(tags ...string) ServerOption {
+	return func(s *Server) error { s.supported = append([]string(nil), tags...); return nil }
+}
+func (srv *Server) UseRequest(f func(context.Context, *sip.Request) error) {
+	srv.configMu.Lock()
+	defer srv.configMu.Unlock()
+	srv.requestMiddlewares = append(srv.requestMiddlewares, f)
+}
+
+// UseResponse prepares each outgoing response. req is nil for stateless
+// WriteResponse calls. Middleware must return promptly; automatic-response
+// middleware must not synchronously send on the same transaction connection.
+func (srv *Server) UseResponse(f func(context.Context, *sip.Request, *sip.Response) error) {
+	srv.configMu.Lock()
+	defer srv.configMu.Unlock()
+	srv.responseMiddlewares = append(srv.responseMiddlewares, f)
+}
+func (srv *Server) allowedMethods() []string {
+	if srv.allow == nil {
+		methods := srv.RegisteredMethods()
+		sort.Strings(methods)
+		return methods
+	}
+	methods := make([]string, len(srv.allow))
+	for i, m := range srv.allow {
+		methods[i] = m.String()
+	}
+	return methods
+}
+func (srv *Server) isStopping() bool { srv.mu.Lock(); defer srv.mu.Unlock(); return srv.stopping }
+func (srv *Server) admit() bool {
+	srv.mu.Lock()
+	defer srv.mu.Unlock()
+	if srv.stopping {
+		return false
+	}
+	srv.addActive()
+	return true
+}
+func (srv *Server) addActive() {
+	if srv.active == 0 {
+		srv.drained = make(chan struct{})
+	}
+	srv.active++
+}
+func (srv *Server) admitTransaction() bool {
+	srv.mu.Lock()
+	defer srv.mu.Unlock()
+	srv.addActive()
+	return true
+}
+func (srv *Server) release() {
+	srv.mu.Lock()
+	defer srv.mu.Unlock()
+	srv.active--
+	if srv.active == 0 {
+		close(srv.drained)
+	}
+}
+
+func (srv *Server) beginShutdown() <-chan struct{} {
+	srv.mu.Lock()
+	srv.stopping = true
+	srv.shutdownCancel()
+	listeners := make([]io.Closer, 0, len(srv.listeners))
+	for closer, packet := range srv.listeners {
+		if !packet {
+			listeners = append(listeners, closer)
+		}
+	}
+	drained := srv.drained
+	srv.mu.Unlock()
+	for _, closer := range listeners {
+		_ = closer.Close()
+	}
+	return drained
+}
+
+// Shutdown stops admission, cancels handler contexts, and drains active handlers
+// and transactions. A deadline forces remaining shared resources closed.
+func (srv *Server) Shutdown(ctx context.Context) error {
+	drained := srv.beginShutdown()
+	var listeners []io.Closer
+	var err error
+	select {
+	case <-drained:
+	case <-ctx.Done():
+		err = ctx.Err()
+	}
+	srv.mu.Lock()
+	listeners = listeners[:0]
+	for closer := range srv.listeners {
+		listeners = append(listeners, closer)
+	}
+	srv.mu.Unlock()
+	if err != nil {
+		srv.tx.Close()
+		err = errors.Join(err, srv.tp.Close())
+	}
+	for _, closer := range listeners {
+		_ = closer.Close()
+	}
+	return err
+}
+
+type responseTransaction struct {
+	sip.ServerTransaction
+	server *Server
+	ctx    context.Context
+	req    *sip.Request
+}
+
+func (tx *responseTransaction) Respond(res *sip.Response) error {
+	if hooked, ok := tx.ServerTransaction.(interface{ HasResponseHook() bool }); ok && hooked.HasResponseHook() {
+		return tx.ServerTransaction.Respond(res)
+	}
+	prepared := res.Clone()
+	if err := tx.server.applyResponseMiddleware(tx.ctx, tx.req, prepared); err != nil {
+		return err
+	}
+	return tx.ServerTransaction.Respond(prepared)
+}
+
+func (srv *Server) newResponseHook(req *sip.Request, tx *sip.ServerTx) (func(*sip.Response) error, error) {
+	if tx == nil {
+		if srv.isStopping() {
+			return nil, ErrServerShutdown
+		}
+		return func(res *sip.Response) error { return srv.applyResponseMiddleware(srv.shutdownCtx, req, res) }, nil
+	}
+	if !srv.admit() {
+		return nil, ErrServerShutdown
+	}
+	ctx, cancel := context.WithCancel(srv.shutdownCtx)
+	if !tx.OnTerminate(func(_ string, _ error) { cancel(); srv.release() }) {
+		cancel()
+		srv.release()
+		return nil, sip.ErrTransactionTerminated
+	}
+	return func(res *sip.Response) error { return srv.applyResponseMiddleware(ctx, req, res) }, nil
+}
+
+// applyResponseMiddleware receives nil req for stateless WriteResponse calls.
+func (srv *Server) applyResponseMiddleware(ctx context.Context, req *sip.Request, res *sip.Response) error {
+	if srv.product != "" && res.GetHeader("Server") == nil {
+		res.AppendHeader(sip.NewHeader("Server", srv.product))
+	}
+	if len(srv.supported) > 0 && res.GetHeader("Supported") == nil {
+		res.AppendHeader(sip.NewHeader("Supported", strings.Join(srv.supported, ", ")))
+	}
+	srv.configMu.RLock()
+	middlewares := append([]func(context.Context, *sip.Request, *sip.Response) error(nil), srv.responseMiddlewares...)
+	srv.configMu.RUnlock()
+	for _, mid := range middlewares {
+		if err := mid(ctx, req, res); err != nil {
+			return err
+		}
+	}
+	return nil
 }

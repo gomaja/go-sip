@@ -5,7 +5,6 @@ import (
 	"fmt"
 
 	"github.com/gomaja/go-sip/sip"
-	"github.com/google/uuid"
 )
 
 // DialogUA defines UserAgent that will be used in controlling your dialog.
@@ -19,6 +18,10 @@ type DialogUA struct {
 
 	// RewriteContact sends request on source IP instead Contact. Should be used when behind NAT.
 	RewriteContact bool
+	// GlareRetryScale scales RFC 3261 §14.1 retry delays; zero means real time.
+	GlareRetryScale float64
+	// Digest credentials apply to subsequent in-dialog requests.
+	DigestAuth DigestAuth
 }
 
 func (c *DialogUA) ReadInvite(inviteRequest *sip.Request, tx sip.ServerTransaction) (*DialogServerSession, error) {
@@ -32,17 +35,15 @@ func (c *DialogUA) ReadInvite(inviteRequest *sip.Request, tx sip.ServerTransacti
 
 	// Prebuild already to tag for response as it must be same for all responds
 	// NewResponseFromRequest will skip this for all 100
-	uuid, err := uuid.NewRandom()
-	if err != nil {
-		return nil, fmt.Errorf("generating dialog to tag failed: %w", err)
-	}
 	// As we are modifying request we need to perform shallow clone to avoid transaction races
 	inviteReq := inviteRequest.Clone()
 	to := inviteReq.To()
 	if to == nil {
 		return nil, fmt.Errorf("no To header present")
 	}
-	to.Params.Add("tag", uuid.String())
+	if !to.Params.Has("tag") {
+		to.Params.Add("tag", inviteRequest.LocalToTag())
+	}
 	id, err := sip.DialogIDFromRequestUAS(inviteReq)
 	if err != nil {
 		return nil, err

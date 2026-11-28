@@ -4,7 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
+	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/gomaja/go-sip/sip"
 )
@@ -59,7 +62,20 @@ type Dialog struct {
 	ctx    context.Context
 	cancel context.CancelCauseFunc
 
-	onStatePointer atomic.Pointer[DialogStateFn]
+	onStatePointer  atomic.Pointer[DialogStateFn]
+	prepareMu       sync.Mutex
+	sendMu          sync.Mutex
+	stateMu         sync.Mutex
+	watchers        map[chan sip.DialogState]struct{}
+	inviteCSeq      atomic.Uint32
+	pendingMu       sync.Mutex
+	ackSequences    map[uint32]struct{}
+	localInvite     bool
+	localInviteCSeq uint32
+	remoteInvite    bool
+	targetMu        sync.Mutex
+	remoteTarget    *sip.Uri
+	localTarget     *sip.Uri
 }
 
 // Init setups dialog state
@@ -72,26 +88,29 @@ func (d *Dialog) Init() {
 	if cseq := d.InviteRequest.CSeq(); cseq != nil {
 		d.lastCSeqNo.Store(cseq.SeqNo)
 		d.remoteCSeqNo.Store(cseq.SeqNo)
+		d.inviteCSeq.Store(cseq.SeqNo)
+		d.ackSequences = map[uint32]struct{}{cseq.SeqNo: {}}
 	}
 	d.onStatePointer = atomic.Pointer[DialogStateFn]{}
 }
 
+// OnState registers a compatibility callback retained until termination.
+// Prefer WatchState when the observer can finish before the dialog.
 func (d *Dialog) OnState(f DialogStateFn) {
-	for {
-		current := d.onStatePointer.Load()
-		newCB := f
-		if current != nil {
-			cb := *current
-			newCB = func(s sip.DialogState) {
-				f(s)
-				cb(s)
-			}
-		}
-		if d.onStatePointer.CompareAndSwap(current, &newCB) {
-			return
-		}
+	if f == nil {
+		return
 	}
-
+	d.stateMu.Lock()
+	defer d.stateMu.Unlock()
+	if d.LoadState() == sip.DialogStateEnded {
+		return
+	}
+	previous := d.onStatePointer.Load()
+	callback := f
+	if previous != nil {
+		callback = func(state sip.DialogState) { f(state); (*previous)(state) }
+	}
+	d.onStatePointer.Store(&callback)
 }
 
 func (d *Dialog) OnStateReplay(f DialogStateFn) sip.DialogState {
@@ -106,37 +125,66 @@ func (d *Dialog) InitWithState(s sip.DialogState) {
 	d.state.Store(int32(s))
 }
 
-func (d *Dialog) setState(s sip.DialogState) {
-	old := d.state.Swap(int32(s))
-	if old == int32(s) {
-		// Safety
+func (d *Dialog) setState(s sip.DialogState) { d.transition(s, nil) }
+
+// RFC 3261 §§12,15: termination is irreversible, including for delayed ACKs.
+func (d *Dialog) transition(s sip.DialogState, cause error) {
+	d.stateMu.Lock()
+	old := sip.DialogState(d.state.Load())
+	if old == sip.DialogStateEnded || old == s {
+		d.stateMu.Unlock()
 		return
 	}
-
-	if s == sip.DialogStateEnded {
-		d.cancel(nil)
+	d.state.Store(int32(s))
+	for ch := range d.watchers {
+		select {
+		case ch <- s:
+		default:
+		}
+		if s == sip.DialogStateEnded {
+			close(ch)
+			delete(d.watchers, ch)
+		}
 	}
-
-	if f := d.onStatePointer.Load(); f != nil {
-		cb := *f
-		cb(s)
+	callback := d.onStatePointer.Load()
+	if s == sip.DialogStateEnded {
+		if d.cancel != nil {
+			d.cancel(cause)
+		}
+		d.onStatePointer.Store(nil)
+	}
+	d.stateMu.Unlock()
+	if callback != nil {
+		(*callback)(s)
 	}
 }
 
-// endWithCause sets dialog state ended and place context cause error
-// Experimental
-func (d *Dialog) endWithCause(err error) {
-	s := sip.DialogStateEnded
-	old := d.state.Swap(int32(s))
-	if old == int32(s) {
-		// Safety
-		return
-	}
-	d.cancel(err)
+func (d *Dialog) endWithCause(err error) { d.transition(sip.DialogStateEnded, err) }
 
-	if f := d.onStatePointer.Load(); f != nil {
-		cb := *f
-		cb(s)
+// WatchState returns future state transitions. The idempotent unsubscribe closes
+// the channel; ending the dialog closes every outstanding watch.
+func (d *Dialog) WatchState() (<-chan sip.DialogState, func()) {
+	ch := make(chan sip.DialogState, 8)
+	d.stateMu.Lock()
+	if d.LoadState() == sip.DialogStateEnded {
+		close(ch)
+	} else {
+		if d.watchers == nil {
+			d.watchers = make(map[chan sip.DialogState]struct{})
+		}
+		d.watchers[ch] = struct{}{}
+	}
+	d.stateMu.Unlock()
+	var once sync.Once
+	return ch, func() {
+		once.Do(func() {
+			d.stateMu.Lock()
+			defer d.stateMu.Unlock()
+			if _, ok := d.watchers[ch]; ok {
+				delete(d.watchers, ch)
+				close(ch)
+			}
+		})
 	}
 }
 
@@ -149,17 +197,8 @@ func (d *Dialog) LoadState() sip.DialogState {
 	return sip.DialogState(d.state.Load())
 }
 
-func (d *Dialog) StateRead() <-chan sip.DialogState {
-	ch := make(chan sip.DialogState, 5)
-	d.OnState(func(s sip.DialogState) {
-		select {
-		case ch <- s:
-		default:
-		}
-	})
-
-	return ch
-}
+// StateRead is retained for compatibility. Use WatchState to unsubscribe early.
+func (d *Dialog) StateRead() <-chan sip.DialogState { ch, _ := d.WatchState(); return ch }
 
 func (d *Dialog) CSEQ() uint32 {
 	return d.lastCSeqNo.Load()
@@ -169,22 +208,323 @@ func (d *Dialog) Context() context.Context {
 	return d.ctx
 }
 
+// ReadRequest applies RFC 3261 §12.2.2 remote ordering and §14.2 glare.
 func (d *Dialog) ReadRequest(req *sip.Request, tx sip.ServerTransaction) error {
-	// UAS role of dialog SHOULD be
-	// prepared to receive and process requests with CSeq values more than
-	// one higher than the previous received request.
-	oldCseq := d.remoteCSeqNo.Load()
-	newSeqNo := req.CSeq().SeqNo
-	if newSeqNo < oldCseq {
+	if req.CSeq() == nil {
 		return ErrDialogInvalidCseq
 	}
-
-	// 	A UAS that receives a second INVITE before it sends the final
-	//    response to a first INVITE with a lower CSeq sequence number on the
-	//    same dialog MUST return a 500 (Server Internal Error) respons
-	if !d.remoteCSeqNo.CompareAndSwap(oldCseq, newSeqNo) {
-		return ErrDialogInvalidCseq
+	if req.IsAck() || req.IsCancel() {
+		return nil
 	}
+	d.pendingMu.Lock()
+	defer d.pendingMu.Unlock()
+	if req.IsInvite() && d.localInvite {
+		if tx != nil {
+			return errors.Join(ErrDialogRequestPending, tx.Respond(sip.NewResponseFromRequest(req, 491, "Request Pending", nil)))
+		}
+		return ErrDialogRequestPending
+	}
+	for {
+		old := d.remoteCSeqNo.Load()
+		if req.CSeq().SeqNo <= old {
+			if tx != nil {
+				if err := tx.Respond(sip.NewResponseFromRequest(req, 500, "Server Internal Error", nil)); err != nil {
+					return errors.Join(ErrDialogInvalidCseq, err)
+				}
+			}
+			return ErrDialogInvalidCseq
+		}
+		if d.remoteCSeqNo.CompareAndSwap(old, req.CSeq().SeqNo) {
+			break
+		}
+	}
+	if req.IsInvite() && d.remoteInvite {
+		if tx != nil {
+			return errors.Join(ErrDialogRequestPending, tx.Respond(sip.NewResponseFromRequest(req, 500, "Server Internal Error", nil)))
+		}
+		return ErrDialogRequestPending
+	}
+	if req.IsInvite() {
+		d.remoteInvite = true
+		d.inviteCSeq.Store(req.CSeq().SeqNo)
+		if d.ackSequences == nil {
+			d.ackSequences = make(map[uint32]struct{})
+		}
+		d.ackSequences[req.CSeq().SeqNo] = struct{}{}
+		if tx != nil {
+			sequence := req.CSeq().SeqNo
+			tx.OnTerminate(func(_ string, _ error) {
+				d.pendingMu.Lock()
+				if d.inviteCSeq.Load() == sequence {
+					d.remoteInvite = false
+				}
+				// An ACK exchange survives while its INVITE transaction can still receive
+				// retransmissions. Keep only the initial sequence beyond that lifetime.
+				if d.InviteRequest == nil || d.InviteRequest.CSeq() == nil || sequence != d.InviteRequest.CSeq().SeqNo {
+					delete(d.ackSequences, sequence)
+				}
+				d.pendingMu.Unlock()
+			})
+		}
+	}
+	return nil
+}
 
+var ErrDialogRequestPending = errors.New("dialog INVITE already pending")
+
+// DialogRequestOption selects the transport or an existing flow for one request.
+type DialogRequestOption func(*sip.Request)
+
+func WithDialogTransport(transport string) DialogRequestOption {
+	return func(r *sip.Request) { r.SetTransport(transport) }
+}
+func WithDialogFlow(flow string) DialogRequestOption { return func(r *sip.Request) { r.Flow = flow } }
+
+// planDialogRoute implements RFC 3261 §12.2.1.1 (Errata 4084) and RFC 5658 §6.
+// Returned URIs own their parameter storage and never alias the route set.
+func planDialogRoute(remoteTarget sip.Uri, routeSet []sip.Uri) (sip.Uri, []sip.Uri) {
+	target := *remoteTarget.Clone()
+	routes := make([]sip.Uri, len(routeSet))
+	for i := range routeSet {
+		routes[i] = *routeSet[i].Clone()
+	}
+	if len(routes) == 0 || routes[0].UriParams.Has("lr") {
+		return target, routes
+	}
+	first := routes[0]
+	first.Headers = nil
+	first.UriParams.Remove("method")
+	return first, append(routes[1:], target)
+}
+
+func dialogRouteSet(headers []sip.Header, reverse bool) []sip.Uri {
+	routes := make([]sip.Uri, 0, len(headers))
+	for _, header := range headers {
+		switch h := header.(type) {
+		case *sip.RecordRouteHeader:
+			routes = append(routes, *h.Address.Clone())
+		case *sip.RouteHeader:
+			routes = append(routes, *h.Address.Clone())
+		default:
+			// Reuse the SIP parser to preserve comma-separated field values and quoted
+			// display names rather than splitting URI syntax by hand.
+			msg, _, err := sip.NewParser().ParseHeaders([]byte("OPTIONS sip:route SIP/2.0\r\nRecord-Route: "+h.Value()+"\r\nContent-Length: 0\r\n\r\n"), false)
+			if err == nil {
+				for _, parsed := range msg.GetHeaders("Record-Route") {
+					if rr, ok := parsed.(*sip.RecordRouteHeader); ok {
+						routes = append(routes, *rr.Address.Clone())
+					}
+				}
+			}
+		}
+	}
+	if reverse {
+		for i, j := 0, len(routes)-1; i < j; i, j = i+1, j-1 {
+			routes[i], routes[j] = routes[j], routes[i]
+		}
+	}
+	return routes
+}
+
+func applyDialogRoute(req *sip.Request, target sip.Uri, routes []sip.Uri) {
+	req.Recipient, routes = planDialogRoute(target, routes)
+	for req.RemoveHeader("Route") {
+	}
+	for _, uri := range routes {
+		req.AppendHeader(&sip.RouteHeader{Address: uri})
+	}
+}
+
+// GlareRetryDelay follows RFC 3261 §14.1; scale permits deterministic short tests.
+func GlareRetryDelay(owner bool, scale float64) time.Duration {
+	if scale <= 0 {
+		scale = 1
+	}
+	milliseconds := rand.IntN(2001)
+	if owner {
+		milliseconds = 2100 + rand.IntN(1901)
+	}
+	return time.Duration(float64(time.Duration(milliseconds)*time.Millisecond) * scale)
+}
+
+func (d *Dialog) beginLocalInvite(req *sip.Request) error {
+	if !req.IsInvite() || req == d.InviteRequest {
+		return nil
+	}
+	d.pendingMu.Lock()
+	defer d.pendingMu.Unlock()
+	if d.localInvite || d.remoteInvite {
+		return ErrDialogRequestPending
+	}
+	d.localInvite = true
+	return nil
+}
+func (d *Dialog) finishLocalInvite(req *sip.Request) {
+	if !req.IsInvite() || req == d.InviteRequest {
+		return
+	}
+	d.pendingMu.Lock()
+	if req.CSeq() == nil || d.localInviteCSeq == 0 || d.localInviteCSeq == req.CSeq().SeqNo {
+		d.localInvite = false
+		d.localInviteCSeq = 0
+	}
+	d.pendingMu.Unlock()
+}
+func (d *Dialog) ownLocalInvite(req *sip.Request) uint32 {
+	if !req.IsInvite() || req == d.InviteRequest {
+		return 0
+	}
+	d.pendingMu.Lock()
+	defer d.pendingMu.Unlock()
+	d.localInviteCSeq = req.CSeq().SeqNo
+	return d.localInviteCSeq
+}
+func (d *Dialog) finishLocalInviteSequence(sequence uint32) {
+	if sequence == 0 {
+		return
+	}
+	d.pendingMu.Lock()
+	defer d.pendingMu.Unlock()
+	if d.localInviteCSeq == sequence {
+		d.localInvite = false
+		d.localInviteCSeq = 0
+	}
+}
+
+// doRequest authenticates only after route planning and retries 491 according to
+// RFC 3261 §14.1. Target refresh commits only on successful final responses
+// (RFC 6141 §§3-4); rejected requests cannot replace a remote target.
+func (d *Dialog) doRequest(ctx context.Context, req *sip.Request, client *Client, auth DigestAuth, owner bool, scale float64, send func(context.Context, *sip.Request, *sip.Response) (sip.ClientTransaction, error), makeACK func(*sip.Request, *sip.Response) *sip.Request) (*sip.Response, error) {
+	attempts, staleAttempts, glareRetries := 0, 0, 0
+	var challenge *sip.Response
+	for {
+		tx, err := send(ctx, req, challenge)
+		if err != nil {
+			return nil, err
+		}
+		var res *sip.Response
+		for res == nil {
+			select {
+			case <-ctx.Done():
+				tx.Terminate()
+				d.finishLocalInvite(req)
+				return nil, ctx.Err()
+			case <-tx.Done():
+				tx.Terminate()
+				d.finishLocalInvite(req)
+				return nil, errors.Join(errors.New("transaction terminated"), tx.Err())
+			case r, ok := <-tx.Responses():
+				if !ok || r == nil {
+					tx.Terminate()
+					d.finishLocalInvite(req)
+					return nil, errors.New("response stream closed")
+				}
+				if !r.IsProvisional() {
+					res = r
+				}
+			}
+		}
+		if req.IsInvite() && res.IsSuccess() {
+			ack := makeACK(req, res)
+			validate := func(c *Client, r *sip.Request) error {
+				if r.Via() == nil {
+					return ClientRequestAddVia(c, r)
+				}
+				return nil
+			}
+			if err := client.WriteRequest(ack, validate); err != nil {
+				tx.Terminate()
+				d.finishLocalInvite(req)
+				return nil, err
+			}
+			template := ack.Clone()
+			tx.OnRetransmission(func(r *sip.Response) {
+				if !r.IsSuccess() {
+					return
+				}
+				replay := template.Clone()
+				originalTag, _ := res.To().Params.Get("tag")
+				tag, _ := r.To().Params.Get("tag")
+				if tag != originalTag {
+					replay = makeACK(req, r)
+				}
+				if err := client.WriteRequest(replay, validate); err != nil {
+					d.endWithCause(err)
+				}
+			})
+		} else {
+			tx.Terminate()
+		}
+		d.finishLocalInvite(req)
+		if res.StatusCode == 401 || res.StatusCode == 407 {
+			if auth.Username == "" {
+				return nil, ErrAuthMissingCredentials
+			}
+			selected, _, err := selectDigestChallenge(res, auth.AllowMD5)
+			if err != nil {
+				return nil, err
+			}
+			challenge = res
+			if selected.Stale {
+				staleAttempts++
+				if staleAttempts > 16 {
+					return nil, ErrAuthRetriesExhausted
+				}
+			} else {
+				if attempts >= maxAuthAttempts {
+					return nil, ErrAuthRetriesExhausted
+				}
+				attempts++
+			}
+			req.RemoveHeader("Via")
+			continue
+		}
+		if req.IsInvite() && res.StatusCode == 491 && glareRetries < 2 {
+			glareRetries++
+			timer := time.NewTimer(GlareRetryDelay(owner, scale))
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return nil, ctx.Err()
+			case <-timer.C:
+			}
+			req.RemoveHeader("Via")
+			continue
+		}
+		if res.IsSuccess() && (req.IsInvite() || req.Method == sip.UPDATE) {
+			d.targetMu.Lock()
+			if contact := res.Contact(); contact != nil {
+				d.remoteTarget = contact.Address.Clone()
+			}
+			if contact := req.Contact(); contact != nil {
+				d.localTarget = contact.Address.Clone()
+			}
+			d.targetMu.Unlock()
+		}
+		return res, nil
+	}
+}
+
+// RespondRequest completes an incoming in-dialog request and applies accepted
+// target refreshes (RFC 6141 §§3-4). Call ReadRequest before invoking the handler.
+func (d *Dialog) RespondRequest(req *sip.Request, tx sip.ServerTransaction, res *sip.Response) error {
+	if err := tx.Respond(res); err != nil {
+		return err
+	}
+	if !res.IsProvisional() && req.IsInvite() {
+		d.pendingMu.Lock()
+		d.remoteInvite = false
+		d.pendingMu.Unlock()
+	}
+	if res.IsSuccess() && (req.IsInvite() || req.Method == sip.UPDATE) {
+		d.targetMu.Lock()
+		defer d.targetMu.Unlock()
+		if h := req.Contact(); h != nil {
+			d.remoteTarget = h.Address.Clone()
+		}
+		if h := res.Contact(); h != nil {
+			d.localTarget = h.Address.Clone()
+		}
+	}
 	return nil
 }

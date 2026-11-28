@@ -4,10 +4,16 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sync"
 	"time"
 )
 
 type ServerTx struct {
+	hookMu               sync.RWMutex
+	responseHook         func(*Response) error
+	responsePrepared     bool
+	responseTemplate     *Response
+	lastResponseTemplate *Response
 	baseTx
 	acks chan *Request
 	// cancels chan *Request
@@ -33,6 +39,12 @@ type ServerTx struct {
 func NewServerTx(key string, origin *Request, conn Connection, logger *slog.Logger, timers ...TimerConfig) *ServerTx {
 	tx := new(ServerTx)
 	tx.key = key
+	tx.prepareWrite = func(msg Message) (Message, error) {
+		if response, ok := msg.(*Response); ok {
+			return tx.prepareResponse(response)
+		}
+		return msg, nil
+	}
 	tx.conn = conn
 
 	// about ~10 retransmits
@@ -113,6 +125,12 @@ func (tx *ServerTx) Respond(res *Response) error {
 	if closed {
 		return ErrTransactionTerminated
 	}
+	original := res.Clone()
+	var err error
+	res, err = tx.prepareResponse(res)
+	if err != nil {
+		return err
+	}
 	if err := res.Validate(); err != nil {
 		return err
 	}
@@ -151,7 +169,11 @@ func (tx *ServerTx) Respond(res *Response) error {
 		input = server_input_user_300_plus
 	}
 	tx.fsmResp = res
+	tx.responseTemplate = original
+	tx.responsePrepared = true
 	tx.spinFsmUnsafe(input)
+	tx.responsePrepared = false
+	tx.responseTemplate = nil
 	return tx.finishEffects()
 }
 
@@ -316,4 +338,31 @@ func (tx *ServerTx) claimCancel(req *Request) (func() error, bool, string) {
 		tx.callbacks[i] = func() error { go func() { _ = callback() }(); return nil }
 	}
 	return tx.releaseEffects(), true, tag
+}
+
+// SetResponseHook installs response preparation before Init. Hooks run without
+// transaction mutex ownership and receive a fresh response clone. Automatic
+// response hooks must return promptly and must not synchronously send requests
+// or responses on this transaction's connection.
+func (tx *ServerTx) SetResponseHook(hook func(*Response) error) {
+	tx.hookMu.Lock()
+	tx.responseHook = hook
+	tx.hookMu.Unlock()
+}
+func (tx *ServerTx) HasResponseHook() bool {
+	tx.hookMu.RLock()
+	defer tx.hookMu.RUnlock()
+	return tx.responseHook != nil
+}
+func (tx *ServerTx) prepareResponse(res *Response) (*Response, error) {
+	prepared := res.Clone()
+	tx.hookMu.RLock()
+	hook := tx.responseHook
+	tx.hookMu.RUnlock()
+	if hook != nil {
+		if err := hook(prepared); err != nil {
+			return nil, err
+		}
+	}
+	return prepared, nil
 }

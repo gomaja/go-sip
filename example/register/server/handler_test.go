@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"io"
 	"log/slog"
 	"testing"
@@ -18,7 +19,7 @@ func registerRequest() *sip.Request {
 	return req
 }
 
-func sendRegistration(t *testing.T, handler func(*sip.Request, sip.ServerTransaction), authorization string) *sip.Response {
+func sendRegistration(t *testing.T, handler func(context.Context, *sip.Request, sip.ServerTransaction) error, authorization string) *sip.Response {
 	t.Helper()
 	req := registerRequest()
 	if authorization != "" {
@@ -26,7 +27,9 @@ func sendRegistration(t *testing.T, handler func(*sip.Request, sip.ServerTransac
 	}
 	recorder := siptest.NewServerTxRecorder(req)
 	defer recorder.Terminate()
-	handler(req, recorder)
+	if err := handler(context.Background(), req, recorder); err != nil {
+		t.Fatal(err)
+	}
 	responses := recorder.Result()
 	if len(responses) != 1 {
 		t.Fatalf("got %d responses, want one", len(responses))

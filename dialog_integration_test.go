@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/gomaja/go-sip/sip"
-	"github.com/icholy/digest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -35,38 +34,26 @@ func TestIntegrationDialog(t *testing.T) {
 	}
 
 	dialogSrv := NewDialogServerCache(cli, uasContact)
-	// digestChal := digest.Challenge{
-	// 	Username: "alice",
-	// 	Password: "alice123",
-	// }
-	digestChal := digest.Challenge{
-		Realm:     "go-sip-server",
-		Nonce:     fmt.Sprintf("%d", time.Now().UnixMicro()),
-		Opaque:    "go-sip",
-		Algorithm: "MD5",
-	}
-	auth := digest.Options{
-		Method:   "INVITE",
-		URI:      uasContact.Address.Addr(),
-		Username: "alice",
-		Password: "1234",
-	}
+	verifier, verifyErr := NewDigestVerifier(DigestVerifierConfig{Realm: "go-sip-server"})
+	require.NoError(t, verifyErr)
 
 	var inviteWG sync.WaitGroup
 	t.Cleanup(func() {
 		inviteWG.Wait()
 	})
-	srv.OnInvite(func(req *sip.Request, tx sip.ServerTransaction) {
+	srv.OnInvite(func(ctx context.Context, req *sip.Request, tx sip.ServerTransaction) error {
 		inviteWG.Add(1)
 		defer inviteWG.Done()
 		dlg, err := dialogSrv.ReadInvite(req, tx)
 		require.NoError(t, err)
 		// defer dlg.Close()
 
-		if err := dlg.authDigest(&digestChal, auth); err != nil {
-			// TODO check what is error
-			t.Log(err)
-			return
+		if verifyErr := verifier.Verify(req, func(username string) (string, bool) { return "1234", username == "alice" }); verifyErr != nil {
+			headers, challengeErr := verifier.Challenge(errors.Is(verifyErr, ErrAuthStaleNonce))
+			if challengeErr != nil {
+				return challengeErr
+			}
+			return dlg.Respond(401, "Unauthorized", nil, headers...)
 		}
 
 		err = dlg.Respond(sip.StatusTrying, "Trying", nil)
@@ -80,43 +67,46 @@ func TestIntegrationDialog(t *testing.T) {
 
 		state := dlg.LoadState()
 		if state == sip.DialogStateEnded {
-			return
+			return nil
 		}
 
 		select {
 		case <-dlg.Context().Done():
-			return
+			return nil
 		case <-ctx.Done():
-			return
+			return nil
 		case <-time.After(1 * time.Second):
 		}
 		if dlg.LoadState() == sip.DialogStateEnded {
-			return
+			return nil
 		}
 		byeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
 		require.NoError(t, dlg.Bye(byeCtx))
+		return nil
 	})
 
-	srv.OnAck(func(req *sip.Request, tx sip.ServerTransaction) {
+	srv.OnAck(func(ctx context.Context, req *sip.Request, tx sip.ServerTransaction) error {
 		if req.Recipient.Addr() != uasContact.Address.Addr() {
 			require.NoError(t, tx.Respond(sip.NewResponseFromRequest(req, sip.StatusBadRequest, "Not valid SIP uri", nil)))
-			return
+			return nil
 		}
 		if err := dialogSrv.ReadAck(req, tx); err != nil {
 			require.NoError(t, tx.Respond(sip.NewResponseFromRequest(req, sip.StatusBadRequest, err.Error(), nil)))
 		}
+		return nil
 	})
 
-	srv.OnBye(func(req *sip.Request, tx sip.ServerTransaction) {
+	srv.OnBye(func(ctx context.Context, req *sip.Request, tx sip.ServerTransaction) error {
 		if req.Recipient.Addr() != uasContact.Address.Addr() {
 			require.NoError(t, tx.Respond(sip.NewResponseFromRequest(req, sip.StatusBadRequest, "Not valid SIP uri", nil)))
-			return
+			return nil
 		}
 
 		if err := dialogSrv.ReadBye(req, tx); err != nil {
 			require.NoError(t, tx.Respond(sip.NewResponseFromRequest(req, sip.StatusBadRequest, err.Error(), nil)))
 		}
+		return nil
 	})
 
 	srv.serveRequest(func(r *sip.Request) {
@@ -138,9 +128,10 @@ func TestIntegrationDialog(t *testing.T) {
 		dialogCli := NewDialogClientCache(cli, contactHDR)
 
 		// Setup server side
-		srv.OnBye(func(req *sip.Request, tx sip.ServerTransaction) {
+		srv.OnBye(func(ctx context.Context, req *sip.Request, tx sip.ServerTransaction) error {
 			err := dialogCli.ReadBye(req, tx)
 			require.NoError(t, err)
+			return nil
 		})
 		srv.serveRequest(func(r *sip.Request) {
 			t.Log("UAC server: ", r.StartLine())
@@ -154,8 +145,8 @@ func TestIntegrationDialog(t *testing.T) {
 			defer testClose(t, sess)
 
 			err = sess.WaitAnswer(ctx, AnswerOptions{
-				Username: auth.Username,
-				Password: auth.Password,
+				Username: "alice",
+				Password: "1234",
 			})
 			require.NoError(t, err)
 			require.Equal(t, sip.StatusOK, sess.InviteResponse.StatusCode)
@@ -176,8 +167,8 @@ func TestIntegrationDialog(t *testing.T) {
 			defer testClose(t, sess)
 
 			err = sess.WaitAnswer(ctx, AnswerOptions{
-				Username: auth.Username,
-				Password: auth.Password,
+				Username: "alice",
+				Password: "1234",
 			})
 			require.NoError(t, err)
 			require.Equal(t, sip.StatusOK, sess.InviteResponse.StatusCode)
@@ -219,7 +210,7 @@ func TestIntegrationDialogBrokenUAC(t *testing.T) {
 
 	dialogSrv := NewDialogServerCache(cli, uasContact)
 
-	srv.OnInvite(func(req *sip.Request, tx sip.ServerTransaction) {
+	srv.OnInvite(func(ctx context.Context, req *sip.Request, tx sip.ServerTransaction) error {
 		dlg, err := dialogSrv.ReadInvite(req, tx)
 		require.NoError(t, err)
 		// defer dlg.Close()
@@ -227,23 +218,25 @@ func TestIntegrationDialogBrokenUAC(t *testing.T) {
 		err = dlg.Respond(sip.StatusTrying, "Trying", nil)
 		if err != nil {
 			fmt.Println("Error OnInvite", err)
-			return
+			return nil
 		}
 		err = dlg.Respond(sip.StatusRinging, "Ringing", nil)
 		if err != nil {
 			fmt.Println("Error OnInvite", err)
-			return
+			return nil
 		}
 		err = dlg.Respond(sip.StatusOK, "OK", nil)
 		if err != nil {
 			fmt.Println("Error OnInvite", err)
-			return
+			return nil
 		}
 		<-dlg.Context().Done()
+		return nil
 	})
 
-	srv.OnAck(func(req *sip.Request, tx sip.ServerTransaction) {
+	srv.OnAck(func(ctx context.Context, req *sip.Request, tx sip.ServerTransaction) error {
 		assert.NoError(t, dialogSrv.ReadAck(req, tx))
+		return nil
 	})
 
 	srv.serveRequest(func(r *sip.Request) {
@@ -266,9 +259,10 @@ func TestIntegrationDialogBrokenUAC(t *testing.T) {
 		dialogCli := NewDialogClientCache(cli, contactHDR)
 
 		// Setup server side
-		srv.OnBye(func(req *sip.Request, tx sip.ServerTransaction) {
+		srv.OnBye(func(ctx context.Context, req *sip.Request, tx sip.ServerTransaction) error {
 			err := dialogCli.ReadBye(req, tx)
 			require.NoError(t, err)
+			return nil
 		})
 		srv.serveRequest(func(r *sip.Request) {
 			t.Log("UAC server: ", r.StartLine())
@@ -277,8 +271,9 @@ func TestIntegrationDialogBrokenUAC(t *testing.T) {
 		startTestServer(t, ctx, srv, contactHDR.Address.HostPort())
 
 		t.Run("UAS BYE Error", func(t *testing.T) {
-			srv.OnBye(func(req *sip.Request, tx sip.ServerTransaction) {
+			srv.OnBye(func(ctx context.Context, req *sip.Request, tx sip.ServerTransaction) error {
 				require.NoError(t, tx.Respond(sip.NewResponseFromRequest(req, sip.StatusInternalServerError, "", nil)))
+				return nil
 			})
 			// INVITE
 			t.Log("UAC: INVITE ", uasContact.Address.String())
@@ -349,7 +344,7 @@ func TestIntegrationDialogCancel(t *testing.T) {
 	dialogSrv := NewDialogServerCache(cli, uasContact)
 	wg := sync.WaitGroup{}
 	wg.Add(1)
-	srv.OnInvite(func(req *sip.Request, tx sip.ServerTransaction) {
+	srv.OnInvite(func(ctx context.Context, req *sip.Request, tx sip.ServerTransaction) error {
 		defer wg.Done()
 		dlg, err := dialogSrv.ReadInvite(req, tx)
 		require.NoError(t, err)
@@ -361,10 +356,12 @@ func TestIntegrationDialogCancel(t *testing.T) {
 		require.NoError(t, err)
 
 		<-dlg.Context().Done()
+		return nil
 	})
 
-	srv.OnCancel(func(req *sip.Request, tx sip.ServerTransaction) {
+	srv.OnCancel(func(ctx context.Context, req *sip.Request, tx sip.ServerTransaction) error {
 		fmt.Println("Cancel received")
+		return nil
 	})
 
 	srv.serveRequest(func(r *sip.Request) {

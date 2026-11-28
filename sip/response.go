@@ -6,8 +6,6 @@ import (
 	"net"
 	"strconv"
 	"strings"
-
-	"github.com/google/uuid"
 )
 
 // Response RFC 3261 - 7.2.
@@ -240,9 +238,7 @@ func NewResponseFromRequest(
 		CopyHeaders("Timestamp", req, res)
 	default:
 		if h := res.To(); h != nil {
-			if !h.Params.Has("tag") {
-				h.Params.Add("tag", uuid.NewString())
-			}
+			h.Params.Add("tag", req.LocalToTag())
 		}
 	}
 

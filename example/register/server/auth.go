@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/hex"
@@ -84,8 +85,8 @@ func (s *nonceStore) authorize(cred *digest.Credentials, method, uri, password s
 	return true
 }
 
-func registrationHandler(registry map[string]string, nonces *nonceStore, log *slog.Logger) func(*sip.Request, sip.ServerTransaction) {
-	return func(req *sip.Request, tx sip.ServerTransaction) {
+func registrationHandler(registry map[string]string, nonces *nonceStore, log *slog.Logger) func(context.Context, *sip.Request, sip.ServerTransaction) error {
+	return func(ctx context.Context, req *sip.Request, tx sip.ServerTransaction) error {
 		respond := func(res *sip.Response) {
 			if err := tx.Respond(res); err != nil {
 				log.Error("Failed to send registration response", "error", err)
@@ -107,19 +108,20 @@ func registrationHandler(registry map[string]string, nonces *nonceStore, log *sl
 		h := req.GetHeader("Authorization")
 		if h == nil {
 			challenge()
-			return
+			return nil
 		}
 		cred, err := digest.ParseCredentials(h.Value())
 		if err != nil {
 			challenge()
-			return
+			return nil
 		}
 		password, exists := registry[cred.Username]
 		if !exists || !nonces.authorize(cred, string(req.Method), req.Recipient.String(), password) {
 			challenge()
-			return
+			return nil
 		}
 		log.Info("New client registered", "username", cred.Username)
 		respond(sip.NewResponseFromRequest(req, 200, "OK", nil))
+		return nil
 	}
 }
