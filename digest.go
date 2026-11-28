@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -231,25 +230,15 @@ func parseDigestCredentials(value string) (*digest.Credentials, error) {
 	if !ok {
 		return nil, ErrAuthRejected
 	}
-	// Parse nc independently as the RFC's eight unsigned hexadecimal digits.
-	// Feed a bounded placeholder to the general directive parser, then restore nc.
-	var count uint64
+	// RFC 7616 §3.4 requires nc-value to be exactly 8 unquoted hex digits (8LHEX).
 	found := false
-	for i, p := range parts {
+	for _, p := range parts {
 		if strings.HasPrefix(p, "nc=") {
 			raw := strings.TrimPrefix(p, "nc=")
-			if len(raw) != 8 {
+			if len(raw) != 8 || strings.HasPrefix(raw, "\"") {
 				return nil, ErrAuthRejected
 			}
-			// Parse nc as unsigned 32-bit hex (RFC 7616 §3.4) before delegating to
-			// icholy/digest; workaround for https://github.com/icholy/digest/issues/20.
-			n, err := strconv.ParseUint(raw, 16, 32)
-			if err != nil {
-				return nil, ErrAuthRejected
-			}
-			count = n
 			found = true
-			parts[i] = "nc=00000001"
 		}
 	}
 	if !found {
@@ -259,7 +248,6 @@ func parseDigestCredentials(value string) (*digest.Credentials, error) {
 	if err != nil {
 		return nil, ErrAuthRejected
 	}
-	c.Nc = int(count)
 	return c, nil
 }
 
