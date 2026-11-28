@@ -5,19 +5,58 @@ Go library for building high-performance SIP services, clients, servers, statefu
 ## Installation
 
 ```sh
-go get github.com/gomaja/go-sip
+go get github.com/gomaja/go-sip@main
 ```
 
 ## Capabilities
 
 - SIP message parser and serializer (RFC 3261)
 - Stateful client and server transaction layers (RFC 3261, RFC 6026)
-- Transports: UDP, TCP, TLS, WS, WSS
+- Transports: UDP, TCP, TLS, WS, WSS, SCTP (Linux)
 - Symmetric response routing (RFC 3581) and DNS resolution (RFC 3263)
 - User Agent (`UA`), `Client`, `Server`, and `DialogClientSession` / `DialogServerSession` primitives
 - Digest authentication helpers and in-memory test utilities (`siptest`)
 - Reliable provisional responses and PRACK, UPDATE, session timers, INFO packages, and MESSAGE
 - Reusable `StatefulProxy` and two-leg `B2BUA` handlers
+- Typed IMS headers, bounded MIME multipart bodies, USSI XML, and SMS-over-IP RPDUs
+
+## Architecture and standards coverage
+
+The library separates application orchestration from SIP signaling and IMS
+payloads. Applications use `gosip` for user agents, handlers, transactions, and
+dialogs. The `sip` package owns message parsing, header types, serialization,
+DNS routing, transport connections, and transaction state machines. The
+`sip/ussi` and `sip/smsip` packages encode IMS payloads and attach them to SIP
+messages; they share the core MIME parser when payloads arrive alongside SDP.
+`siptest` supplies in-memory peers and transaction recorders for testing without
+opening network sockets.
+
+Implemented standards areas include:
+
+| Area | Documents and supported behavior |
+| --- | --- |
+| SIP core | RFC 3261, RFC 6026, RFC 4320: message grammar, client/server transactions, ACK/CANCEL, retransmission and timeout behavior |
+| Routing and transport | RFC 3263, RFC 2782, RFC 7984, RFC 3581: DNS service selection, dual-stack routing, symmetric responses; RFC 5626 and RFC 5923: keepalives and connection reuse |
+| Secure and framed transports | RFC 5922, RFC 5924, RFC 8996: SIP TLS identities and TLS version policy; RFC 6455 and RFC 7118: WS/WSS framing; RFC 4168: SIP over SCTP |
+| Dialog extensions | RFC 3262: reliable provisional responses and PRACK; RFC 3311: UPDATE; RFC 4028: session timers; RFC 6086: INFO packages; RFC 3428: MESSAGE; RFC 6141: target refresh handling |
+| Proxy behavior | RFC 3261 and RFC 5393: stateful forwarding, Timer C, loop detection, and Max-Forwards; RFC 5658: dialog route handling |
+| Authentication | RFC 8760 and RFC 7616: digest challenges, SHA-256/SHA-512-256, nonce counts and replay protection |
+| URI and header grammar | RFC 3966 and RFC 5341: telephone URIs; RFC 5954 and RFC 8217: IPv6 URI and name-address handling; RFC 3840 and RFC 3841: feature preferences; RFC 6809: Feature-Caps; RFC 7989: Session-ID; RFC 9366 and RFC 8606: Reason and Q.850 location |
+| IMS headers and bodies | RFC 3325, RFC 5876, RFC 5502, RFC 8498, RFC 7315, RFC 7913, RFC 9878: IMS identities, served users, access and charging metadata; RFC 3608 and RFC 3327: Service-Route and Path; RFC 5621 and RFC 8262: bounded multipart processing and Content-ID |
+| USSI | 3GPP TS 24.390 Release 19 §5.1.3.4: `application/vnd.3gpp.ussd+xml`, language, USSD string, error code, alerting pattern and namespace extensions; INVITE/INFO/BYE helpers |
+| SMS over IP | 3GPP TS 24.341 Release 19 §5.3 and TS 24.011 §§7.3, 8.2: binary RP-DATA, RP-ACK, RP-ERROR and RP-SMMA, BCD addresses, causes and MESSAGE/report correlation |
+
+These are supported protocol areas, rather than a claim that every optional
+feature in each document is implemented. Applications supply SDP negotiation,
+media handling, USSD service logic, SMS TPDU interpretation and persistence.
+SCTP socket operation requires Linux; test it in Docker on other platforms.
+
+IMS payload builders return requests for the client and dialog APIs to send.
+Supply the appropriate identities, routing and dialog headers; creating a
+payload does not establish a dialog. Use `ussi.Attach` or `smsip.Attach` when
+adding a body to an existing request or response, and `Extract` to recognize
+direct or multipart payloads. SMS user data stays binary and opaque; interpret
+the TPDU in the application. USSI decoding defaults to a 64 KiB XML limit.
 
 ## Quick Start
 
@@ -143,8 +182,10 @@ are opaque, collision-safe encodings; callers must not split them into tags.
 
 - `github.com/gomaja/go-sip` (`gosip`): User Agent, client, server, and dialog management.
 - `github.com/gomaja/go-sip/sip`: Core SIP protocol types, parser, transports, and transaction state machines.
+- `github.com/gomaja/go-sip/sip/ussi`: Validated USSI XML, multipart extraction, and INVITE/INFO/BYE builders for IMS USSD services.
+- `github.com/gomaja/go-sip/sip/smsip`: Binary RPDU codecs, multipart extraction, and SMS MESSAGE, delivery and correlated report builders.
 - `github.com/gomaja/go-sip/siptest`: Recording and request/response helpers for unit and integration tests.
-- `example/`: Standalone client, register, and stateful proxy examples.
+- `example/`: Runnable B2BUA, registration client/server, and stateful proxy examples. `example/proxysip` is a separate Go module.
 
 ## License
 
