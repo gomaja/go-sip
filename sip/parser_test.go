@@ -18,7 +18,8 @@ import (
 func TestUnmarshalParams(t *testing.T) {
 	s := "transport=tls;lr"
 	params := HeaderParams{}
-	UnmarshalHeaderParams(s, ';', '?', &params)
+	_, err := UnmarshalHeaderParams(s, ';', '?', &params)
+	require.NoError(t, err)
 	assert.Equal(t, 2, len(params))
 	assert.Equal(t, "tls", params.GetOr("transport", ""))
 	assert.Equal(t, "", params.GetOr("lr", "<missing>"))
@@ -735,7 +736,7 @@ func BenchmarkParser(b *testing.B) {
 		}
 	})
 
-	b.Run("Paralel", func(b *testing.B) {
+	b.Run("Parallel", func(b *testing.B) {
 		b.RunParallel(func(p *testing.PB) {
 			i := 0
 			for p.Next() {
@@ -803,7 +804,9 @@ func BenchmarkParserNoData(b *testing.B) {
 	b.Run("New", func(b *testing.B) {
 		parser := NewParser()
 		for i := 0; i < b.N; i++ {
-			parser.ParseSIP(data)
+			if _, err := parser.ParseSIP(data); err != nil {
+				b.Fatal(err)
+			}
 		}
 	})
 }

@@ -22,12 +22,13 @@ var (
 	WebSocketProtocols = []string{"sip"}
 )
 
-// WS transport implementation
+// TransportWS implements the WebSocket transport.
 type TransportWS struct {
 	parser     *Parser
 	log        *slog.Logger
 	transport  string
 	readFilter TransportReadFilter
+	tracer     SIPTracer
 
 	// ReadTimeout limits how long a WS or WSS connection may block waiting for
 	// a frame. It is copied when the connection is created. A non-positive
@@ -56,21 +57,12 @@ type TransportWS struct {
 func (t *TransportWS) newConnection(conn net.Conn, refcount int, clientSide bool) *WSConnection {
 	return &WSConnection{
 		Conn:         conn,
+		tracer:       t.tracer,
 		clientSide:   clientSide,
 		readTimeout:  t.ReadTimeout,
 		writeTimeout: t.WriteTimeout,
 		refcount:     refcount,
 	}
-}
-
-func newWSTransport(par *Parser) *TransportWS {
-	p := &TransportWS{
-		parser:    par,
-		pool:      newConnectionPool(),
-		transport: "WS",
-		dialer:    ws.DefaultDialer,
-	}
-	return p
 }
 
 func (t *TransportWS) init(par *Parser) {
@@ -102,9 +94,8 @@ func (t *TransportWS) dialerCreate(laddr net.Addr) ws.Dialer {
 		LocalAddr: laddr,
 	}
 
-	dialer := ws.Dialer{
-		NetDial: netDialer.DialContext,
-	}
+	dialer := t.dialer
+	dialer.NetDial = netDialer.DialContext
 	dialer.Protocols = WebSocketProtocols
 	return dialer
 }
@@ -139,7 +130,7 @@ func (t *TransportWS) Serve(l net.Listener, handler MessageHandler) error {
 		},
 	}
 
-	if SIPDebug {
+	if tracingEnabled(t.tracer) {
 		u.OnHeader = func(key, value []byte) error {
 			log.Debug("non-websocket header:", string(key), string(value))
 			return nil
@@ -277,7 +268,7 @@ func (t *TransportWS) readConnection(conn *WSConnection, laddr string, raddr str
 func (t *TransportWS) parseMessage(data []byte, src string, handler MessageHandler) error {
 	msg, err := t.parser.ParseSIP(data) //Very expensive operationParseSIP
 	if err != nil {
-		t.log.Error("failed to parse", "error", err, "data", string(data))
+		t.log.Debug("failed to parse", "transport", t.Network(), "raddr", src, "bytes", len(data), "error", fmt.Sprintf("%T", err))
 		return err
 	}
 
@@ -339,6 +330,7 @@ func (t *TransportWS) CreateConnection(ctx context.Context, laddr Addr, raddr Ad
 
 type WSConnection struct {
 	net.Conn
+	tracer SIPTracer
 
 	clientSide   bool
 	readTimeout  time.Duration
@@ -387,7 +379,7 @@ func (c *WSConnection) TryClose() (int, error) {
 
 func (c *WSConnection) Read(b []byte) (n int, err error) {
 	if c.readTimeout > 0 {
-		if err := c.Conn.SetReadDeadline(time.Now().Add(c.readTimeout)); err != nil {
+		if err := c.SetReadDeadline(time.Now().Add(c.readTimeout)); err != nil {
 			return 0, err
 		}
 	}
@@ -422,8 +414,8 @@ func (c *WSConnection) Read(b []byte) (n int, err error) {
 			return n, err
 		}
 
-		if SIPDebug {
-			str := fmt.Sprintf("WS read connection header <- %s opcode=%d len=%d", c.Conn.RemoteAddr(), header.OpCode, header.Length)
+		if tracingEnabled(c.tracer) {
+			str := fmt.Sprintf("WS read connection header <- %s opcode=%d len=%d", c.RemoteAddr(), header.OpCode, header.Length)
 			DefaultLogger().Debug(str, "caller", c.RemoteAddr().String())
 		}
 
@@ -460,8 +452,8 @@ func (c *WSConnection) Read(b []byte) (n int, err error) {
 		}
 
 		// header.Masked = false
-		if SIPDebug {
-			logSIPRead("WS", c.Conn.LocalAddr().String(), c.Conn.RemoteAddr().String(), data)
+		if tracingEnabled(c.tracer) {
+			traceSIPRead(c.tracer, "WS", c.Conn.LocalAddr().String(), c.Conn.RemoteAddr().String(), data)
 		}
 
 		n += copy(b[n:], data)
@@ -483,13 +475,13 @@ func (c *WSConnection) writeFrame(op ws.OpCode, b []byte) (n int, err error) {
 	defer c.writeMu.Unlock()
 
 	if c.writeTimeout > 0 {
-		if err := c.Conn.SetWriteDeadline(time.Now().Add(c.writeTimeout)); err != nil {
+		if err := c.SetWriteDeadline(time.Now().Add(c.writeTimeout)); err != nil {
 			return 0, err
 		}
 	}
 
-	if SIPDebug && op == ws.OpText {
-		logSIPWrite("WS", c.Conn.LocalAddr().String(), c.Conn.RemoteAddr().String(), b)
+	if tracingEnabled(c.tracer) && op == ws.OpText {
+		traceSIPWrite(c.tracer, "WS", c.Conn.LocalAddr().String(), c.Conn.RemoteAddr().String(), b)
 	}
 
 	fs := ws.NewFrame(op, true, b)

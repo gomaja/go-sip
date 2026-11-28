@@ -28,8 +28,8 @@ func (s *DialogClientSession) ReadBye(req *sip.Request, tx sip.ServerTransaction
 	if err := tx.Respond(res); err != nil {
 		return err
 	}
-	defer s.Close()              // Delete our dialog always
-	defer s.inviteTx.Terminate() // Terminates Invite transaction
+	defer func() { _ = s.Close() }() // Delete our dialog always
+	defer s.inviteTx.Terminate()     // Terminates Invite transaction
 
 	// select {
 	// case <-tx.Done():
@@ -84,7 +84,9 @@ func (s *DialogClientSession) WriteRequest(req *sip.Request) error {
 
 func (s *DialogClientSession) requestValidate(c *Client, req *sip.Request) error {
 	if req.Via() == nil {
-		ClientRequestAddVia(c, req)
+		if err := ClientRequestAddVia(c, req); err != nil {
+			return err
+		}
 	}
 	// Makes sure Content-Length is present
 	if req.Body() == nil {
@@ -180,12 +182,12 @@ func (s *DialogClientSession) Close() error {
 }
 
 // Invite creates transaction and sends invite.
-func (d *DialogClientSession) Invite(ctx context.Context, options ...ClientRequestOption) error {
-	cli := d.UA.Client
-	inviteReq := d.InviteRequest
+func (s *DialogClientSession) Invite(ctx context.Context, options ...ClientRequestOption) error {
+	cli := s.UA.Client
+	inviteReq := s.InviteRequest
 
 	var err error
-	d.inviteTx, err = func() (sip.ClientTransaction, error) {
+	s.inviteTx, err = func() (sip.ClientTransaction, error) {
 		// Try overriding contact header with via or local connection host port
 		if cont := inviteReq.Contact(); cont.Address.Port == 0 {
 			return cli.newTransaction(ctx, inviteReq, func(conn sip.Connection) error {
@@ -210,7 +212,7 @@ func (d *DialogClientSession) Invite(ctx context.Context, options ...ClientReque
 	}()
 
 	if err == nil {
-		d.lastCSeqNo.Store(inviteReq.CSeq().SeqNo)
+		s.lastCSeqNo.Store(inviteReq.CSeq().SeqNo)
 	}
 
 	return err
@@ -225,7 +227,7 @@ type AnswerOptions struct {
 }
 
 var (
-	WaitAnswerForceCancelErr = errors.New("Context cancel forced")
+	ErrWaitAnswerForceCancel = errors.New("context cancel forced")
 )
 
 // Retry stale digest nonces; see issue #329.
@@ -335,7 +337,7 @@ func (s *DialogClientSession) WaitAnswer(ctx context.Context, opts AnswerOptions
 }
 
 func (s *DialogClientSession) inviteCancel(ctx context.Context, tx sip.ClientTransaction) error {
-	if err := context.Cause(ctx); err == WaitAnswerForceCancelErr {
+	if err := context.Cause(ctx); errors.Is(err, ErrWaitAnswerForceCancel) {
 		// In case caller wants to force cancelation exit.
 		return ctx.Err()
 	}
@@ -365,10 +367,8 @@ func (s *DialogClientSession) inviteCancel(ctx context.Context, tx sip.ClientTra
 
 	// Wait for 487 or just timeout
 	// https://datatracker.ietf.org/doc/html/rfc3261#section-9.1
-	// UAC canceling a request cannot rely on receiving a 487 (Request
-	// Terminated) response for the original request, as an RFC 2543-
-	// compliant UAS will not generate such a response.  If there is no
-	// final response for the original request in 64*T1 seconds
+	// RFC 3261 §9.1: a canceling UAC cannot rely on receiving a final 487
+	// response for the original request. Stop waiting after 64*T1 seconds.
 loop_487:
 	for {
 		select {
@@ -439,7 +439,7 @@ func (s *DialogClientSession) Bye(ctx context.Context) error {
 }
 
 func (s *DialogClientSession) WriteBye(ctx context.Context, bye *sip.Request) error {
-	defer s.Close()
+	defer func() { _ = s.Close() }()
 
 	state := s.state.Load()
 	// In case dialog terminated
@@ -464,7 +464,7 @@ func (s *DialogClientSession) WriteBye(ctx context.Context, bye *sip.Request) er
 	select {
 	case res := <-tx.Responses():
 		if res.StatusCode != 200 {
-			return ErrDialogResponse{res}
+			return &ErrDialogResponse{Res: res}
 		}
 		s.setState(sip.DialogStateEnded)
 		return nil
@@ -494,11 +494,11 @@ func newAckRequestUAC(inviteRequest *sip.Request, inviteResponse *sip.Response, 
 	ackRequest.SipVersion = inviteRequest.SipVersion
 
 	// ACK to 2xx response should not copy over Route header(s) from original INVITE request.
-	// Instead the ACK should include Route header(s) derived from reversing the order of 
-	// Record-Route header(s) in the 2xx response. 
+	// Instead the ACK should include Route header(s) derived from reversing the order of
+	// Record-Route header(s) in the 2xx response.
 	// https://datatracker.ietf.org/doc/html/rfc3261#section-12.1.2
 	// https://datatracker.ietf.org/doc/html/rfc3261#section-12.2.1.1
-	
+
 	if h := inviteRequest.From(); h != nil {
 		ackRequest.AppendHeader(sip.HeaderClone(h))
 	}
@@ -559,9 +559,9 @@ func newByeRequestUAC(inviteRequest *sip.Request, inviteResponse *sip.Response, 
 	)
 	byeRequest.SipVersion = inviteRequest.SipVersion
 
-	// For the UAC side, the Route header field(s) in the BYE request are constructed from reversing the order 
+	// For the UAC side, the Route header field(s) in the BYE request are constructed from reversing the order
 	// of Record-Route header field(s) in the dialogue-establishing INVITE response such as a 2xx response.
-	// For the UAS side, the dialog route set is the list of Record-Route header fields from the 
+	// For the UAS side, the dialog route set is the list of Record-Route header fields from the
 	// dialogue-establishing INVITE request, taken in the same order.
 	// https://datatracker.ietf.org/doc/html/rfc3261#section-12.1.1
 	// https://datatracker.ietf.org/doc/html/rfc3261#section-12.1.2
@@ -612,7 +612,7 @@ type DialogClientCache struct {
 }
 
 // NewDialogClientCache provides simple cache layer for managing UAC dialogs.
-// It is generally recomended to build your own cache layer
+// It is generally recommended to build your own cache layer
 // Contact hdr is default to be provided for correct invite. It is not used if you provided hdr as part of request,
 // but contact hdr must be present so this makes sure correct dialog is established.
 // In case handling different transports you should have multiple instances per transport
@@ -628,17 +628,17 @@ func NewDialogClientCache(client *Client, contactHDR sip.ContactHeader) *DialogC
 	return s
 }
 
-func (s *DialogClientCache) dialogsLen() int {
+func (c *DialogClientCache) dialogsLen() int {
 	leftItems := 0
-	s.dialogs.Range(func(key, value any) bool {
+	c.dialogs.Range(func(key, value any) bool {
 		leftItems++
 		return true
 	})
 	return leftItems
 }
 
-func (s *DialogClientCache) loadDialog(id string) *DialogClientSession {
-	val, ok := s.dialogs.Load(id)
+func (c *DialogClientCache) loadDialog(id string) *DialogClientSession {
+	val, ok := c.dialogs.Load(id)
 	if !ok || val == nil {
 		return nil
 	}
@@ -647,13 +647,13 @@ func (s *DialogClientCache) loadDialog(id string) *DialogClientSession {
 	return t
 }
 
-func (s *DialogClientCache) MatchRequestDialog(req *sip.Request) (*DialogClientSession, error) {
+func (c *DialogClientCache) MatchRequestDialog(req *sip.Request) (*DialogClientSession, error) {
 	id, err := sip.DialogIDFromRequestUAC(req)
 	if err != nil {
 		return nil, errors.Join(err, ErrDialogOutsideDialog)
 	}
 
-	dt := s.loadDialog(id)
+	dt := c.loadDialog(id)
 	if dt == nil {
 		return nil, ErrDialogDoesNotExists
 	}

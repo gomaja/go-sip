@@ -1,0 +1,30 @@
+version: "2"
+
+linters:
+  default: standard
+  enable:
+    - bodyclose
+    - errorlint
+    - gosec
+    - misspell
+  settings:
+    errcheck:
+      check-type-assertions: false
+      check-blank: false
+    gosec:
+      excludes:
+        - G104
+        - G115
+        - G404
+    staticcheck:
+      checks:
+        - all
+        - -ST1003
+  exclusions:
+    rules:
+      - path: _test\.go
+        linters:
+          - gosec
+      - path: example/
+        linters:
+          - gosec

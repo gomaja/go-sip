@@ -68,7 +68,7 @@ func (p *ParserStream) Close() {
 	}
 }
 
-// parseSIPStreamFull parsing messages comming in stream
+// parseSIPStreamFull parsing messages coming in stream
 // It has slight overhead vs parsing full message
 func (p *ParserStream) parseSIPStreamFull(data []byte) (msgs []Message, err error) {
 	err = p.ParseSIPStream(data, func(msg Message) {
@@ -195,7 +195,7 @@ func (p *ParserStream) parseSingle() error {
 				}
 				p.msg.AppendHeader(h)
 			}
-			if err == errParseNoMoreHeaders {
+			if errors.Is(err, errParseNoMoreHeaders) {
 				break
 			}
 			if err != nil {

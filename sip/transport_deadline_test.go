@@ -93,8 +93,16 @@ func TestStreamConnectionReadTimeout(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			local, remote := net.Pipe()
-			defer local.Close()
-			defer remote.Close()
+			defer func() {
+				if err := local.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+					t.Error(err)
+				}
+			}()
+			defer func() {
+				if err := remote.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+					t.Error(err)
+				}
+			}()
 
 			done := make(chan error, 1)
 			go func() {
@@ -134,8 +142,16 @@ func TestStreamConnectionWriteTimeout(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			local, remote := net.Pipe()
-			defer local.Close()
-			defer remote.Close() // The peer intentionally does not read.
+			defer func() {
+				if err := local.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+					t.Error(err)
+				}
+			}()
+			defer func() {
+				if err := remote.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+					t.Error(err)
+				}
+			}() // The peer intentionally does not read.
 
 			done := make(chan error, 1)
 			go func() {
@@ -160,7 +176,7 @@ func requireDeadlineExceeded(t *testing.T, err error) {
 	}
 
 	var netErr net.Error
-	if !errors.Is(err, os.ErrDeadlineExceeded) && !(errors.As(err, &netErr) && netErr.Timeout()) {
+	if !errors.Is(err, os.ErrDeadlineExceeded) && (!errors.As(err, &netErr) || !netErr.Timeout()) {
 		t.Fatalf("expected a deadline error, got %v", err)
 	}
 }

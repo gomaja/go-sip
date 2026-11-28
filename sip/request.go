@@ -59,7 +59,7 @@ func (req *Request) Short() string {
 	)
 }
 
-// StartLine returns Request Line - RFC 2361 7.1.
+// StartLine returns Request Line - RFC 3261 7.1.
 func (req *Request) StartLine() string {
 	var buffer strings.Builder
 	req.StartLineWrite(&buffer)
@@ -67,11 +67,11 @@ func (req *Request) StartLine() string {
 }
 
 func (req *Request) StartLineWrite(buffer io.StringWriter) {
-	buffer.WriteString(string(req.Method))
-	buffer.WriteString(" ")
-	buffer.WriteString(req.Recipient.String())
-	buffer.WriteString(" ")
-	buffer.WriteString(req.SipVersion)
+	_, _ = buffer.WriteString(string(req.Method))
+	_, _ = buffer.WriteString(" ")
+	_, _ = buffer.WriteString(req.Recipient.String())
+	_, _ = buffer.WriteString(" ")
+	_, _ = buffer.WriteString(req.SipVersion)
 }
 
 func (req *Request) String() string {
@@ -85,14 +85,14 @@ func (req *Request) StringWrite(buffer io.StringWriter) {
 	//  terminated by a carriage-return line-feed sequence (CRLF).  Note that
 	//  the empty line MUST be present even if the message-body is not.
 	req.StartLineWrite(buffer)
-	buffer.WriteString("\r\n")
+	_, _ = buffer.WriteString("\r\n")
 	// Write the headers.
 	req.headers.StringWrite(buffer)
 	// Empty line
-	buffer.WriteString("\r\n")
+	_, _ = buffer.WriteString("\r\n")
 	// message body
 	if req.body != nil {
-		buffer.WriteString(string(req.body))
+		_, _ = buffer.WriteString(string(req.body))
 		return
 	}
 	// buffer.WriteString("\r\n")
@@ -140,9 +140,10 @@ func (req *Request) Transport() string {
 	}
 
 	if uri.IsEncrypted() {
-		if tp == "TCP" {
+		switch tp {
+		case "TCP":
 			tp = "TLS"
-		} else if tp == "WS" {
+		case "WS":
 			tp = "WSS"
 		}
 	}
@@ -203,7 +204,7 @@ func (req *Request) sourceViaHostPort() (string, int) {
 	return host, port
 }
 
-// TODO: return Addr instead string, to remove double string parsing
+// Destination returns the destination address for the request.
 func (req *Request) Destination() string {
 	if dest := req.MessageData.Destination(); dest != "" {
 		return dest
@@ -211,11 +212,7 @@ func (req *Request) Destination() string {
 
 	var uri *Uri
 	if hdr := req.Route(); hdr != nil {
-		// TODO This may be a problem if we are not a proxy, as we also need to remove this header
-		// https://datatracker.ietf.org/doc/html/rfc2543#section-6.29
-		// any client MUST send any
-		// subsequent requests for this call leg to the first Request-URI in the
-		// Route request header field and remove that entry.
+		// RFC 3261 §12.2.1.1: the first Route URI identifies the next hop.
 		uri = &hdr.Address
 	}
 	if uri == nil {
@@ -250,7 +247,7 @@ func newAckRequestNon2xx(inviteRequest *Request, inviteResponse *Response, body 
 	// header fields, those header fields MUST appear in the ACK to non-2xx response.
 	if len(inviteRequest.GetHeaders("Route")) > 0 {
 		CopyHeaders("Route", inviteRequest, ackRequest)
-	} 
+	}
 
 	maxForwardsHeader := MaxForwardsHeader(70)
 	ackRequest.AppendHeader(&maxForwardsHeader)
@@ -292,44 +289,8 @@ func newAckRequestNon2xx(inviteRequest *Request, inviteResponse *Response, body 
 	return ackRequest
 }
 
-func newCancelRequest(requestForCancel *Request) *Request {
-	cancelReq := NewRequest(
-		CANCEL,
-		requestForCancel.Recipient,
-	)
-	cancelReq.SipVersion = requestForCancel.SipVersion
-
-	viaHop := requestForCancel.Via()
-	cancelReq.AppendHeader(viaHop.Clone())
-	CopyHeaders("Route", requestForCancel, cancelReq)
-	maxForwardsHeader := MaxForwardsHeader(70)
-	cancelReq.AppendHeader(&maxForwardsHeader)
-
-	if h := requestForCancel.From(); h != nil {
-		cancelReq.AppendHeader(h.headerClone())
-	}
-	if h := requestForCancel.To(); h != nil {
-		cancelReq.AppendHeader(h.headerClone())
-	}
-	if h := requestForCancel.CallID(); h != nil {
-		cancelReq.AppendHeader(h.headerClone())
-	}
-	if h := requestForCancel.CSeq(); h != nil {
-		cancelReq.AppendHeader(h.headerClone())
-	}
-	cseq := cancelReq.CSeq()
-	cseq.MethodName = CANCEL
-
-	// cancelReq.SetBody([]byte{})
-	cancelReq.SetTransport(requestForCancel.Transport())
-	cancelReq.SetSource(requestForCancel.Source())
-	cancelReq.SetDestination(requestForCancel.Destination())
-
-	return cancelReq
-}
-
-func (r *Request) remoteAddress() Addr {
-	return r.raddr
+func (req *Request) remoteAddress() Addr {
+	return req.raddr
 }
 
 func cloneRequest(req *Request) *Request {

@@ -2,6 +2,7 @@ package gosip
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -56,12 +57,12 @@ func TestClientRequestBuild(t *testing.T) {
 		User:      "bob",
 		Host:      "10.2.2.2",
 		Port:      5060,
-		Headers:   sip.HeaderParams{{"transport", "udp"}},
-		UriParams: sip.HeaderParams{{"foo", "bar"}},
+		Headers:   sip.HeaderParams{{K: "transport", V: "udp"}},
+		UriParams: sip.HeaderParams{{K: "foo", V: "bar"}},
 	}
 
 	req := sip.NewRequest(sip.OPTIONS, recipment)
-	clientRequestBuildReq(c, req)
+	require.NoError(t, clientRequestBuildReq(c, req))
 
 	via := req.Via()
 	assert.Equal(t, "SIP/2.0/UDP 10.0.0.0;branch="+via.Params.GetOr("branch", ""), via.Value())
@@ -106,7 +107,7 @@ func TestClientRequestBuildWithNAT(t *testing.T) {
 	}
 
 	req := sip.NewRequest(sip.OPTIONS, recipment)
-	clientRequestBuildReq(c, req)
+	require.NoError(t, clientRequestBuildReq(c, req))
 
 	via := req.Via()
 	val := via.Value()
@@ -135,7 +136,7 @@ func TestClientRequestBuildWithHostAndPort(t *testing.T) {
 	}
 
 	req := sip.NewRequest(sip.OPTIONS, recipment)
-	clientRequestBuildReq(c, req)
+	require.NoError(t, clientRequestBuildReq(c, req))
 
 	via := req.Via()
 	assert.Equal(t, "SIP/2.0/UDP sip.myserver.com:5066;branch="+via.Params.GetOr("branch", ""), via.Value())
@@ -203,7 +204,6 @@ func TestClientRequestOptions(t *testing.T) {
 
 	// Lets make via multivalue
 	req = createSimpleRequest(sip.INVITE, sender, recipment, "UDP")
-	via = req.Via()
 	req.AppendHeader(&tmpvia)
 	res = sip.NewResponseFromRequest(req, 400, "", nil)
 	res.RemoveHeader("Via")
@@ -269,7 +269,7 @@ func TestClientNonInviteRetransmitsAfterTrying(t *testing.T) {
 
 	ua, err := NewUA()
 	require.NoError(t, err)
-	defer ua.Close()
+	defer testClose(t, ua)
 	client, err := NewClient(ua)
 	require.NoError(t, err)
 
@@ -319,19 +319,19 @@ func TestIntegrationClientViaBindHost(t *testing.T) {
 
 	{
 		ua, _ := NewUA()
-		defer ua.Close()
+		defer testClose(t, ua)
 		srv, err := NewServer(ua)
 		require.NoError(t, err)
 
-		startTestServer(ctx, srv, "127.0.0.1:15099")
+		startTestServer(t, ctx, srv, "127.0.0.1:15099")
 		srv.OnOptions(func(req *sip.Request, tx sip.ServerTransaction) {
 			res := sip.NewResponseFromRequest(req, 200, "OK", nil)
-			tx.Respond(res)
+			require.NoError(t, tx.Respond(res))
 		})
 	}
 
 	ua, _ := NewUA()
-	defer ua.Close()
+	defer testClose(t, ua)
 	client, err := NewClient(ua,
 		WithClientHostname("127.0.0.1"),
 		WithClientPort(15090),
@@ -376,13 +376,16 @@ func TestIntegrationClientParalelDialing(t *testing.T) {
 
 	ua, err := NewUA()
 	require.NoError(t, err)
-	defer ua.Close()
+	defer testClose(t, ua)
 
 	l, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
 	require.NoError(t, err)
-	defer l.Close()
+	defer testClose(t, l)
 	go func() {
-		io.ReadAll(l)
+		_, readErr := io.ReadAll(l)
+		if readErr != nil && !errors.Is(readErr, net.ErrClosed) {
+			t.Errorf("read UDP listener: %v", readErr)
+		}
 	}()
 	_, dstPort, err := sip.ParseAddr(l.LocalAddr().String())
 	require.NoError(t, err)
@@ -420,8 +423,9 @@ func BenchmarkClientTransactionRequestBuild(t *testing.B) {
 	c, err := NewClient(ua,
 		WithClientHostname("10.0.0.0"),
 	)
+	require.NoError(t, err)
 	for i := 0; i < t.N; i++ {
 		req := sip.NewRequest(sip.INVITE, sip.Uri{User: "test", Host: "localhost"})
-		clientRequestBuildReq(c, req)
+		require.NoError(t, clientRequestBuildReq(c, req))
 	}
 }

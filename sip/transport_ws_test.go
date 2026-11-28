@@ -6,16 +6,24 @@ import (
 	"net"
 	"testing"
 
-	"github.com/gomaja/go-sip/fakes"
 	"github.com/gobwas/ws"
 	"github.com/gobwas/ws/wsutil"
+	"github.com/gomaja/go-sip/fakes"
 	"github.com/stretchr/testify/require"
 )
 
 func TestWSConnectionReadRejectsOversizedFrame(t *testing.T) {
 	server, client := net.Pipe()
-	defer server.Close()
-	defer client.Close()
+	defer func() {
+		if err := server.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			t.Error(err)
+		}
+	}()
+	defer func() {
+		if err := client.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			t.Error(err)
+		}
+	}()
 
 	go func() {
 		_, _ = client.Write([]byte{

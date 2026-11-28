@@ -1,7 +1,6 @@
 package sip
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -19,7 +18,7 @@ const (
 	letterIdxMax  = 63 / letterIdxBits   // # of letter indices fitting in 63 bits
 )
 
-// https://stackoverflow.com/questions/22892120/how-to-generate-a-random-string-of-a-fixed-length-in-go
+// RandStringBytesMask appends n random alphanumeric characters to sb.
 func RandStringBytesMask(sb *strings.Builder, n int) string {
 	sb.Grow(n)
 	// A rand.Int63() generates 63 random bits, enough for letterIdxMax characters!
@@ -237,7 +236,7 @@ func HeaderToLower(s string) string {
 	return ASCIIToLower(s)
 }
 
-// Check uri is SIP fast
+// UriIsSIP reports whether the scheme is SIP.
 func UriIsSIP(s string) bool {
 	switch s {
 	case "sip", "SIP":
@@ -254,36 +253,7 @@ func UriIsSIPS(s string) bool {
 	return false
 }
 
-// Splits the given string into sections, separated by one or more characters
-// from c_ABNF_WS.
-func splitByWhitespace(text string) []string {
-	var buffer bytes.Buffer
-	var inString = true
-	result := make([]string, 0)
-
-	for _, char := range text {
-		s := string(char)
-		if strings.Contains(abnf, s) {
-			if inString {
-				// First whitespace char following text; flush buffer to the results array.
-				result = append(result, buffer.String())
-				buffer.Reset()
-			}
-			inString = false
-		} else {
-			buffer.WriteString(s)
-			inString = true
-		}
-	}
-
-	if buffer.Len() > 0 {
-		result = append(result, buffer.String())
-	}
-
-	return result
-}
-
-// ResolveInterfaceIP will check current interfaces and resolve to IP
+// ResolveInterfacesIP checks current interfaces and resolves an IP.
 // Using targetIP it will try to match interface with same subnet
 // network can be "ip" "ip4" "ip6"
 // by default it avoids loopack IP unless targetIP is loopback
@@ -382,7 +352,7 @@ func compareFunctions(fsm1 any, fsm2 any) error {
 	funcName1 := runtime.FuncForPC(reflect.ValueOf(fsm1).Pointer()).Name()
 	funcName2 := runtime.FuncForPC(reflect.ValueOf(fsm2).Pointer()).Name()
 	if funcName1 != funcName2 {
-		return fmt.Errorf("Functions are not equal f1=%q, f2=%q", funcName1, funcName2)
+		return fmt.Errorf("functions are not equal f1=%q, f2=%q", funcName1, funcName2)
 	}
 	return nil
 }
@@ -412,11 +382,4 @@ func uriIP(ip string) string {
 // uriNetIP returns parsable IP by net
 func uriNetIP(ip string) string {
 	return strings.Trim(ip, "[]")
-}
-
-func printStack(args ...any) {
-	buf := make([]byte, 8192)
-	n := runtime.Stack(buf, false)
-	fmt.Println(args...)
-	fmt.Println(string(buf[:n]))
 }

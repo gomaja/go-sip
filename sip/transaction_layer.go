@@ -173,7 +173,7 @@ func (txl *TransactionLayer) handleRequest(req *Request) error {
 			// a response; sending 200 OK before the 487 ensures the UAC
 			// stops retransmitting immediately.
 			if err := tx.conn.WriteMsg(NewResponseFromRequest(req, StatusOK, "OK", nil)); err != nil {
-				return fmt.Errorf("Failed to respond 200 for CANCEL: %w", err)
+				return fmt.Errorf("failed to respond 200 for CANCEL: %w", err)
 			}
 
 			// Now let the FSM terminate the INVITE transaction (sends 487)
@@ -252,7 +252,9 @@ func (txl *TransactionLayer) serverTxRequest(req *Request, key string) error {
 	tx, exists = txl.serverTransactions.items[key]
 	if exists {
 		txl.serverTransactions.unlock()
-		conn.TryClose()
+		if _, closeErr := conn.TryClose(); closeErr != nil {
+			txl.log.Debug("Failed to release connection", "error", closeErr)
+		}
 
 		if err := tx.Receive(req); err != nil {
 			return fmt.Errorf("failed to receive req: %w", err)
@@ -266,7 +268,9 @@ func (txl *TransactionLayer) serverTxRequest(req *Request, key string) error {
 		// Init failed: this tx never reaches delete(), so release the connection
 		// reference serverRequestConnection took here (mirrors the conn.TryClose
 		// the client path does when it discards a transaction).
-		conn.TryClose()
+		if _, closeErr := conn.TryClose(); closeErr != nil {
+			txl.log.Debug("Failed to release connection", "error", closeErr)
+		}
 		return err
 	}
 
@@ -278,29 +282,6 @@ func (txl *TransactionLayer) serverTxRequest(req *Request, key string) error {
 	// pass request and transaction to handler
 	txl.reqHandler(req, tx)
 	return nil
-}
-
-func (txl *TransactionLayer) serverTxCreate(req *Request, key string) (*ServerTx, error) {
-	// Connection must exist by transport layer or it will be created
-	// What if connection setup can not be made fast enough?
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	conn, err := txl.tpl.serverRequestConnection(ctx, req)
-	if err != nil {
-		return nil, fmt.Errorf("server tx get connection failed: %w", err)
-	}
-
-	tx := NewServerTx(key, req, conn, txl.log)
-	if err := tx.Init(); err != nil {
-		// Init failed: this tx never reaches delete(), so release the connection
-		// reference serverRequestConnection took here (mirrors the conn.TryClose
-		// the client path does when it discards a transaction).
-		if conn != nil {
-			conn.TryClose()
-		}
-		return tx, err
-	}
-	return tx, nil
 }
 
 func (txl *TransactionLayer) handleResponseBackground(res *Response) {
@@ -364,13 +345,15 @@ func (txl *TransactionLayer) clientTxRequest(ctx context.Context, req *Request, 
 	}
 
 	txl.clientTransactions.lock()
-	tx, exists := txl.clientTransactions.items[key]
+	_, exists := txl.clientTransactions.items[key]
 	if exists {
 		txl.clientTransactions.unlock()
-		conn.TryClose()
+		if _, closeErr := conn.TryClose(); closeErr != nil {
+			txl.log.Debug("Failed to release connection", "error", closeErr)
+		}
 		return nil, fmt.Errorf("client transaction %q already exists", key)
 	}
-	tx = NewClientTx(key, req, conn, txl.log)
+	tx := NewClientTx(key, req, conn, txl.log)
 
 	txl.clientTransactions.items[key] = tx
 	tx.OnTerminate(txl.clientTxTerminate)

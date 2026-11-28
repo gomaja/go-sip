@@ -48,7 +48,7 @@ func WithClientLogger(logger *slog.Logger) ClientOption {
 	}
 }
 
-// WithClientHost allows setting default route host or IP on Via
+// WithClientHostname allows setting default route host or IP on Via
 // NOTE: From header hostname is WithUserAgentHostname option on UA or modify request manually
 func WithClientHostname(hostname string) ClientOption {
 	return func(s *Client) error {
@@ -101,9 +101,10 @@ func WithClientAddr(addr string) ClientOption {
 			return err
 		}
 
-		WithClientHostname(host)(s)
-		WithClientPort(port)(s)
-		return nil
+		if err := WithClientHostname(host)(s); err != nil {
+			return err
+		}
+		return WithClientPort(port)(s)
 	}
 }
 
@@ -150,7 +151,9 @@ func (c *Client) TransactionRequest(ctx context.Context, req *sip.Request, optio
 	}
 
 	if len(options) == 0 {
-		clientRequestBuildReq(c, req)
+		if err := clientRequestBuildReq(c, req); err != nil {
+			return nil, err
+		}
 	} else {
 		for _, o := range options {
 			if err := o(c, req); err != nil {
@@ -176,7 +179,9 @@ func (c *Client) TransactionRequest(ctx context.Context, req *sip.Request, optio
 
 func (c *Client) newTransaction(ctx context.Context, req *sip.Request, onConnection func(conn sip.Connection) error, options ...ClientRequestOption) (sip.ClientTransaction, error) {
 	if len(options) == 0 {
-		clientRequestBuildReq(c, req)
+		if err := clientRequestBuildReq(c, req); err != nil {
+			return nil, err
+		}
 	} else {
 		for _, o := range options {
 			if err := o(c, req); err != nil {
@@ -303,7 +308,9 @@ func (c *Client) digestTransactionRequest(ctx context.Context, req *sip.Request,
 // Non-transaction ACK request should be passed like this
 func (c *Client) WriteRequest(req *sip.Request, options ...ClientRequestOption) error {
 	if len(options) == 0 {
-		clientRequestBuildReq(c, req)
+		if err := clientRequestBuildReq(c, req); err != nil {
+			return err
+		}
 		return c.writeReq(req)
 	}
 
@@ -347,11 +354,11 @@ func clientRequestBuildReq(c *Client, req *sip.Request) error {
 	// From and To headers should not contain Port numbers, headers, uri params
 	if v := req.From(); v == nil {
 		from := sip.FromHeader{
-			DisplayName: c.UserAgent.name,
+			DisplayName: c.name,
 			Address: sip.Uri{
 				Scheme: req.Recipient.Scheme,
-				User:   c.UserAgent.name,
-				Host:   c.UserAgent.hostname,
+				User:   c.name,
+				Host:   c.hostname,
 			},
 		}
 
@@ -462,7 +469,7 @@ func clientRequestCreateVia(c *Client, r *sip.Request) *sip.ViaHeader {
 		Host:            c.host, // This can be rewritten by transport layer
 		Port:            c.port, // This can be rewritten by transport layer
 	}
-	// NOTE: Consider lenght of branch configurable
+	// NOTE: Consider length of branch configurable
 	newvia.Params.Add("branch", sip.GenerateBranchN(16))
 	if c.rport {
 		newvia.Params.Add("rport", "")
@@ -493,8 +500,8 @@ func ClientRequestAddRecordRoute(c *Client, r *sip.Request) error {
 			UriParams: sip.HeaderParams{
 				// Transport must be provided as wesll
 				// https://datatracker.ietf.org/doc/html/rfc5658
-				{"transport", sip.NetworkToLower(r.Transport())},
-				{"lr", ""},
+				{K: "transport", V: sip.NetworkToLower(r.Transport())},
+				{K: "lr", V: ""},
 			},
 		},
 	}
@@ -503,7 +510,6 @@ func ClientRequestAddRecordRoute(c *Client, r *sip.Request) error {
 	return nil
 }
 
-// Based on proxy setup https://www.rfc-editor.org/rfc/rfc3261#section-16
 // ClientRequestDecreaseMaxForward should be used when forwarding request. It decreases max forward
 // An incoming value of zero returns an error before decrementing.
 func ClientRequestDecreaseMaxForward(c *Client, r *sip.Request) error {
@@ -534,7 +540,7 @@ func ClientRequestIncreaseCSEQ(c *Client, req *sip.Request) error {
 func digestProxyAuthApply(req *sip.Request, res *sip.Response, opts digest.Options) error {
 	authHeader := res.GetHeader("Proxy-Authenticate")
 	if authHeader == nil {
-		return fmt.Errorf("No Proxy-Authenticate header present")
+		return fmt.Errorf("no Proxy-Authenticate header present")
 	}
 	chal, err := digest.ParseChallenge(authHeader.Value())
 	if err != nil {
@@ -558,7 +564,7 @@ func digestProxyAuthApply(req *sip.Request, res *sip.Response, opts digest.Optio
 func digestAuthApply(req *sip.Request, res *sip.Response, opts digest.Options) error {
 	wwwAuth := res.GetHeader("WWW-Authenticate")
 	if wwwAuth == nil {
-		return fmt.Errorf("No WWW-Authenticate header present")
+		return fmt.Errorf("no WWW-Authenticate header present")
 	}
 
 	chal, err := digest.ParseChallenge(wwwAuth.Value())
@@ -600,13 +606,4 @@ func randUniform32() uint32 {
 
 	x := binary.BigEndian.Uint32(b[:])
 	return max(1, x)
-}
-
-func randUniformRange32(minimum uint32, maximum uint32) uint32 {
-	var b [4]byte
-	rand.Read(b[:])
-
-	x := binary.BigEndian.Uint32(b[:])
-	n := uint32(uint64(x) * uint64(maximum) >> 32)
-	return max(minimum, n)
 }

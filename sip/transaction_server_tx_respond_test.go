@@ -60,7 +60,7 @@ func TestServerTxRespondNonInviteFinalOverReliableTransport(t *testing.T) {
 							case <-stop:
 								return
 							default:
-								tx.Receive(req)
+								require.NoError(t, tx.Receive(req))
 							}
 						}
 					}()

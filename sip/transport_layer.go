@@ -31,7 +31,7 @@ type TransportLayer struct {
 	wss *TransportWSS
 
 	listenPorts   map[string][]int
-	listenPortsMu sync.Mutex
+	listenPortsMu sync.RWMutex
 	dnsResolver   *net.Resolver
 
 	handlers []MessageHandler
@@ -41,6 +41,7 @@ type TransportLayer struct {
 	// connectionReuse will force connection reuse when passing request
 	connectionReuse bool
 	readFilter      TransportReadFilter
+	tracer          SIPTracer
 
 	// dnsPreferSRV does always SRV lookup first
 	dnsPreferSRV bool
@@ -55,6 +56,12 @@ func WithTransportLayerLogger(logger *slog.Logger) TransportLayerOption {
 			l.log = logger.With("caller", "TransportLayer")
 		}
 	}
+}
+
+// WithTransportLayerTracer sets a tracer for this layer and enables tracing for it.
+// The tracer must support concurrent calls from transport readers and writers.
+func WithTransportLayerTracer(tracer SIPTracer) TransportLayerOption {
+	return func(l *TransportLayer) { l.tracer = tracer }
 }
 
 func WithTransportLayerConnectionReuse(f bool) TransportLayerOption {
@@ -75,22 +82,6 @@ func WithTransportLayerReadFilter(f TransportReadFilter) TransportLayerOption {
 	}
 }
 
-// TODO will be exposed
-// withTransportLayerDNSLookupIP allows to set which ip4 or ip6 to prefer on resolve
-// default is ip4
-func withTransportLayerDNSLookupIP(preferIP string) TransportLayerOption {
-	return func(l *TransportLayer) {
-		switch preferIP {
-		case "ip4":
-			l.dnsPreferIP = 1
-		case "ip6":
-			l.dnsPreferIP = 2
-		default:
-			l.dnsPreferIP = 0
-		}
-	}
-}
-
 type TransportsConfig struct {
 	UDP *TransportUDP
 	TCP *TransportTCP
@@ -105,7 +96,7 @@ func WithTransportLayerTransports(conf TransportsConfig) TransportLayerOption {
 	}
 }
 
-// NewLayer creates transport layer.
+// NewTransportLayer creates a transport layer.
 // dns Resolver
 // sip parser
 // tls config - can be nil to use default tls
@@ -168,6 +159,13 @@ func NewTransportLayer(
 
 	l.withTransports(transports)
 
+	// Apply the final tracer option to custom transports regardless of option order.
+	l.udp.tracer = l.tracer
+	l.tcp.tracer = l.tracer
+	l.tls.tracer = l.tracer
+	l.ws.tracer = l.tracer
+	l.wss.tracer = l.tracer
+
 	l.udp.init(sipparser)
 	l.tcp.init(sipparser)
 	l.tls.init(sipparser, tlsConfig)
@@ -182,26 +180,31 @@ func (l *TransportLayer) withTransports(conf TransportsConfig) {
 		l.udp = conf.UDP
 		l.udp.connectionReuse = l.connectionReuse
 		l.udp.readFilter = l.readFilter
+		l.udp.tracer = l.tracer
 	}
 	if conf.TCP != nil && l.tcp == nil {
 		l.tcp = conf.TCP
 		l.tcp.connectionReuse = l.connectionReuse
 		l.tcp.readFilter = l.readFilter
+		l.tcp.tracer = l.tracer
 	}
 	if conf.TLS != nil && l.tls == nil {
 		l.tls = conf.TLS
 		l.tls.connectionReuse = l.connectionReuse
 		l.tls.readFilter = l.readFilter
+		l.tls.tracer = l.tracer
 	}
 	if conf.WS != nil && l.ws == nil {
 		l.ws = conf.WS
 		l.ws.connectionReuse = l.connectionReuse
 		l.ws.readFilter = l.readFilter
+		l.ws.tracer = l.tracer
 	}
 	if conf.WSS != nil && l.wss == nil {
 		l.wss = conf.WSS
 		l.wss.connectionReuse = l.connectionReuse
 		l.wss.readFilter = l.readFilter
+		l.wss.tracer = l.tracer
 	}
 }
 
@@ -237,61 +240,80 @@ func (l *TransportLayer) handleMessage(msg Message) {
 	}
 }
 
-// ServeUDP will listen on udp connection
-func (l *TransportLayer) ServeUDP(c net.PacketConn) error {
+// ServeUDP listens on a UDP connection.
+func (l *TransportLayer) ServeUDP(c net.PacketConn) error { return l.ServeUDPWithReady(c, nil) }
+
+// ServeUDPWithReady calls ready after registering the listener and its port.
+func (l *TransportLayer) ServeUDPWithReady(c net.PacketConn, ready func()) error {
 	_, port, err := ParseAddr(c.LocalAddr().String())
 	if err != nil {
 		return err
 	}
-
 	l.addListenPort("udp", port)
-
-	return l.udp.Serve(c, l.handleMessage)
+	return l.udp.serveWithReady(c, l.handleMessage, ready)
 }
 
-// ServeTCP will listen on tcp connection
-func (l *TransportLayer) ServeTCP(c net.Listener) error {
+// ServeTCP listens on a TCP listener.
+func (l *TransportLayer) ServeTCP(c net.Listener) error { return l.ServeTCPWithReady(c, nil) }
+
+// ServeTCPWithReady calls ready after registering the listener port.
+func (l *TransportLayer) ServeTCPWithReady(c net.Listener, ready func()) error {
 	_, port, err := ParseAddr(c.Addr().String())
 	if err != nil {
 		return err
 	}
-
 	l.addListenPort("tcp", port)
-
+	if ready != nil {
+		ready()
+	}
 	return l.tcp.Serve(c, l.handleMessage)
 }
 
-// ServeWS will listen on ws connection
-func (l *TransportLayer) ServeWS(c net.Listener) error {
+// ServeWS listens on a WS listener.
+func (l *TransportLayer) ServeWS(c net.Listener) error { return l.ServeWSWithReady(c, nil) }
+
+// ServeWSWithReady calls ready after registering the listener port.
+func (l *TransportLayer) ServeWSWithReady(c net.Listener, ready func()) error {
 	_, port, err := ParseAddr(c.Addr().String())
 	if err != nil {
 		return err
 	}
-
 	l.addListenPort("ws", port)
-
+	if ready != nil {
+		ready()
+	}
 	return l.ws.Serve(c, l.handleMessage)
 }
 
-// ServeTLS will listen on tcp connection
-func (l *TransportLayer) ServeTLS(c net.Listener) error {
+// ServeTLS listens on a TLS listener.
+func (l *TransportLayer) ServeTLS(c net.Listener) error { return l.ServeTLSWithReady(c, nil) }
+
+// ServeTLSWithReady calls ready after registering the listener port.
+func (l *TransportLayer) ServeTLSWithReady(c net.Listener, ready func()) error {
 	_, port, err := ParseAddr(c.Addr().String())
 	if err != nil {
 		return err
 	}
-
 	l.addListenPort("tls", port)
+	if ready != nil {
+		ready()
+	}
 	return l.tls.Serve(c, l.handleMessage)
 }
 
-// ServeWSS will listen on wss connection
-func (l *TransportLayer) ServeWSS(c net.Listener) error {
+// ServeWSS listens on a WSS listener.
+func (l *TransportLayer) ServeWSS(c net.Listener) error { return l.ServeWSSWithReady(c, nil) }
+
+// ServeWSSWithReady calls ready after registering the listener port.
+func (l *TransportLayer) ServeWSSWithReady(c net.Listener, ready func()) error {
 	_, port, err := ParseAddr(c.Addr().String())
 	if err != nil {
 		return err
 	}
 	l.addListenPort("wss", port)
-
+	if ready != nil {
+		ready()
+	}
 	return l.wss.Serve(c, l.handleMessage)
 }
 
@@ -299,15 +321,12 @@ func (l *TransportLayer) addListenPort(network string, port int) {
 	l.listenPortsMu.Lock()
 	defer l.listenPortsMu.Unlock()
 
-	if _, ok := l.listenPorts[network]; !ok {
-		if l.listenPorts[network] == nil {
-			l.listenPorts[network] = make([]int, 0)
-		}
-		l.listenPorts[network] = append(l.listenPorts[network], port)
-	}
+	l.listenPorts[network] = append(l.listenPorts[network], port)
 }
 
 func (l *TransportLayer) GetListenPort(network string) int {
+	l.listenPortsMu.RLock()
+	defer l.listenPortsMu.RUnlock()
 	network = NetworkToLower(network)
 	ports, _ := l.listenPorts[network]
 	if len(ports) > 0 {
@@ -317,8 +336,8 @@ func (l *TransportLayer) GetListenPort(network string) int {
 }
 
 func (l *TransportLayer) ListenPorts(network string) []int {
-	l.listenPortsMu.Lock()
-	defer l.listenPortsMu.Unlock()
+	l.listenPortsMu.RLock()
+	defer l.listenPortsMu.RUnlock()
 
 	network = NetworkToLower(network)
 	ports, _ := l.listenPorts[network]
@@ -360,14 +379,18 @@ func (l *TransportLayer) WriteMsgTo(msg Message, addr string, network string) er
 	//    changed.
 	case *Request:
 		var ctx = context.Background()
-		//Every new request must be handled in seperate connection
+		//Every new request must be handled in separate connection
 		conn, err = l.ClientRequestConnection(ctx, m)
 		if err != nil {
 			return err
 		}
 
 		// Reference counting should prevent us closing connection too early
-		defer conn.TryClose()
+		defer func() {
+			if _, err := conn.TryClose(); err != nil {
+				l.log.Debug("release connection failed", "error", err)
+			}
+		}()
 
 	case *Response:
 
@@ -376,7 +399,11 @@ func (l *TransportLayer) WriteMsgTo(msg Message, addr string, network string) er
 			return err
 		}
 
-		defer conn.TryClose()
+		defer func() {
+			if _, err := conn.TryClose(); err != nil {
+				l.log.Debug("release connection failed", "error", err)
+			}
+		}()
 	}
 
 	if err := conn.WriteMsg(msg); err != nil {
@@ -423,7 +450,7 @@ func (l *TransportLayer) ClientRequestConnection(ctx context.Context, req *Reque
 	// Clients need to be able to bind request to IP:port.
 	// Via host and port may not be same, as client would use some advertised host:port if present
 	// In case not present in VIA, transport will override with real connection and IP
-	// This makes sure that alwasy valid Via Header is set.
+	// This makes sure that always valid Via Header is set.
 	// Client must guarantee that Via Header is added and present in each request.
 
 	// Should we use default transport ports here?
@@ -436,7 +463,11 @@ func (l *TransportLayer) ClientRequestConnection(ctx context.Context, req *Reque
 	} else if fixedLocalAddr || l.connectionReuse {
 		c = transport.GetConnection(raddr.String())
 		if c != nil && fixedLocalAddr && c.LocalAddr().String() != laddr.String() {
-			c.TryClose()
+			func() {
+				if _, closeErr := c.TryClose(); closeErr != nil {
+					l.log.Debug("release connection failed", "error", closeErr)
+				}
+			}()
 			c = nil
 		}
 	}
@@ -510,7 +541,7 @@ func (l *TransportLayer) serverRequestConnection(ctx context.Context, req *Reque
 
 		// https://datatracker.ietf.org/doc/html/rfc3581#section-4
 		// If rport is set then we must use sourcePort instead
-		if viaHop != nil && viaHop.Params != nil {
+		if viaHop.Params != nil {
 			if rport, ok := viaHop.Params.Get("rport"); ok && rport == "" {
 				raddr.Port = sourcePort
 			}

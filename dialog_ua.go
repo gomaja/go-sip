@@ -8,7 +8,7 @@ import (
 	"github.com/google/uuid"
 )
 
-// DialogUA defines UserAgent that will be used in controling your dialog.
+// DialogUA defines UserAgent that will be used in controlling your dialog.
 // It needs client handle for cancelation or sending more subsequent request during dialog
 type DialogUA struct {
 	// Client (required) is used to build and send subsequent request (CANCEL, BYE)
@@ -94,7 +94,7 @@ func (c *DialogUA) ReadInvite(inviteRequest *sip.Request, tx sip.ServerTransacti
 	return dtx, nil
 }
 
-func (ua *DialogUA) Invite(ctx context.Context, recipient sip.Uri, body []byte, headers ...sip.Header) (*DialogClientSession, error) {
+func (c *DialogUA) Invite(ctx context.Context, recipient sip.Uri, body []byte, headers ...sip.Header) (*DialogClientSession, error) {
 	req := sip.NewRequest(sip.INVITE, recipient)
 	if body != nil {
 		req.SetBody(body)
@@ -109,13 +109,13 @@ func (ua *DialogUA) Invite(ctx context.Context, recipient sip.Uri, body []byte, 
 	for _, h := range headers {
 		req.AppendHeader(h)
 	}
-	return ua.WriteInvite(ctx, req)
+	return c.WriteInvite(ctx, req)
 }
 
 func (c *DialogUA) WriteInvite(ctx context.Context, inviteReq *sip.Request, options ...ClientRequestOption) (*DialogClientSession, error) {
 	if inviteReq.Contact() == nil {
 		// Set contact only if not exists
-		inviteReq.AppendHeader(&c.ContactHDR)
+		inviteReq.AppendHeader(c.ContactHDR.Clone())
 	}
 
 	dtx := &DialogClientSession{
@@ -125,7 +125,7 @@ func (c *DialogUA) WriteInvite(ctx context.Context, inviteReq *sip.Request, opti
 		UA: c,
 	}
 	// Init our dialog
-	dtx.Dialog.Init()
+	dtx.Init()
 
 	return dtx, dtx.Invite(ctx, options...)
 }

@@ -3,6 +3,7 @@ package gosip
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -12,22 +13,26 @@ import (
 	"github.com/gomaja/go-sip/sip"
 )
 
-var (
-	// Used only for testing, better way is to pass listener with Serve{Transport}
-	ListenReadyCtxKey = "ListenReadyCtxKey"
-)
+type listenReadyKey struct{}
 
-type ListenReadyCtxValue chan struct{}
-type ListenReadyFuncCtxValue func(network string, addr string)
-
-func listenReadyCtx(ctx context.Context, network string, addr string) {
-	if v := ctx.Value(ListenReadyCtxKey); v != nil {
-		switch vv := v.(type) {
-		case ListenReadyCtxValue:
-			vv <- struct{}{}
-		case ListenReadyFuncCtxValue:
-			vv(network, addr)
+// WithListenReady signals ready after the listener is registered for outbound use.
+func WithListenReady(ctx context.Context, ready chan<- struct{}) context.Context {
+	return WithListenReadyFunc(ctx, func(_, _ string) {
+		select {
+		case ready <- struct{}{}:
+		case <-ctx.Done():
 		}
+	})
+}
+
+// WithListenReadyFunc calls ready with the application transport and listen address.
+func WithListenReadyFunc(ctx context.Context, ready func(network, addr string)) context.Context {
+	return context.WithValue(ctx, listenReadyKey{}, ready)
+}
+
+func listenReadyCtx(ctx context.Context, network, addr string) {
+	if ready, ok := ctx.Value(listenReadyKey{}).(func(string, string)); ok && ready != nil {
+		ready(network, addr)
 	}
 }
 
@@ -92,19 +97,13 @@ func newBaseServer(ua *UserAgent, options ...ServerOption) (*Server, error) {
 	return s, nil
 }
 
-// Serve will fire all listeners
+// ListenAndServe starts an unsecured listener.
 // Network supported: udp, tcp, ws
 func (srv *Server) ListenAndServe(ctx context.Context, network string, addr string) error {
 	network = strings.ToLower(network)
 
-	watchContext := func(connCloser io.Closer) {
-		select {
-		case <-ctx.Done():
-			if err := connCloser.Close(); err != nil {
-				srv.log.Error("Failed to close listener", "error", err)
-			}
-		}
-	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 
 	switch network {
 	case "udp", "udp4", "udp6":
@@ -119,9 +118,9 @@ func (srv *Server) ListenAndServe(ctx context.Context, network string, addr stri
 			return fmt.Errorf("listen udp error. err=%w", err)
 		}
 
-		go watchContext(udpConn)
-		listenReadyCtx(ctx, network, udpConn.LocalAddr().String())
-		return srv.tp.ServeUDP(udpConn)
+		stopWatch := srv.watchServeContext(ctx, udpConn)
+		defer stopWatch()
+		return srv.tp.ServeUDPWithReady(udpConn, func() { listenReadyCtx(ctx, "udp", udpConn.LocalAddr().String()) })
 
 	case "tcp", "tcp4", "tcp6":
 		laddr, err := net.ResolveTCPAddr(network, addr)
@@ -134,10 +133,9 @@ func (srv *Server) ListenAndServe(ctx context.Context, network string, addr stri
 			return fmt.Errorf("listen tcp error. err=%w", err)
 		}
 
-		go watchContext(conn)
-		listenReadyCtx(ctx, network, conn.Addr().String())
-
-		return srv.tp.ServeTCP(conn)
+		stopWatch := srv.watchServeContext(ctx, conn)
+		defer stopWatch()
+		return srv.tp.ServeTCPWithReady(conn, func() { listenReadyCtx(ctx, "tcp", conn.Addr().String()) })
 	case "ws", "ws4", "ws6":
 		ipv := network[2:]
 		network = "tcp" + ipv
@@ -151,15 +149,14 @@ func (srv *Server) ListenAndServe(ctx context.Context, network string, addr stri
 			return fmt.Errorf("listen tcp error. err=%w", err)
 		}
 
-		go watchContext(conn)
-		listenReadyCtx(ctx, network, conn.Addr().String())
-		// and uses listener to buffer
-		return srv.tp.ServeWS(conn)
+		stopWatch := srv.watchServeContext(ctx, conn)
+		defer stopWatch()
+		return srv.tp.ServeWSWithReady(conn, func() { listenReadyCtx(ctx, "ws", conn.Addr().String()) })
 	}
 	return sip.ErrTransportNotSuported
 }
 
-// Serve will fire all listeners that are secured.
+// ListenAndServeTLS starts a secured listener.
 // Network supported: tls, wss, tcp, tcp4, tcp6, ws, ws4, ws6
 func (srv *Server) ListenAndServeTLS(ctx context.Context, network string, addr string, conf *tls.Config) error {
 	network = strings.ToLower(network)
@@ -167,29 +164,10 @@ func (srv *Server) ListenAndServeTLS(ctx context.Context, network string, addr s
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	watchContext := func(connCloser io.Closer) {
-		select {
-		case <-ctx.Done():
-			if err := connCloser.Close(); err != nil {
-				srv.log.Error("Failed to close listener", "error", err)
-			}
-		}
-	}
-	// Support explicitp ipv4 vs ipv6
-	tcpNetwork := "tcp"
-	switch network {
-	case "tcp":
-		tcpNetwork = "tcp"
-		network = "tls"
-	case "ws":
-		tcpNetwork = "tcp"
-		network = "wss"
-	case "tcp4", "ws4":
-		tcpNetwork = "tcp4"
-		network = "tls"
-	case "tcp6", "ws6":
-		tcpNetwork = "tcp6"
-		network = "wss"
+	var err error
+	network, tcpNetwork, err := tlsListenNetwork(network)
+	if err != nil {
+		return err
 	}
 
 	switch network {
@@ -204,17 +182,51 @@ func (srv *Server) ListenAndServeTLS(ctx context.Context, network string, addr s
 			return fmt.Errorf("listen tls error. err=%w", err)
 		}
 
-		go watchContext(listener)
-		listenReadyCtx(ctx, network, listener.Addr().String())
+		stopWatch := srv.watchServeContext(ctx, listener)
+		defer stopWatch()
+		ready := func() { listenReadyCtx(ctx, network, listener.Addr().String()) }
 
 		if network == "wss" {
-			return srv.tp.ServeWSS(listener)
+			return srv.tp.ServeWSSWithReady(listener, ready)
 		}
 
-		return srv.tp.ServeTLS(listener)
+		return srv.tp.ServeTLSWithReady(listener, ready)
 	}
 
 	return sip.ErrTransportNotSuported
+}
+
+// watchServeContext closes the listener on cancellation and joins its watcher on return.
+func (srv *Server) watchServeContext(ctx context.Context, closer io.Closer) func() {
+	ctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		<-ctx.Done()
+		if err := closer.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			srv.log.Error("Failed to close listener", "error", err)
+		}
+	}()
+	return func() { cancel(); <-done }
+}
+
+// tlsListenNetwork separates the application protocol from the TCP address family.
+func tlsListenNetwork(network string) (transport, tcpNetwork string, err error) {
+	network = strings.ToLower(network)
+	family := ""
+	if strings.HasSuffix(network, "4") || strings.HasSuffix(network, "6") {
+		family = network[len(network)-1:]
+		network = network[:len(network)-1]
+	}
+	switch network {
+	case "tcp", "tls":
+		transport = "tls"
+	case "ws", "wss":
+		transport = "wss"
+	default:
+		return "", "", sip.ErrTransportNotSuported
+	}
+	return transport, "tcp" + family, nil
 }
 
 // ServeUDP starts serving request on UDP type listener.
@@ -237,7 +249,7 @@ func (srv *Server) ServeWS(l net.Listener) error {
 	return srv.tp.ServeWS(l)
 }
 
-// ServeWS starts serving request on WS type listener.
+// ServeWSS starts serving requests on a WSS listener.
 func (srv *Server) ServeWSS(l net.Listener) error {
 	return srv.tp.ServeWSS(l)
 }
@@ -352,7 +364,7 @@ func (srv *Server) OnNoRoute(handler RequestHandler) {
 // Can be used for constructing Allow header
 func (srv *Server) RegisteredMethods() []string {
 	r := make([]string, 0, len(srv.requestHandlers))
-	for k, _ := range srv.requestHandlers {
+	for k := range srv.requestHandlers {
 		r = append(r, k.String())
 	}
 	return r
@@ -379,7 +391,7 @@ func (srv *Server) serveRequest(f func(r *sip.Request)) {
 	srv.requestMiddlewares = append(srv.requestMiddlewares, f)
 }
 
-// Transport is function to get transport layer of server
+// TransportLayer returns the transport layer of the server
 // Can be used for modifying
 func (srv *Server) TransportLayer() *sip.TransportLayer {
 	return srv.tp

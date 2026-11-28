@@ -1,9 +1,11 @@
+// Package sip implements SIP messages, parsing, transports, and transactions.
 package sip
 
 import (
 	"fmt"
 	"os"
 	"strings"
+	"sync/atomic"
 )
 
 const (
@@ -11,8 +13,8 @@ const (
 )
 
 var (
-	SIPDebug  bool
-	siptracer SIPTracer
+	SIPDebug  atomic.Bool
+	siptracer atomic.Pointer[tracerState]
 )
 
 type SIPTracer interface {
@@ -20,26 +22,52 @@ type SIPTracer interface {
 	SIPTraceWrite(transport string, laddr string, raddr string, sipmsg []byte)
 }
 
-func SIPDebugTracer(t SIPTracer) {
-	siptracer = t
-}
+type tracerState struct{ tracer SIPTracer }
 
-func logSIPRead(transport string, laddr string, raddr string, sipmsg []byte) {
-	if siptracer != nil {
-		siptracer.SIPTraceRead(transport, laddr, raddr, sipmsg)
+// SIPDebugTracer replaces the package tracer atomically. A nil tracer restores stderr output.
+// Tracers must support concurrent calls from transport readers and writers.
+func SIPDebugTracer(t SIPTracer) {
+	if t == nil {
+		siptracer.Store(nil)
 		return
 	}
+	siptracer.Store(&tracerState{tracer: t})
+}
 
-	fmt.Fprintf(os.Stderr, "=== %s read from %s <- %s ===\n%s\n", transport, laddr, raddr, sipmsg)
+func tracingEnabled(t SIPTracer) bool { return t != nil || SIPDebug.Load() }
+
+func logSIPRead(transport string, laddr string, raddr string, sipmsg []byte) {
+	traceSIPRead(nil, transport, laddr, raddr, sipmsg)
+}
+
+func traceSIPRead(tracer SIPTracer, transport string, laddr string, raddr string, sipmsg []byte) {
+	if tracer == nil {
+		if state := siptracer.Load(); state != nil {
+			tracer = state.tracer
+		}
+	}
+	if tracer != nil {
+		tracer.SIPTraceRead(transport, laddr, raddr, sipmsg)
+		return
+	}
+	_, _ = fmt.Fprintf(os.Stderr, "=== %s read from %s <- %s ===\n%s\n", transport, laddr, raddr, sipmsg)
 }
 
 func logSIPWrite(transport string, laddr string, raddr string, sipmsg []byte) {
-	if siptracer != nil {
-		siptracer.SIPTraceWrite(transport, laddr, raddr, sipmsg)
+	traceSIPWrite(nil, transport, laddr, raddr, sipmsg)
+}
+
+func traceSIPWrite(tracer SIPTracer, transport string, laddr string, raddr string, sipmsg []byte) {
+	if tracer == nil {
+		if state := siptracer.Load(); state != nil {
+			tracer = state.tracer
+		}
+	}
+	if tracer != nil {
+		tracer.SIPTraceWrite(transport, laddr, raddr, sipmsg)
 		return
 	}
-
-	fmt.Fprintf(os.Stderr, "=== %s write to %s -> %s ===\n%s\n", transport, laddr, raddr, sipmsg)
+	_, _ = fmt.Fprintf(os.Stderr, "=== %s write to %s -> %s ===\n%s\n", transport, laddr, raddr, sipmsg)
 }
 
 // GenerateBranch returns random unique branch ID.
@@ -70,7 +98,7 @@ func GenerateTagN(n int) string {
 // DialogIDFromResponse creates dialog ID of message.
 // returns error if callid or to tag or from tag does not exists
 func DialogIDFromResponse(msg *Response) (string, error) {
-	var callID, toTag, fromTag string = "", "", ""
+	var callID, toTag, fromTag = "", "", ""
 	if err := getDialogIDFromMessage(msg, &callID, &toTag, &fromTag); err != nil {
 		return "", err
 	}
@@ -80,7 +108,7 @@ func DialogIDFromResponse(msg *Response) (string, error) {
 // DialogIDFromRequestUAS creates dialog ID of message if receiver has UAS role.
 // returns error if callid or to tag or from tag does not exists
 func DialogIDFromRequestUAS(msg *Request) (string, error) {
-	var callID, toTag, fromTag string = "", "", ""
+	var callID, toTag, fromTag = "", "", ""
 	if err := getDialogIDFromMessage(msg, &callID, &toTag, &fromTag); err != nil {
 		return "", err
 	}
@@ -90,7 +118,7 @@ func DialogIDFromRequestUAS(msg *Request) (string, error) {
 // DialogIDFromRequestUAC creates dialog ID of message if receiver has UAC role.
 // returns error if callid or to tag or from tag does not exists
 func DialogIDFromRequestUAC(msg *Request) (string, error) {
-	var callID, toTag, fromTag string = "", "", ""
+	var callID, toTag, fromTag = "", "", ""
 	if err := getDialogIDFromMessage(msg, &callID, &toTag, &fromTag); err != nil {
 		return "", err
 	}
@@ -129,5 +157,5 @@ func getDialogIDFromMessage(msg Message, callId, toHeaderTag, fromHeaderTag *str
 }
 
 func DialogIDMake(callID, innerID, externalID string) string {
-	return strings.Join([]string{callID, innerID, externalID}, TxSeperator)
+	return strings.Join([]string{callID, innerID, externalID}, txSeparator)
 }

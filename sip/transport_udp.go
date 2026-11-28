@@ -16,7 +16,7 @@ var (
 	ErrUDPMTUCongestion = errors.New("size of packet larger than MTU")
 )
 
-// UDP transport implementation
+// TransportUDP implements the UDP transport.
 type TransportUDP struct {
 	// listener *net.UDPConn
 	parser          *Parser
@@ -24,6 +24,7 @@ type TransportUDP struct {
 	log             *slog.Logger
 	connectionReuse bool
 	readFilter      TransportReadFilter
+	tracer          SIPTracer
 }
 
 func (t *TransportUDP) init(par *Parser) {
@@ -47,19 +48,27 @@ func (t *TransportUDP) Close() error {
 	// Closing listeners is caller thing.
 }
 
-// ServeConn is direct way to provide conn on which this worker will listen
+// Serve listens for messages on conn.
 func (t *TransportUDP) Serve(conn net.PacketConn, handler MessageHandler) error {
+	return t.serveWithReady(conn, handler, nil)
+}
+
+func (t *TransportUDP) serveWithReady(conn net.PacketConn, handler MessageHandler, ready func()) error {
 	t.log.Debug("begin listening", "network", t.Network(), "addr", conn.LocalAddr().String())
 	/*
 		Multiple readers makes problem, which can delay writing response
 	*/
 	c := &UDPConnection{
 		PacketConn: conn,
+		tracer:     t.tracer,
 		PacketAddr: conn.LocalAddr().String(),
 		Listener:   true,
 	}
 
 	t.pool.Add(c.PacketAddr, c)
+	if ready != nil {
+		ready()
+	}
 	t.readListenerConnection(c, c.PacketAddr, handler)
 	return nil
 }
@@ -101,6 +110,7 @@ func (t *TransportUDP) createConnection(ctx context.Context, laddr Addr, raddr A
 
 		c := &UDPConnection{
 			PacketConn: udpconn,
+			tracer:     t.tracer,
 			PacketAddr: udpconn.LocalAddr().String(),
 			// 1 ref for current return , 2 ref for reader
 			refcount: 2 + TransportIdleConnection,
@@ -230,7 +240,7 @@ func (t *TransportUDP) parseAndHandle(data []byte, src string, handler MessageHa
 
 	msg, err := t.parser.ParseSIP(data) //Very expensive operation
 	if err != nil {
-		t.log.Error("failed to parse", "data", string(data), "error", err)
+		t.log.Debug("failed to parse", "transport", t.Network(), "raddr", src, "bytes", len(data), "error", fmt.Sprintf("%T", err))
 		return
 	}
 
@@ -244,6 +254,7 @@ type UDPConnection struct {
 	PacketConn net.PacketConn
 	PacketAddr string // For faster matching
 	Listener   bool
+	tracer     SIPTracer
 
 	mu       sync.RWMutex
 	refcount int
@@ -306,8 +317,8 @@ func (c *UDPConnection) TryClose() (int, error) {
 func (c *UDPConnection) ReadFrom(b []byte) (n int, addr net.Addr, err error) {
 	// Some debug hook. TODO move to proper way
 	n, addr, err = c.PacketConn.ReadFrom(b)
-	if SIPDebug && err == nil {
-		logSIPRead("UDP", c.PacketConn.LocalAddr().String(), addr.String(), b[:n])
+	if tracingEnabled(c.tracer) && err == nil {
+		traceSIPRead(c.tracer, "UDP", c.PacketConn.LocalAddr().String(), addr.String(), b[:n])
 	}
 	return n, addr, err
 }
@@ -315,8 +326,8 @@ func (c *UDPConnection) ReadFrom(b []byte) (n int, addr net.Addr, err error) {
 func (c *UDPConnection) WriteTo(b []byte, addr net.Addr) (n int, err error) {
 	// Some debug hook. TODO move to proper way
 	n, err = c.PacketConn.WriteTo(b, addr)
-	if SIPDebug && err == nil {
-		logSIPWrite("UDP", c.PacketConn.LocalAddr().String(), addr.String(), b[:n])
+	if tracingEnabled(c.tracer) && err == nil {
+		traceSIPWrite(c.tracer, "UDP", c.PacketConn.LocalAddr().String(), addr.String(), b[:n])
 	}
 	return n, err
 }

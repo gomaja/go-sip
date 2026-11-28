@@ -12,13 +12,14 @@ import (
 	"time"
 )
 
-// TCP transport implementation
+// TransportTCP implements the TCP transport.
 type TransportTCP struct {
 	transport       string
 	parser          *Parser
 	log             *slog.Logger
 	connectionReuse bool
 	readFilter      TransportReadFilter
+	tracer          SIPTracer
 
 	// ReadTimeout limits how long a TCP or TLS connection may block waiting
 	// for data. It is copied when the connection is created. A non-positive
@@ -40,6 +41,7 @@ type TransportTCP struct {
 func (t *TransportTCP) newConnection(conn net.Conn, refcount int) *TCPConnection {
 	return &TCPConnection{
 		Conn:         conn,
+		tracer:       t.tracer,
 		readTimeout:  t.ReadTimeout,
 		writeTimeout: t.WriteTimeout,
 		refcount:     refcount,
@@ -83,7 +85,7 @@ func (t *TransportTCP) Serve(l net.Listener, handler MessageHandler) error {
 	for {
 		conn, err := l.Accept()
 		if err != nil {
-			t.log.Debug("Fail to accept conenction", "error", err)
+			t.log.Debug("Fail to accept connection", "error", err)
 			return err
 		}
 		t.initConnection(conn, conn.RemoteAddr().String(), handler)
@@ -248,10 +250,10 @@ func (t *TransportTCP) parseStream(par *ParserStream, data []byte, src string, h
 	})
 
 	if err != nil {
-		if err == ErrParseSipPartial {
+		if errors.Is(err, ErrParseSipPartial) {
 			return nil
 		}
-		t.log.Error("failed to parse", "error", err, "data", string(data))
+		t.log.Debug("failed to parse", "transport", t.Network(), "raddr", src, "bytes", len(data), "error", fmt.Sprintf("%T", err))
 		return err
 	}
 	return nil
@@ -259,6 +261,7 @@ func (t *TransportTCP) parseStream(par *ParserStream, data []byte, src string, h
 
 type TCPConnection struct {
 	net.Conn
+	tracer SIPTracer
 
 	readTimeout  time.Duration
 	writeTimeout time.Duration
@@ -305,30 +308,30 @@ func (c *TCPConnection) TryClose() (int, error) {
 
 func (c *TCPConnection) Read(b []byte) (n int, err error) {
 	if c.readTimeout > 0 {
-		if err := c.Conn.SetReadDeadline(time.Now().Add(c.readTimeout)); err != nil {
+		if err := c.SetReadDeadline(time.Now().Add(c.readTimeout)); err != nil {
 			return 0, err
 		}
 	}
 
 	// Some debug hook. TODO move to proper way
 	n, err = c.Conn.Read(b)
-	if SIPDebug {
-		logSIPRead("TCP", c.Conn.LocalAddr().String(), c.Conn.RemoteAddr().String(), b[:n])
+	if tracingEnabled(c.tracer) {
+		traceSIPRead(c.tracer, "TCP", c.Conn.LocalAddr().String(), c.Conn.RemoteAddr().String(), b[:n])
 	}
 	return n, err
 }
 
 func (c *TCPConnection) Write(b []byte) (n int, err error) {
 	if c.writeTimeout > 0 {
-		if err := c.Conn.SetWriteDeadline(time.Now().Add(c.writeTimeout)); err != nil {
+		if err := c.SetWriteDeadline(time.Now().Add(c.writeTimeout)); err != nil {
 			return 0, err
 		}
 	}
 
 	// Some debug hook. TODO move to proper way
 	n, err = c.Conn.Write(b)
-	if SIPDebug {
-		logSIPWrite("TCP", c.Conn.LocalAddr().String(), c.Conn.RemoteAddr().String(), b[:n])
+	if tracingEnabled(c.tracer) {
+		traceSIPWrite(c.tracer, "TCP", c.Conn.LocalAddr().String(), c.Conn.RemoteAddr().String(), b[:n])
 	}
 	return n, err
 }

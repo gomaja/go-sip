@@ -13,9 +13,9 @@ const (
 	paramsStateQuote
 )
 
-func UnmarshalHeaderParams(s string, seperator rune, ending rune, p *HeaderParams) (n int, err error) {
+func UnmarshalHeaderParams(s string, separator rune, ending rune, p *HeaderParams) (n int, err error) {
 	count, limit := 0, ParseMaxHeaderParams
-	var start, sep, quote int = 0, 0, -1
+	var start, sep, quote = 0, 0, -1
 	state := paramsStateKey
 
 	s = strings.TrimLeftFunc(s, unicode.IsSpace) // Remove trailing spaces
@@ -37,7 +37,7 @@ func UnmarshalHeaderParams(s string, seperator rune, ending rune, p *HeaderParam
 			state = paramsStateEqual
 
 		case paramsStateEqual:
-			if c == seperator {
+			if c == separator {
 				// Add support for empty values
 				p.Add(s[start:i], "")
 				state = paramsStateKey
@@ -56,7 +56,7 @@ func UnmarshalHeaderParams(s string, seperator rune, ending rune, p *HeaderParam
 			case '"':
 				state = paramsStateQuote
 				quote = i
-			case seperator:
+			case separator:
 				p.Add(s[start:sep], s[sep+1:i])
 				start = sep + 1
 				state = paramsStateKey
@@ -75,7 +75,7 @@ func UnmarshalHeaderParams(s string, seperator rune, ending rune, p *HeaderParam
 	if sep > 0 && n >= 0 && (start < sep) {
 		p.Add(s[start:sep], s[sep+1:n])
 	}
-	// No seperator
+	// No separator
 	if sep == 0 && start < n && n >= 0 {
 		p.Add(s[start:], "")
 	}

@@ -33,23 +33,43 @@ func TestClientFixedLocalAddressDoesNotMisroute(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			first, err := net.Listen("tcp", "127.0.0.1:0")
 			require.NoError(t, err)
-			defer first.Close()
+			defer func() {
+				if err := first.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+					t.Error(err)
+				}
+			}()
 			second, err := net.Listen("tcp", "127.0.0.1:0")
 			require.NoError(t, err)
-			defer second.Close()
+			defer func() {
+				if err := second.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+					t.Error(err)
+				}
+			}()
 
 			layer := NewTransportLayer(net.DefaultResolver, NewParser(), nil)
-			defer layer.Close()
+			defer func() {
+				if err := layer.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+					t.Error(err)
+				}
+			}()
 			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 			defer cancel()
 			req := testCreateRequest(t, "OPTIONS", "sip:"+first.Addr().String(), "TCP", "127.0.0.1")
 			conn, err := layer.ClientRequestConnection(ctx, req)
 			require.NoError(t, err)
-			defer conn.TryClose()
+			defer func(c Connection) {
+				if _, err := c.TryClose(); err != nil && !errors.Is(err, net.ErrClosed) {
+					t.Error(err)
+				}
+			}(conn)
 			require.NoError(t, first.(*net.TCPListener).SetDeadline(time.Now().Add(time.Second)))
 			peer, err := first.Accept()
 			require.NoError(t, err)
-			defer peer.Close()
+			defer func() {
+				if err := peer.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+					t.Error(err)
+				}
+			}()
 
 			require.Nil(t, layer.tcp.pool.getUnref(conn.LocalAddr().String()), "stream connections must not have local-address aliases")
 			local, remote := Addr{}, Addr{}
@@ -63,7 +83,11 @@ func TestClientFixedLocalAddressDoesNotMisroute(t *testing.T) {
 				conn, err = layer.ClientRequestConnection(ctx, req)
 			}
 			if err == nil {
-				defer conn.TryClose()
+				defer func(c Connection) {
+					if _, err := c.TryClose(); err != nil && !errors.Is(err, net.ErrClosed) {
+						t.Error(err)
+					}
+				}(conn)
 				require.NoError(t, conn.WriteMsg(req))
 			}
 
@@ -94,7 +118,7 @@ func TestTransportLayerClosing(t *testing.T) {
 			conn, err := tp.ClientRequestConnection(context.TODO(), req)
 			require.NoError(t, err)
 
-			tp.Close()
+			require.NoError(t, tp.Close())
 			c := conn.(*UDPConnection)
 			require.Error(t, c.Close(), "It is not closed already")
 		})
@@ -113,7 +137,11 @@ func TestTransportLayerReadFilterUDP(t *testing.T) {
 			return bytes.ReplaceAll(data, []byte("bad-call"), []byte("good-call")), nil
 		},
 	))
-	defer tp.Close()
+	defer func() {
+		if err := tp.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			t.Error(err)
+		}
+	}()
 
 	msgs := make(chan Message, 1)
 	tp.OnMessage(func(msg Message) {
@@ -122,7 +150,11 @@ func TestTransportLayerReadFilterUDP(t *testing.T) {
 
 	serverConn, err := net.ListenPacket("udp", "127.0.0.1:0")
 	require.NoError(t, err)
-	defer serverConn.Close()
+	defer func() {
+		if err := serverConn.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			t.Error(err)
+		}
+	}()
 
 	go func() {
 		_ = tp.ServeUDP(serverConn)
@@ -130,7 +162,11 @@ func TestTransportLayerReadFilterUDP(t *testing.T) {
 
 	clientConn, err := net.ListenPacket("udp", "127.0.0.1:0")
 	require.NoError(t, err)
-	defer clientConn.Close()
+	defer func() {
+		if err := clientConn.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			t.Error(err)
+		}
+	}()
 
 	serverAddr, err := net.ResolveUDPAddr("udp", serverConn.LocalAddr().String())
 	require.NoError(t, err)
@@ -179,7 +215,11 @@ func TestTransportLayerReadFilterTCPErrorStopsRead(t *testing.T) {
 	}
 
 	serverConn, clientConn := net.Pipe()
-	defer clientConn.Close()
+	defer func() {
+		if err := clientConn.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			t.Error(err)
+		}
+	}()
 
 	conn := &TCPConnection{
 		Conn:     serverConn,
@@ -219,7 +259,11 @@ func TestTransportLayerTCPFramingErrorClosesConnection(t *testing.T) {
 	}
 
 	serverConn, clientConn := net.Pipe()
-	defer clientConn.Close()
+	defer func() {
+		if err := clientConn.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			t.Error(err)
+		}
+	}()
 
 	conn := &TCPConnection{
 		Conn:     serverConn,
@@ -316,8 +360,8 @@ func TestTransportLayerClientConnectionReuse(t *testing.T) {
 			go func(req *Request) {
 				defer wg.Done()
 				conn, err := tp.ClientRequestConnection(context.TODO(), req)
-				t.Log("Created connect", conn.LocalAddr().String())
 				require.NoError(t, err)
+				t.Log("Created connect", conn.LocalAddr().String())
 				connections.Store(i, conn)
 			}(req.Clone())
 		}
@@ -337,14 +381,18 @@ func TestTransportLayerClientConnectionReuse(t *testing.T) {
 	t.Run("ParallelTCP", func(t *testing.T) {
 		l, err := net.Listen("tcp4", "127.0.0.1:5066")
 		require.NoError(t, err)
-		defer l.Close()
+		defer func() {
+			if err := l.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+				t.Error(err)
+			}
+		}()
 		go func() {
 			for {
 				conn, err := l.Accept()
 				if err != nil {
 					break
 				}
-				go func() { conn.Read([]byte{}) }()
+				go func() { _, _ = conn.Read([]byte{}) }()
 			}
 		}()
 		testParallel(t, "TCP")
@@ -418,7 +466,7 @@ func TestTransportLayerDefaultPort(t *testing.T) {
 			_, err := tp.ClientRequestConnection(context.TODO(), req)
 			require.NoError(t, err)
 
-			tp.Close()
+			require.NoError(t, tp.Close())
 			require.Equal(t, "127.0.0.99:5060", req.Destination())
 		})
 	}

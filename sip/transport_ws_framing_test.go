@@ -1,6 +1,7 @@
 package sip
 
 import (
+	"errors"
 	"io"
 	"net"
 	"testing"
@@ -26,8 +27,16 @@ func TestTransportLayerWSParseErrorClosesConnection(t *testing.T) {
 				tran.transport = transport
 
 				server, client := net.Pipe()
-				defer server.Close()
-				defer client.Close()
+				defer func() {
+					if err := server.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+						t.Error(err)
+					}
+				}()
+				defer func() {
+					if err := client.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+						t.Error(err)
+					}
+				}()
 				require.NoError(t, client.SetDeadline(time.Now().Add(2*time.Second)))
 
 				conn := tran.newConnection(server, 1, false)

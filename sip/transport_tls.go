@@ -9,7 +9,7 @@ import (
 
 var ()
 
-// TLS transport implementation
+// TransportTLS implements the TLS transport.
 type TransportTLS struct {
 	*TransportTCP
 

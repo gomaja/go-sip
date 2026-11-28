@@ -8,7 +8,7 @@ import (
 	"os"
 	"strings"
 
-	"github.com/gomaja/go-sip"
+	gosip "github.com/gomaja/go-sip"
 	"github.com/gomaja/go-sip/sip"
 
 	"github.com/icholy/digest"
@@ -24,7 +24,7 @@ func main() {
 	flag.Parse()
 
 	// Make SIP Debugging available
-	sip.SIPDebug = os.Getenv("SIP_DEBUG") != ""
+	sip.SIPDebug.Store(os.Getenv("SIP_DEBUG") != "")
 	log := getLogger()
 
 	// Setup UAC
@@ -41,11 +41,18 @@ func main() {
 		log.Error("Fail to setup client handle", "error", err)
 		return
 	}
-	defer client.Close()
+	defer func() {
+		if err := client.Close(); err != nil {
+			log.Error("Failed to close client", "error", err)
+		}
+	}()
 
 	// Create basic REGISTER request structure
 	recipient := sip.Uri{}
-	sip.ParseUri(fmt.Sprintf("sip:%s@%s", *user, *dst), &recipient)
+	if err := sip.ParseUri(fmt.Sprintf("sip:%s@%s", *user, *dst), &recipient); err != nil {
+		log.Error("Invalid recipient", "error", err)
+		return
+	}
 	req := sip.NewRequest(sip.REGISTER, recipient)
 	req.AppendHeader(
 		sip.NewHeader("Contact", fmt.Sprintf("<sip:%s@%s>", *username, *inter)),
@@ -82,7 +89,7 @@ func main() {
 		// Reply with digest
 		cred, _ := digest.Digest(chal, digest.Options{
 			Method:   req.Method.String(),
-			URI:      recipient.Host,
+			URI:      recipient.String(),
 			Username: *username,
 			Password: *password,
 		})

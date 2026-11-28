@@ -136,11 +136,11 @@ func (tx *ClientTx) Terminate() {
 
 // Receive will process response in safe way and change transaction state
 // NOTE: it could block while passing response to client,
-// therefore running in seperate goroutine is needed
+// therefore running in separate goroutine is needed
 func (tx *ClientTx) Receive(res *Response) {
 	var input fsmInput
 
-	// There is no more client cancelation on transaction. It must be done by caller with seperate CANCEL request
+	// There is no more client cancelation on transaction. It must be done by caller with separate CANCEL request
 	// and termination of current
 	// if res.IsCancel() {
 	// 	input = client_input_canceled
@@ -155,7 +155,7 @@ func (tx *ClientTx) Receive(res *Response) {
 	}
 	// }
 
-	tx.spinFsmWithResponse(input, res)
+	_ = tx.spinFsmWithResponse(input, res)
 }
 
 func (tx *ClientTx) Connection() Connection {
@@ -186,7 +186,7 @@ func (tx *ClientTx) ack() {
 	}
 
 	ack := newAckRequestNon2xx(tx.origin, resp, nil)
-	tx.fsmAck = ack // NOTE: this could be incorect property to use but it helps preventing loops in some cases
+	tx.fsmAck = ack // NOTE: this could be incorrect property to use but it helps preventing loops in some cases
 
 	// https://github.com/gomaja/go-sip/issues/168
 	// Destination can be FQDN and we do not want to resolve this.
@@ -246,6 +246,11 @@ func (tx *ClientTx) delete(err error) bool {
 	if tx.timer_d != nil {
 		tx.timer_d.Stop()
 		tx.timer_d = nil
+	}
+	// RFC 6026 §7.2: Timer M must not outlive transaction teardown.
+	if tx.timer_m != nil {
+		tx.timer_m.Stop()
+		tx.timer_m = nil
 	}
 	tx.mu.Unlock()
 	// Maybe there is better way

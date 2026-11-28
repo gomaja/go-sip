@@ -40,7 +40,7 @@ var (
 
 	Timer_1xx = 200 * time.Millisecond
 
-	TxSeperator = "__"
+	txSeparator = "__"
 
 	TransactionFSMDebug bool
 )
@@ -83,10 +83,6 @@ var (
 // errors.Is and errors.As. Matching on ErrTransactionTransport is unaffected.
 func wrapTransportError(err error) error {
 	return fmt.Errorf("%w. %w", err, ErrTransactionTransport)
-}
-
-func wrapTimeoutError(err error) error {
-	return fmt.Errorf("%s. %w", err.Error(), ErrTransactionTimeout)
 }
 
 type Transaction interface {
@@ -134,7 +130,7 @@ func ServerTransactionContext(tx ServerTransaction) context.Context {
 	done := tx.OnTerminate(func(key string, err error) {
 		cancel()
 	})
-	if done {
+	if !done {
 		cancel()
 	}
 	return ctx
@@ -222,7 +218,7 @@ func (tx *baseTx) OnTerminate(f FnTxTerminate) bool {
 }
 
 // TODO
-// FSM should be moved out commontx to seperate struct
+// FSM should be moved out commontx to separate struct
 func (tx *baseTx) currentFsmState() fsmContextState {
 	tx.fsmMu.Lock()
 	defer tx.fsmMu.Unlock()
@@ -250,6 +246,15 @@ func (tx *baseTx) spinFsmUnsafe(in fsmInput) {
 // Choose the right FSM init function depending on request method.
 func (tx *baseTx) spinFsm(in fsmInput) {
 	tx.fsmMu.Lock()
+	// A stopped AfterFunc may already be waiting for fsmMu. Ignore queued
+	// timer callbacks once teardown has closed the transaction.
+	tx.mu.Lock()
+	closed := tx.closed
+	tx.mu.Unlock()
+	if closed {
+		tx.fsmMu.Unlock()
+		return
+	}
 	tx.spinFsmUnsafe(in)
 	tx.fsmMu.Unlock()
 }
@@ -266,7 +271,7 @@ func (tx *baseTx) spinFsmWithResponse(in fsmInput, resp *Response) error {
 }
 
 func (tx *baseTx) spinFsmWithRequest(in fsmInput, req *Request) {
-	// TODO do we really need handling ACK and Cancel seperate
+	// TODO do we really need handling ACK and Cancel separate
 	tx.fsmMu.Lock()
 	switch {
 	case req.IsAck(): // ACK for non-2xx response
@@ -296,12 +301,6 @@ type FnTxTerminate func(key string, err error)
 type FnTxCancel func(r *Request)
 type FnTxResponse func(r *Response)
 
-func isRFC3261(branch string) bool {
-	return branch != "" &&
-		strings.HasPrefix(branch, RFC3261BranchMagicCookie) &&
-		strings.TrimPrefix(branch, RFC3261BranchMagicCookie) != ""
-}
-
 // ServerTxKeyMake creates server key for matching retransmitting requests - RFC 3261 17.2.3.
 func ServerTxKeyMake(msg Message) (string, error) {
 	return makeServerTxKey(msg, "")
@@ -328,64 +327,26 @@ func makeServerTxKey(msg Message, asMethod RequestMethod) (string, error) {
 		method = asMethod
 	}
 
-	var isRFC3261 bool
+	// RFC 3261 §17.2.3: require a modern transaction branch with the
+	// case-sensitive magic cookie and a non-empty identifier after it.
 	branch, ok := firstViaHop.Params.Get("branch")
-	if ok && branch != "" &&
-		strings.HasPrefix(branch, RFC3261BranchMagicCookie) &&
-		strings.TrimPrefix(branch, RFC3261BranchMagicCookie) != "" {
-
-		isRFC3261 = true
-	} else {
-		isRFC3261 = false
+	if !ok || !strings.HasPrefix(branch, RFC3261BranchMagicCookie) ||
+		len(branch) == len(RFC3261BranchMagicCookie) {
+		return "", fmt.Errorf("missing or invalid RFC 3261 Via branch")
 	}
 
+	port := firstViaHop.Port
+	if port <= 0 {
+		port = DefaultPort(firstViaHop.Transport)
+	}
 	var builder strings.Builder
-	// RFC 3261 compliant
-	if isRFC3261 {
-		var port int
-
-		if firstViaHop.Port <= 0 {
-			port = int(DefaultPort(firstViaHop.Transport))
-		} else {
-			port = firstViaHop.Port
-		}
-
-		// abuilder.Grow(len(branch) + len(firstViaHop.Host) + len(TxSeperator))
-		builder.WriteString(branch)
-		builder.WriteString(TxSeperator)
-		builder.WriteString(firstViaHop.Host)
-		builder.WriteString(TxSeperator)
-		builder.WriteString(strconv.Itoa(port))
-		builder.WriteString(TxSeperator)
-		builder.WriteString(string(method))
-
-		return builder.String(), nil
-	}
-	// RFC 2543 compliant
-	from := msg.From()
-	if from == nil {
-		return "", fmt.Errorf("'From' header not found in message '%s'", messageShortString(msg))
-	}
-	fromTag, ok := from.Params.Get("tag")
-	if !ok {
-		return "", fmt.Errorf("'tag' param not found in 'From' header of message '%s'", messageShortString(msg))
-	}
-	callId := msg.CallID()
-	if callId == nil {
-		return "", fmt.Errorf("'Call-ID' header not found in message '%s'", messageShortString(msg))
-	}
-
-	builder.WriteString(fromTag)
-	builder.WriteString(TxSeperator)
-	callId.StringWrite(&builder)
-	builder.WriteString(TxSeperator)
+	builder.WriteString(branch)
+	builder.WriteString(txSeparator)
+	builder.WriteString(firstViaHop.Host)
+	builder.WriteString(txSeparator)
+	builder.WriteString(strconv.Itoa(port))
+	builder.WriteString(txSeparator)
 	builder.WriteString(string(method))
-	builder.WriteString(TxSeperator)
-	builder.WriteString(strconv.Itoa(int(cseq.SeqNo)))
-	builder.WriteString(TxSeperator)
-	firstViaHop.StringWrite(&builder)
-	builder.WriteString(TxSeperator)
-
 	return builder.String(), nil
 }
 
@@ -421,9 +382,9 @@ func makeClientTxKey(msg Message, asMethod RequestMethod) (string, error) {
 	}
 
 	var builder strings.Builder
-	builder.Grow(len(branch) + len(method) + len(TxSeperator))
+	builder.Grow(len(branch) + len(method) + len(txSeparator))
 	builder.WriteString(branch)
-	builder.WriteString(TxSeperator)
+	builder.WriteString(txSeparator)
 	builder.WriteString(string(method))
 	return builder.String(), nil
 }
@@ -445,12 +406,6 @@ func (store *transactionStore[T]) lock() {
 
 func (store *transactionStore[T]) unlock() {
 	store.mu.Unlock()
-}
-
-func (store *transactionStore[T]) put(key string, tx T) {
-	store.mu.Lock()
-	defer store.mu.Unlock()
-	store.items[key] = tx
 }
 
 func (store *transactionStore[T]) get(key string) (T, bool) {

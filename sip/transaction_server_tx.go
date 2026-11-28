@@ -1,6 +1,7 @@
 package sip
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
 	"time"
@@ -76,7 +77,7 @@ func (tx *ServerTx) Connection() Connection {
 
 // Receive is endpoint for handling received server requests.
 // NOTE: it could block while passing request to client,
-// therefore running in seperate goroutine is needed
+// therefore running in separate goroutine is needed
 func (tx *ServerTx) Receive(req *Request) error {
 	tx.mu.Lock()
 	if tx.timer_1xx != nil {
@@ -199,7 +200,7 @@ func (tx *ServerTx) OnCancel(f FnTxCancel) bool {
 	// Check is transaction already canceled
 	// Problem is that transaction is marked canceled but not terminated yet
 	// TODO move this check under single lock after removing this double locks
-	if tx.Err() == ErrTransactionCanceled {
+	if errors.Is(tx.Err(), ErrTransactionCanceled) {
 		return false
 	}
 
@@ -256,6 +257,12 @@ func (tx *ServerTx) delete(err error) bool {
 	if tx.timer_1xx != nil {
 		tx.timer_1xx.Stop()
 		tx.timer_1xx = nil
+	}
+
+	// RFC 6026 §7.1: Timer L belongs to the Accepted state only.
+	if tx.timer_l != nil {
+		tx.timer_l.Stop()
+		tx.timer_l = nil
 	}
 
 	key := tx.key

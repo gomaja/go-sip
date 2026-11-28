@@ -1,6 +1,7 @@
 package gosip
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -77,19 +78,18 @@ func createTestInvite(t testing.TB, targetSipUri string, transport, addr string)
 	}).(*sip.Request), callid, ftag
 }
 
-func createTestBye(t testing.TB, targetSipUri string, transport, addr string, callid string, ftag string, totag string) *sip.Request {
-	branch := sip.GenerateBranch()
-	return testCreateMessage(t, []string{
-		"BYE " + targetSipUri + " SIP/2.0",
-		"Via: SIP/2.0/" + transport + " " + addr + ";branch=" + branch,
-		"From: \"Alice\" <sip:alice@" + addr + ">;tag=" + ftag,
-		"To: \"Bob\" <" + targetSipUri + ">;tag=" + totag,
-		"Call-ID: " + callid,
-		"CSeq: 10 INVITE",
-		"Content-Length: 0",
-		"",
-		"",
-	}).(*sip.Request)
+func testClose(t testing.TB, closer io.Closer) {
+	t.Helper()
+	if err := closer.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+		t.Errorf("close resource: %v", err)
+	}
+}
+
+func testServe(t testing.TB, serve func() error) {
+	t.Helper()
+	if err := serve(); err != nil && !errors.Is(err, net.ErrClosed) {
+		t.Errorf("serve listener: %v", err)
+	}
 }
 
 func TestMain(m *testing.M) {
@@ -101,7 +101,7 @@ func TestMain(m *testing.M) {
 	// if lvl, err := zerolog.ParseLevel(os.Getenv("LOG_LEVEL")); err == nil {
 	// 	log.Logger = log.Level(lvl)
 	// }
-	sip.SIPDebug = os.Getenv("SIP_DEBUG") == "true"
+	sip.SIPDebug.Store(os.Getenv("SIP_DEBUG") == "true")
 	sip.TransactionFSMDebug = os.Getenv("TRANSACTION_DEBUG") == "true"
 
 	var lvl slog.Level
@@ -123,7 +123,7 @@ func TestUDPUAS(t *testing.T) {
 
 	srv, err := NewServer(ua)
 	require.Nil(t, err)
-	defer srv.Close()
+	defer testClose(t, srv)
 
 	p := sip.NewParser()
 
@@ -166,12 +166,12 @@ func TestUDPUAS(t *testing.T) {
 			serverTxs = append(serverTxs, tx)
 			// Make all responses
 			res := sip.NewResponseFromRequest(req, 200, "OK", nil)
-			tx.Respond(res)
+			require.NoError(t, tx.Respond(res))
 		})
 	}
 
 	// Fire up server
-	go srv.TransportLayer().ServeUDP(serverC)
+	go testServe(t, func() error { return srv.TransportLayer().ServeUDP(serverC) })
 
 	sender := sip.Uri{
 		User: "alice",
@@ -221,7 +221,7 @@ func TestTCPUAS(t *testing.T) {
 
 	srv, err := NewServer(ua)
 	require.Nil(t, err)
-	defer srv.Close()
+	defer testClose(t, srv)
 
 	p := sip.NewParser()
 
@@ -265,12 +265,12 @@ func TestTCPUAS(t *testing.T) {
 			serverTxs = append(serverTxs, tx)
 			// Make all responses
 			res := sip.NewResponseFromRequest(req, 200, "OK", nil)
-			tx.Respond(res)
+			require.NoError(t, tx.Respond(res))
 		})
 	}
 
 	// Fire up server
-	go srv.TransportLayer().ServeTCP(listener)
+	go testServe(t, func() error { return srv.TransportLayer().ServeTCP(listener) })
 
 	sender := sip.Uri{
 		User: "alice",

@@ -31,7 +31,8 @@ func parseViaHeader(headerText string, h *ViaHeader) error {
 		if err != nil {
 
 			// Fix the offset
-			if _, ok := err.(errComaDetected); ok {
+			var commaErr errComaDetected
+			if errors.As(err, &commaErr) {
 				err = errComaDetected(ind + nextInd)
 			}
 			return err
@@ -46,7 +47,7 @@ type viaFSM func(h *ViaHeader, s string) (viaFSM, int, error)
 func viaStateProtocol(h *ViaHeader, s string) (viaFSM, int, error) {
 	ind := strings.IndexRune(s, '/')
 	if ind < 0 {
-		return nil, 0, errors.New("Malformed protocol name in Via header")
+		return nil, 0, errors.New("malformed protocol name in Via header")
 	}
 	h.ProtocolName = strings.TrimSpace(s[:ind])
 	return viaStateProtocolVersion, ind + 1, nil
@@ -55,7 +56,7 @@ func viaStateProtocol(h *ViaHeader, s string) (viaFSM, int, error) {
 func viaStateProtocolVersion(h *ViaHeader, s string) (viaFSM, int, error) {
 	ind := strings.IndexRune(s, '/')
 	if ind < 0 {
-		return nil, 0, errors.New("Malformed protocol version in Via header")
+		return nil, 0, errors.New("malformed protocol version in Via header")
 	}
 	h.ProtocolVersion = strings.TrimSpace(s[:ind])
 	return viaStateProtocolTransport, ind + 1, nil
@@ -64,7 +65,7 @@ func viaStateProtocolVersion(h *ViaHeader, s string) (viaFSM, int, error) {
 func viaStateProtocolTransport(h *ViaHeader, s string) (viaFSM, int, error) {
 	ind := strings.IndexAny(s, " \t")
 	if ind < 0 {
-		return nil, 0, errors.New("Malformed transport in Via header")
+		return nil, 0, errors.New("malformed transport in Via header")
 	}
 	h.Transport = strings.TrimSpace(s[:ind])
 	return viaStateHost, ind + 1, nil
@@ -78,7 +79,7 @@ func viaStateHost(h *ViaHeader, s string) (viaFSM, int, error) {
 	if len(s) > 0 && s[0] == '[' {
 		closeIdx := strings.Index(s, "]")
 		if closeIdx < 0 {
-			return nil, 0, errors.New("Malformed IPv6 host in Via header: no closing bracket")
+			return nil, 0, errors.New("malformed IPv6 host in Via header: no closing bracket")
 		}
 		// Store the bare IPv6 address without brackets to match the
 		// convention expected by uriIP() at serialization time.
@@ -118,7 +119,7 @@ func viaStateHost(h *ViaHeader, s string) (viaFSM, int, error) {
 	}
 
 	var colonInd int
-	var endIndex int = len(s)
+	var endIndex = len(s)
 	var err error
 loop:
 	for i, c := range s {

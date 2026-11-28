@@ -30,7 +30,8 @@ func TestIntegrationTransactionLayerServerTx(t *testing.T) {
 	txl := NewTransactionLayer(tp)
 
 	req := testCreateRequest(t, "OPTIONS", "sip:192.168.0.1", "UDP", "127.0.0.1:15069")
-	key, _ := ServerTxKeyMake(req)
+	key, err := ServerTxKeyMake(req)
+	require.NoError(t, err)
 
 	var count int32 = 0
 	txl.OnRequest(func(req *Request, tx *ServerTx) {
@@ -39,15 +40,16 @@ func TestIntegrationTransactionLayerServerTx(t *testing.T) {
 	})
 
 	// Connection will be created
-	err := txl.handleRequest(req)
+	err = txl.handleRequest(req)
 	require.NoError(t, err)
 
 	// Now create connection and test multiple concurent received request
-	tp.udp.CreateConnection(context.TODO(),
+	_, err = tp.udp.CreateConnection(context.TODO(),
 		testCreateAddr(t, "127.0.0.1:15069"),
 		testCreateAddr(t, "192.168.0.1:1234"),
 		tp.handleMessage,
 	)
+	require.NoError(t, err)
 
 	wg := sync.WaitGroup{}
 	wg.Add(3)
@@ -83,7 +85,7 @@ func TestTransactionLayerMalformedRequestStateless400(t *testing.T) {
 	require.NoError(t, err)
 	receiverConn, err := net.ListenUDP("udp", receiverAddr)
 	require.NoError(t, err)
-	defer receiverConn.Close()
+	t.Cleanup(func() { assert.NoError(t, receiverConn.Close()) })
 	receiverActualAddr := receiverConn.LocalAddr().String()
 
 	// Set up the transaction layer with a real transport.
@@ -134,7 +136,7 @@ func TestTransactionLayerMalformedRequestStateless400(t *testing.T) {
 
 	// Read the stateless 400 response that should have been sent.
 	buf := make([]byte, 4096)
-	receiverConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	require.NoError(t, receiverConn.SetReadDeadline(time.Now().Add(2*time.Second)))
 	n, _, readErr := receiverConn.ReadFromUDP(buf)
 	require.NoError(t, readErr, "expected to receive a stateless 400 response")
 
@@ -161,7 +163,7 @@ func TestTransactionLayerClientTx(t *testing.T) {
 	wg.Add(3)
 	var count int32
 	for range []int{0, 1, 2} {
-		go func() {
+		go func(req *Request) {
 			defer wg.Done()
 			tx, err := txl.Request(context.TODO(), req)
 			if err != nil {
@@ -170,7 +172,7 @@ func TestTransactionLayerClientTx(t *testing.T) {
 			}
 			atomic.AddInt32(&count, 1)
 			require.Equal(t, req, tx.origin)
-		}()
+		}(req.Clone())
 	}
 
 	wg.Wait()

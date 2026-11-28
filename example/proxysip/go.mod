@@ -1,8 +1,6 @@
 module github.com/gomaja/go-sip/example/proxysip
 
-go 1.23.0
-
-toolchain go1.23.1
+go 1.27.0
 
 replace github.com/gomaja/go-sip => ../../
 

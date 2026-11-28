@@ -36,7 +36,7 @@ func (s *DialogServerSession) ReadBye(req *sip.Request, tx sip.ServerTransaction
 		return err
 	}
 
-	defer s.Close()
+	defer func() { _ = s.Close() }()
 	defer s.inviteTx.Terminate() // Terminat`es Invite transaction
 
 	res := sip.NewResponseFromRequest(req, 200, "OK", nil)
@@ -80,7 +80,9 @@ func (s *DialogServerSession) TransactionRequest(ctx context.Context, req *sip.R
 	// Passing option to avoid CSEQ apply
 	return s.ua.Client.TransactionRequest(ctx, req, func(c *Client, req *sip.Request) error {
 		if req.Via() == nil {
-			ClientRequestAddVia(c, req)
+			if err := ClientRequestAddVia(c, req); err != nil {
+				return err
+			}
 		}
 		// Makes sure Content-Length is present
 		if req.Body() == nil {
@@ -263,10 +265,10 @@ func (s *DialogServerSession) WriteResponse(res *sip.Response) error {
 
 	if res.Contact() == nil {
 		// Add our default contact header
-		res.AppendHeader(&s.ua.ContactHDR)
+		res.AppendHeader(s.ua.ContactHDR.Clone())
 	}
 
-	s.Dialog.InviteResponse = res
+	s.InviteResponse = res
 
 	// Do we have cancel in meantime
 	select {
@@ -302,7 +304,7 @@ func (s *DialogServerSession) WriteResponse(res *sip.Response) error {
 		return err
 	}
 
-	if id != s.Dialog.ID {
+	if id != s.ID {
 		return fmt.Errorf("ID do not match. Invite request has changed headers?")
 	}
 
@@ -346,14 +348,14 @@ func (s *DialogServerSession) WriteResponse(res *sip.Response) error {
 		}
 	}
 	if state != sip.DialogStateConfirmed {
-		return fmt.Errorf("No ACK received")
+		return fmt.Errorf("no ACK received")
 	}
 	return nil
 }
 
 func (s *DialogServerSession) Bye(ctx context.Context) error {
-	req := s.Dialog.InviteRequest
-	cont := s.Dialog.InviteRequest.Contact()
+	req := s.InviteRequest
+	cont := s.InviteRequest.Contact()
 	bye := sip.NewRequest(sip.BYE, cont.Address)
 	bye.SetTransport(req.Transport())
 
@@ -375,7 +377,7 @@ func (s *DialogServerSession) WriteBye(ctx context.Context, bye *sip.Request) er
 	// 	return nil
 	// }
 
-	res := s.Dialog.InviteResponse
+	res := s.InviteResponse
 
 	if !res.IsSuccess() {
 		return fmt.Errorf("can not send bye on NON success response")
@@ -410,7 +412,7 @@ func (s *DialogServerSession) WriteBye(ctx context.Context, bye *sip.Request) er
 	select {
 	case res := <-tx.Responses():
 		if res.StatusCode != 200 {
-			return ErrDialogResponse{res}
+			return &ErrDialogResponse{Res: res}
 		}
 		s.setState(sip.DialogStateEnded)
 		return nil
@@ -421,17 +423,17 @@ func (s *DialogServerSession) WriteBye(ctx context.Context, bye *sip.Request) er
 	}
 }
 
-func (dt *DialogServerSession) validateRequest(req *sip.Request) (err error) {
+func (s *DialogServerSession) validateRequest(req *sip.Request) (err error) {
 	// Make sure this is bye for this dialog
 
-	if req.CSeq().SeqNo < dt.InviteRequest.CSeq().SeqNo {
+	if req.CSeq().SeqNo < s.InviteRequest.CSeq().SeqNo {
 		return ErrDialogInvalidCseq
 	}
 	return nil
 }
 
 // DialogServerCache serves as quick way to start building dialog server
-// It is not optimized version and it is recomended that you build own dialog caching
+// It is not optimized version and it is recommended that you build own dialog caching
 type DialogServerCache struct {
 	dialogs sync.Map
 	ua      DialogUA

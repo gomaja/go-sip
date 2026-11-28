@@ -66,44 +66,44 @@ func (uri *Uri) StringWrite(buffer io.StringWriter) {
 		scheme = "sip"
 	}
 
-	buffer.WriteString(scheme)
-	buffer.WriteString(":")
+	_, _ = buffer.WriteString(scheme)
+	_, _ = buffer.WriteString(":")
 	if uri.raw != "" {
-		buffer.WriteString(uri.raw)
+		_, _ = buffer.WriteString(uri.raw)
 		return
 	}
 
 	if uri.HierarhicalSlashes {
-		buffer.WriteString("//")
+		_, _ = buffer.WriteString("//")
 	}
 
 	// Optional userinfo part.
 	if uri.User != "" {
-		buffer.WriteString(uri.User)
+		_, _ = buffer.WriteString(uri.User)
 		if uri.Password != "" {
-			buffer.WriteString(":")
-			buffer.WriteString(uri.Password)
+			_, _ = buffer.WriteString(":")
+			_, _ = buffer.WriteString(uri.Password)
 		}
-		buffer.WriteString("@")
+		_, _ = buffer.WriteString("@")
 	}
 
 	// Compulsory hostname.
-	buffer.WriteString(uriIP(uri.Host))
+	_, _ = buffer.WriteString(uriIP(uri.Host))
 
 	// Optional port number.
 	if uri.Port > 0 {
-		buffer.WriteString(":")
-		buffer.WriteString(strconv.Itoa(uri.Port))
+		_, _ = buffer.WriteString(":")
+		_, _ = buffer.WriteString(strconv.Itoa(uri.Port))
 	}
 
 	if (uri.UriParams != nil) && uri.UriParams.Length() > 0 {
-		buffer.WriteString(";")
-		buffer.WriteString(uri.UriParams.ToString(';'))
+		_, _ = buffer.WriteString(";")
+		_, _ = buffer.WriteString(uri.UriParams.ToString(';'))
 	}
 
 	if (uri.Headers != nil) && uri.Headers.Length() > 0 {
-		buffer.WriteString("?")
-		buffer.WriteString(uri.Headers.ToString('&'))
+		_, _ = buffer.WriteString("?")
+		_, _ = buffer.WriteString(uri.Headers.ToString('&'))
 	}
 }
 
@@ -114,7 +114,7 @@ func (uri *Uri) Raw() string {
 	return uri.raw
 }
 
-// Clone
+// Clone returns an independent copy of the URI.
 func (uri *Uri) Clone() *Uri {
 	c := *uri
 	if uri.UriParams != nil {

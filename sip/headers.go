@@ -65,28 +65,28 @@ func (hs *headers) StringWrite(buffer io.StringWriter) {
 	if hs.CompactHeaders {
 		for typeIdx, header := range hs.headerOrder {
 			if typeIdx > 0 {
-				buffer.WriteString("\r\n")
+				_, _ = buffer.WriteString("\r\n")
 			}
 
 			// https://www.cs.columbia.edu/sip/compact.html
 			name := header.Name()
-			buffer.WriteString(compactHeaderName(name))
-			buffer.WriteString(": ")
+			_, _ = buffer.WriteString(compactHeaderName(name))
+			_, _ = buffer.WriteString(": ")
 			header.valueStringWrite(buffer)
 		}
-		buffer.WriteString("\r\n")
+		_, _ = buffer.WriteString("\r\n")
 		return
 	}
 
 	for typeIdx, header := range hs.headerOrder {
 		if typeIdx > 0 {
-			buffer.WriteString("\r\n")
+			_, _ = buffer.WriteString("\r\n")
 		}
-		buffer.WriteString(header.Name())
-		buffer.WriteString(": ")
+		_, _ = buffer.WriteString(header.Name())
+		_, _ = buffer.WriteString(": ")
 		header.valueStringWrite(buffer)
 	}
-	buffer.WriteString("\r\n")
+	_, _ = buffer.WriteString("\r\n")
 }
 
 // setHeaderRef should be always called when new header is added
@@ -466,13 +466,13 @@ func (h *genericHeader) String() string {
 }
 
 func (h *genericHeader) StringWrite(buffer io.StringWriter) {
-	buffer.WriteString(h.Name())
-	buffer.WriteString(": ")
-	buffer.WriteString(h.Value())
+	_, _ = buffer.WriteString(h.Name())
+	_, _ = buffer.WriteString(": ")
+	_, _ = buffer.WriteString(h.Value())
 }
 
 func (h *genericHeader) valueStringWrite(buffer io.StringWriter) {
-	buffer.WriteString(h.Value())
+	_, _ = buffer.WriteString(h.Value())
 }
 
 func (h *genericHeader) Name() string {
@@ -511,8 +511,8 @@ func (h *ToHeader) String() string {
 }
 
 func (h *ToHeader) StringWrite(buffer io.StringWriter) {
-	buffer.WriteString(h.Name())
-	buffer.WriteString(": ")
+	_, _ = buffer.WriteString(h.Name())
+	_, _ = buffer.WriteString(": ")
 	h.valueStringWrite(buffer)
 }
 
@@ -526,19 +526,19 @@ func (h *ToHeader) Value() string {
 
 func (h *ToHeader) valueStringWrite(buffer io.StringWriter) {
 	if h.DisplayName != "" {
-		buffer.WriteString("\"")
-		buffer.WriteString(h.DisplayName)
-		buffer.WriteString("\" ")
+		_, _ = buffer.WriteString("\"")
+		_, _ = buffer.WriteString(h.DisplayName)
+		_, _ = buffer.WriteString("\" ")
 	}
 
 	// buffer.WriteString(fmt.Sprintf("<%s>", h.Address))
-	buffer.WriteString("<")
+	_, _ = buffer.WriteString("<")
 	h.Address.StringWrite(buffer)
 	// buffer.WriteString(h.Address.String())
-	buffer.WriteString(">")
+	_, _ = buffer.WriteString(">")
 
 	if h.Params != nil && h.Params.Length() > 0 {
-		buffer.WriteString(";")
+		_, _ = buffer.WriteString(";")
 		h.Params.ToStringWrite(';', buffer)
 		// buffer.WriteString(h.Params.ToString(';'))
 	}
@@ -589,8 +589,8 @@ func (h *FromHeader) String() string {
 }
 
 func (h *FromHeader) StringWrite(buffer io.StringWriter) {
-	buffer.WriteString(h.Name())
-	buffer.WriteString(": ")
+	_, _ = buffer.WriteString(h.Name())
+	_, _ = buffer.WriteString(": ")
 	h.valueStringWrite(buffer)
 }
 
@@ -604,17 +604,17 @@ func (h *FromHeader) Value() string {
 
 func (h *FromHeader) valueStringWrite(buffer io.StringWriter) {
 	if h.DisplayName != "" {
-		buffer.WriteString("\"")
-		buffer.WriteString(h.DisplayName)
-		buffer.WriteString("\" ")
+		_, _ = buffer.WriteString("\"")
+		_, _ = buffer.WriteString(h.DisplayName)
+		_, _ = buffer.WriteString("\" ")
 	}
 
-	buffer.WriteString("<")
+	_, _ = buffer.WriteString("<")
 	h.Address.StringWrite(buffer)
-	buffer.WriteString(">")
+	_, _ = buffer.WriteString(">")
 
 	if h.Params != nil && h.Params.Length() > 0 {
-		buffer.WriteString(";")
+		_, _ = buffer.WriteString(";")
 		// buffer.WriteString(h.Params.ToString(';'))
 		h.Params.ToStringWrite(';', buffer)
 	}
@@ -664,8 +664,8 @@ func (h *ContactHeader) String() string {
 }
 
 func (h *ContactHeader) StringWrite(buffer io.StringWriter) {
-	buffer.WriteString(h.Name())
-	buffer.WriteString(": ")
+	_, _ = buffer.WriteString(h.Name())
+	_, _ = buffer.WriteString(": ")
 	h.valueStringWrite(buffer)
 }
 
@@ -682,7 +682,7 @@ func (h *ContactHeader) valueStringWrite(buffer io.StringWriter) {
 	switch h.Address.Wildcard {
 	case true:
 		// Treat the Wildcard URI separately as it must not be contained in < > angle brackets.
-		buffer.WriteString("*")
+		_, _ = buffer.WriteString("*")
 		return
 	default:
 
@@ -690,17 +690,17 @@ func (h *ContactHeader) valueStringWrite(buffer io.StringWriter) {
 
 	// Contact header can be without <>
 	if h.DisplayName != "" {
-		buffer.WriteString("\"")
-		buffer.WriteString(h.DisplayName)
-		buffer.WriteString("\" ")
+		_, _ = buffer.WriteString("\"")
+		_, _ = buffer.WriteString(h.DisplayName)
+		_, _ = buffer.WriteString("\" ")
 	}
 
-	buffer.WriteString("<")
+	_, _ = buffer.WriteString("<")
 	h.Address.StringWrite(buffer)
-	buffer.WriteString(">")
+	_, _ = buffer.WriteString(">")
 
 	if (h.Params != nil) && (h.Params.Length() > 0) {
-		buffer.WriteString(";")
+		_, _ = buffer.WriteString(";")
 		h.Params.ToStringWrite(';', buffer)
 	}
 }
@@ -738,13 +738,13 @@ func (h *CallIDHeader) String() string {
 }
 
 func (h *CallIDHeader) StringWrite(buffer io.StringWriter) {
-	buffer.WriteString(h.Name())
-	buffer.WriteString(": ")
-	buffer.WriteString(h.Value())
+	_, _ = buffer.WriteString(h.Name())
+	_, _ = buffer.WriteString(": ")
+	_, _ = buffer.WriteString(h.Value())
 }
 
 func (h *CallIDHeader) valueStringWrite(buffer io.StringWriter) {
-	buffer.WriteString(h.Value())
+	_, _ = buffer.WriteString(h.Value())
 }
 
 func (h *CallIDHeader) Name() string { return "Call-ID" }
@@ -752,10 +752,15 @@ func (h *CallIDHeader) Name() string { return "Call-ID" }
 func (h *CallIDHeader) Value() string { return string(*h) }
 
 func (h *CallIDHeader) headerClone() Header {
-	return h
+	if h == nil {
+		var zero *CallIDHeader
+		return zero
+	}
+	clone := *h
+	return &clone
 }
 
-// CSeq is CSeq header
+// CSeqHeader represents the CSeq header.
 type CSeqHeader struct {
 	SeqNo      uint32
 	MethodName RequestMethod
@@ -768,8 +773,8 @@ func (h *CSeqHeader) String() string {
 }
 
 func (h *CSeqHeader) StringWrite(buffer io.StringWriter) {
-	buffer.WriteString(h.Name())
-	buffer.WriteString(": ")
+	_, _ = buffer.WriteString(h.Name())
+	_, _ = buffer.WriteString(": ")
 	h.valueStringWrite(buffer)
 }
 
@@ -780,9 +785,9 @@ func (h *CSeqHeader) Value() string {
 }
 
 func (h *CSeqHeader) valueStringWrite(buffer io.StringWriter) {
-	buffer.WriteString(strconv.Itoa(int(h.SeqNo)))
-	buffer.WriteString(" ")
-	buffer.WriteString(string(h.MethodName))
+	_, _ = buffer.WriteString(strconv.Itoa(int(h.SeqNo)))
+	_, _ = buffer.WriteString(" ")
+	_, _ = buffer.WriteString(string(h.MethodName))
 }
 
 func (h *CSeqHeader) headerClone() Header {
@@ -807,20 +812,27 @@ func (h *MaxForwardsHeader) String() string {
 }
 
 func (h *MaxForwardsHeader) StringWrite(buffer io.StringWriter) {
-	buffer.WriteString(h.Name())
-	buffer.WriteString(": ")
-	buffer.WriteString(h.Value())
+	_, _ = buffer.WriteString(h.Name())
+	_, _ = buffer.WriteString(": ")
+	_, _ = buffer.WriteString(h.Value())
 }
 
 func (h *MaxForwardsHeader) valueStringWrite(buffer io.StringWriter) {
-	buffer.WriteString(h.Value())
+	_, _ = buffer.WriteString(h.Value())
 }
 
 func (h *MaxForwardsHeader) Name() string { return "Max-Forwards" }
 
 func (h *MaxForwardsHeader) Value() string { return strconv.Itoa(int(*h)) }
 
-func (h *MaxForwardsHeader) headerClone() Header { return h }
+func (h *MaxForwardsHeader) headerClone() Header {
+	if h == nil {
+		var zero *MaxForwardsHeader
+		return zero
+	}
+	clone := *h
+	return &clone
+}
 
 func (h *MaxForwardsHeader) Dec() {
 	if *h > 0 {
@@ -840,20 +852,27 @@ func (h *ExpiresHeader) String() string {
 }
 
 func (h *ExpiresHeader) StringWrite(buffer io.StringWriter) {
-	buffer.WriteString(h.Name())
-	buffer.WriteString(": ")
-	buffer.WriteString(h.Value())
+	_, _ = buffer.WriteString(h.Name())
+	_, _ = buffer.WriteString(": ")
+	_, _ = buffer.WriteString(h.Value())
 }
 
 func (h *ExpiresHeader) valueStringWrite(buffer io.StringWriter) {
-	buffer.WriteString(h.Value())
+	_, _ = buffer.WriteString(h.Value())
 }
 
 func (h *ExpiresHeader) Name() string { return "Expires" }
 
 func (h ExpiresHeader) Value() string { return strconv.Itoa(int(h)) }
 
-func (h *ExpiresHeader) headerClone() Header { return h }
+func (h *ExpiresHeader) headerClone() Header {
+	if h == nil {
+		var zero *ExpiresHeader
+		return zero
+	}
+	clone := *h
+	return &clone
+}
 
 // ContentLengthHeader is Content-Length header representation
 type ContentLengthHeader uint32
@@ -865,20 +884,27 @@ func (h ContentLengthHeader) String() string {
 }
 
 func (h ContentLengthHeader) StringWrite(buffer io.StringWriter) {
-	buffer.WriteString(h.Name())
-	buffer.WriteString(": ")
-	buffer.WriteString(h.Value())
+	_, _ = buffer.WriteString(h.Name())
+	_, _ = buffer.WriteString(": ")
+	_, _ = buffer.WriteString(h.Value())
 }
 
 func (h *ContentLengthHeader) valueStringWrite(buffer io.StringWriter) {
-	buffer.WriteString(h.Value())
+	_, _ = buffer.WriteString(h.Value())
 }
 
 func (h *ContentLengthHeader) Name() string { return "Content-Length" }
 
 func (h ContentLengthHeader) Value() string { return strconv.Itoa(int(h)) }
 
-func (h *ContentLengthHeader) headerClone() Header { return h }
+func (h *ContentLengthHeader) headerClone() Header {
+	if h == nil {
+		var zero *ContentLengthHeader
+		return zero
+	}
+	clone := *h
+	return &clone
+}
 
 // ViaHeader is Via header representation.
 type ViaHeader struct {
@@ -892,11 +918,11 @@ type ViaHeader struct {
 	Params          HeaderParams
 }
 
-func (hop *ViaHeader) SentBy() string {
+func (h *ViaHeader) SentBy() string {
 	var buf strings.Builder
-	buf.WriteString(hop.Host)
-	if hop.Port > 0 {
-		buf.WriteString(fmt.Sprintf(":%d", hop.Port))
+	buf.WriteString(h.Host)
+	if h.Port > 0 {
+		fmt.Fprintf(&buf, ":%d", h.Port)
 	}
 
 	return buf.String()
@@ -909,9 +935,9 @@ func (h *ViaHeader) String() string {
 }
 
 func (h *ViaHeader) StringWrite(buffer io.StringWriter) {
-	buffer.WriteString(h.Name())
-	buffer.WriteString(": ")
-	buffer.WriteString(h.Value())
+	_, _ = buffer.WriteString(h.Name())
+	_, _ = buffer.WriteString(": ")
+	_, _ = buffer.WriteString(h.Value())
 }
 
 func (h *ViaHeader) Name() string { return "Via" }
@@ -923,21 +949,21 @@ func (h *ViaHeader) Value() string {
 }
 
 func (h *ViaHeader) valueStringWrite(buffer io.StringWriter) {
-	buffer.WriteString(h.ProtocolName)
-	buffer.WriteString("/")
-	buffer.WriteString(h.ProtocolVersion)
-	buffer.WriteString("/")
-	buffer.WriteString(h.Transport)
-	buffer.WriteString(" ")
-	buffer.WriteString(uriIP(h.Host))
+	_, _ = buffer.WriteString(h.ProtocolName)
+	_, _ = buffer.WriteString("/")
+	_, _ = buffer.WriteString(h.ProtocolVersion)
+	_, _ = buffer.WriteString("/")
+	_, _ = buffer.WriteString(h.Transport)
+	_, _ = buffer.WriteString(" ")
+	_, _ = buffer.WriteString(uriIP(h.Host))
 
 	if h.Port > 0 {
-		buffer.WriteString(":")
-		buffer.WriteString(strconv.Itoa(h.Port))
+		_, _ = buffer.WriteString(":")
+		_, _ = buffer.WriteString(strconv.Itoa(h.Port))
 	}
 
 	if h.Params != nil && h.Params.Length() > 0 {
-		buffer.WriteString(";")
+		_, _ = buffer.WriteString(";")
 		h.Params.ToStringWrite(';', buffer)
 	}
 }
@@ -974,20 +1000,27 @@ func (h *ContentTypeHeader) String() string {
 }
 
 func (h *ContentTypeHeader) StringWrite(buffer io.StringWriter) {
-	buffer.WriteString(h.Name())
-	buffer.WriteString(": ")
-	buffer.WriteString(h.Value())
+	_, _ = buffer.WriteString(h.Name())
+	_, _ = buffer.WriteString(": ")
+	_, _ = buffer.WriteString(h.Value())
 }
 
 func (h *ContentTypeHeader) valueStringWrite(buffer io.StringWriter) {
-	buffer.WriteString(h.Value())
+	_, _ = buffer.WriteString(h.Value())
 }
 
 func (h *ContentTypeHeader) Name() string { return "Content-Type" }
 
 func (h *ContentTypeHeader) Value() string { return string(*h) }
 
-func (h *ContentTypeHeader) headerClone() Header { return h }
+func (h *ContentTypeHeader) headerClone() Header {
+	if h == nil {
+		var zero *ContentTypeHeader
+		return zero
+	}
+	clone := *h
+	return &clone
+}
 
 // RouteHeader  is Route header representation.
 type RouteHeader struct {
@@ -1003,9 +1036,9 @@ func (h *RouteHeader) Value() string {
 }
 
 func (h *RouteHeader) valueStringWrite(buffer io.StringWriter) {
-	buffer.WriteString("<")
+	_, _ = buffer.WriteString("<")
 	h.Address.StringWrite(buffer)
-	buffer.WriteString(">")
+	_, _ = buffer.WriteString(">")
 }
 
 func (h *RouteHeader) String() string {
@@ -1015,8 +1048,8 @@ func (h *RouteHeader) String() string {
 }
 
 func (h *RouteHeader) StringWrite(buffer io.StringWriter) {
-	buffer.WriteString(h.Name())
-	buffer.WriteString(": ")
+	_, _ = buffer.WriteString(h.Name())
+	_, _ = buffer.WriteString(": ")
 	h.valueStringWrite(buffer)
 }
 
@@ -1045,9 +1078,9 @@ func (h *RecordRouteHeader) Value() string {
 }
 
 func (h *RecordRouteHeader) valueStringWrite(buffer io.StringWriter) {
-	buffer.WriteString("<")
+	_, _ = buffer.WriteString("<")
 	h.Address.StringWrite(buffer)
-	buffer.WriteString(">")
+	_, _ = buffer.WriteString(">")
 }
 
 func (h *RecordRouteHeader) String() string {
@@ -1057,8 +1090,8 @@ func (h *RecordRouteHeader) String() string {
 }
 
 func (h *RecordRouteHeader) StringWrite(buffer io.StringWriter) {
-	buffer.WriteString(h.Name())
-	buffer.WriteString(": ")
+	_, _ = buffer.WriteString(h.Name())
+	_, _ = buffer.WriteString(": ")
 	h.valueStringWrite(buffer)
 }
 
@@ -1087,9 +1120,9 @@ func (h *ReferToHeader) Value() string {
 }
 
 func (h *ReferToHeader) valueStringWrite(buffer io.StringWriter) {
-	buffer.WriteString("<")
+	_, _ = buffer.WriteString("<")
 	h.Address.StringWrite(buffer)
-	buffer.WriteString(">")
+	_, _ = buffer.WriteString(">")
 }
 
 func (h *ReferToHeader) String() string {
@@ -1099,8 +1132,8 @@ func (h *ReferToHeader) String() string {
 }
 
 func (h *ReferToHeader) StringWrite(buffer io.StringWriter) {
-	buffer.WriteString(h.Name())
-	buffer.WriteString(": ")
+	_, _ = buffer.WriteString(h.Name())
+	_, _ = buffer.WriteString(": ")
 	h.valueStringWrite(buffer)
 }
 
@@ -1132,17 +1165,17 @@ func (h *ReferredByHeader) Value() string {
 
 func (h *ReferredByHeader) valueStringWrite(buffer io.StringWriter) {
 	if h.DisplayName != "" {
-		buffer.WriteString("\"")
-		buffer.WriteString(h.DisplayName)
-		buffer.WriteString("\" ")
+		_, _ = buffer.WriteString("\"")
+		_, _ = buffer.WriteString(h.DisplayName)
+		_, _ = buffer.WriteString("\" ")
 	}
 
-	buffer.WriteString("<")
+	_, _ = buffer.WriteString("<")
 	h.Address.StringWrite(buffer)
-	buffer.WriteString(">")
+	_, _ = buffer.WriteString(">")
 
 	if h.Params != nil && h.Params.Length() > 0 {
-		buffer.WriteString(";")
+		_, _ = buffer.WriteString(";")
 		h.Params.ToStringWrite(';', buffer)
 	}
 }
@@ -1154,8 +1187,8 @@ func (h *ReferredByHeader) String() string {
 }
 
 func (h *ReferredByHeader) StringWrite(buffer io.StringWriter) {
-	buffer.WriteString(h.Name())
-	buffer.WriteString(": ")
+	_, _ = buffer.WriteString(h.Name())
+	_, _ = buffer.WriteString(": ")
 	h.valueStringWrite(buffer)
 }
 
@@ -1174,7 +1207,7 @@ func (h *ReferredByHeader) Clone() *ReferredByHeader {
 	return newTarget
 }
 
-// Copy all headers of one type from one message to another.
+// CopyHeaders copies all headers of one type from one message to another.
 // Appending to any headers that were already there.
 func CopyHeaders(name string, from, to Message) {
 	for _, h := range from.GetHeaders(name) {

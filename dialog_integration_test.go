@@ -2,7 +2,9 @@ package gosip
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net"
 	"os"
 	"sync"
 	"testing"
@@ -21,7 +23,7 @@ func TestIntegrationDialog(t *testing.T) {
 	}
 
 	ua, _ := NewUA()
-	defer ua.Close()
+	defer testClose(t, ua)
 	srv, _ := NewServer(ua)
 	cli, _ := NewClient(ua)
 
@@ -29,7 +31,7 @@ func TestIntegrationDialog(t *testing.T) {
 	defer cancel()
 
 	uasContact := sip.ContactHeader{
-		Address: sip.Uri{User: "test", Host: "127.0.0.200", Port: 5099},
+		Address: sip.Uri{User: "test", Host: "127.0.0.1", Port: 5099},
 	}
 
 	dialogSrv := NewDialogServerCache(cli, uasContact)
@@ -76,17 +78,18 @@ func TestIntegrationDialog(t *testing.T) {
 		}
 
 		time.Sleep(1 * time.Second)
-		ctx, _ := context.WithTimeout(context.Background(), 5*time.Second)
-		dlg.Bye(ctx)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		require.NoError(t, dlg.Bye(ctx))
 
-		// ctx, _ := context.WithTimeout(ctx, 3*time.Second)
+		// ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 		// for state := range dlg.StateRead() {
 		// 	if state == sip.DialogStateEnded {
 		// 		return
 		// 	}
 
 		// 	time.Sleep(1 * time.Second)
-		// 	ctx, _ := context.WithTimeout(context.Background(), 5*time.Second)
+		// 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		// 	dlg.Bye(ctx)
 		// 	return
 		// }
@@ -94,22 +97,22 @@ func TestIntegrationDialog(t *testing.T) {
 
 	srv.OnAck(func(req *sip.Request, tx sip.ServerTransaction) {
 		if req.Recipient.Addr() != uasContact.Address.Addr() {
-			tx.Respond(sip.NewResponseFromRequest(req, sip.StatusBadRequest, "Not valid SIP uri", nil))
+			require.NoError(t, tx.Respond(sip.NewResponseFromRequest(req, sip.StatusBadRequest, "Not valid SIP uri", nil)))
 			return
 		}
 		if err := dialogSrv.ReadAck(req, tx); err != nil {
-			tx.Respond(sip.NewResponseFromRequest(req, sip.StatusBadRequest, err.Error(), nil))
+			require.NoError(t, tx.Respond(sip.NewResponseFromRequest(req, sip.StatusBadRequest, err.Error(), nil)))
 		}
 	})
 
 	srv.OnBye(func(req *sip.Request, tx sip.ServerTransaction) {
 		if req.Recipient.Addr() != uasContact.Address.Addr() {
-			tx.Respond(sip.NewResponseFromRequest(req, sip.StatusBadRequest, "Not valid SIP uri", nil))
+			require.NoError(t, tx.Respond(sip.NewResponseFromRequest(req, sip.StatusBadRequest, "Not valid SIP uri", nil)))
 			return
 		}
 
 		if err := dialogSrv.ReadBye(req, tx); err != nil {
-			tx.Respond(sip.NewResponseFromRequest(req, sip.StatusBadRequest, err.Error(), nil))
+			require.NoError(t, tx.Respond(sip.NewResponseFromRequest(req, sip.StatusBadRequest, err.Error(), nil)))
 		}
 	})
 
@@ -117,15 +120,15 @@ func TestIntegrationDialog(t *testing.T) {
 		t.Log("UAS server: ", r.StartLine())
 	})
 
-	startTestServer(ctx, srv, uasContact.Address.HostPort())
+	startTestServer(t, ctx, srv, uasContact.Address.HostPort())
 
 	// Client
 	{
 		ua, _ := NewUA()
-		defer ua.Close()
+		defer testClose(t, ua)
 
 		srv, _ := NewServer(ua)
-		cli, _ := NewClient(ua, WithClientConnectionAddr("127.0.0.200:0"))
+		cli, _ := NewClient(ua, WithClientConnectionAddr("127.0.0.1:0"))
 
 		// Use for now empheral contact based on client connection
 		contactHDR := sip.ContactHeader{}
@@ -145,7 +148,7 @@ func TestIntegrationDialog(t *testing.T) {
 			t.Log("UAC: INVITE")
 			sess, err := dialogCli.Invite(context.TODO(), uasContact.Address, nil)
 			require.NoError(t, err)
-			defer sess.Close()
+			defer testClose(t, sess)
 
 			err = sess.WaitAnswer(ctx, AnswerOptions{
 				Username: auth.Username,
@@ -167,7 +170,7 @@ func TestIntegrationDialog(t *testing.T) {
 			t.Log("UAC: INVITE")
 			sess, err := dialogCli.Invite(context.TODO(), uasContact.Address, nil)
 			require.NoError(t, err)
-			defer sess.Close()
+			defer testClose(t, sess)
 
 			err = sess.WaitAnswer(ctx, AnswerOptions{
 				Username: auth.Username,
@@ -200,7 +203,7 @@ func TestIntegrationDialogBrokenUAC(t *testing.T) {
 	}
 
 	ua, _ := NewUA()
-	defer ua.Close()
+	defer testClose(t, ua)
 	srv, _ := NewServer(ua)
 	cli, _ := NewClient(ua)
 
@@ -208,7 +211,7 @@ func TestIntegrationDialogBrokenUAC(t *testing.T) {
 	defer cancel()
 
 	uasContact := sip.ContactHeader{
-		Address: sip.Uri{User: "test", Host: "127.0.0.201", Port: 5099},
+		Address: sip.Uri{User: "test", Host: "127.0.0.1", Port: 5099},
 	}
 
 	dialogSrv := NewDialogServerCache(cli, uasContact)
@@ -237,25 +240,25 @@ func TestIntegrationDialogBrokenUAC(t *testing.T) {
 	})
 
 	srv.OnAck(func(req *sip.Request, tx sip.ServerTransaction) {
-		dialogSrv.ReadAck(req, tx)
+		assert.NoError(t, dialogSrv.ReadAck(req, tx))
 	})
 
 	srv.serveRequest(func(r *sip.Request) {
 		t.Log("UAS server: ", r.StartLine())
 	})
 
-	startTestServer(ctx, srv, uasContact.Address.HostPort())
+	startTestServer(t, ctx, srv, uasContact.Address.HostPort())
 
 	// Client
 	{
 		ua, _ := NewUA()
-		defer ua.Close()
+		defer testClose(t, ua)
 
 		srv, _ := NewServer(ua)
 		cli, _ := NewClient(ua)
 
 		contactHDR := sip.ContactHeader{
-			Address: sip.Uri{User: "test", Host: "127.0.0.201", Port: 5088},
+			Address: sip.Uri{User: "test", Host: "127.0.0.1", Port: 5088},
 		}
 		dialogCli := NewDialogClientCache(cli, contactHDR)
 
@@ -268,17 +271,17 @@ func TestIntegrationDialogBrokenUAC(t *testing.T) {
 			t.Log("UAC server: ", r.StartLine())
 		})
 
-		startTestServer(ctx, srv, contactHDR.Address.HostPort())
+		startTestServer(t, ctx, srv, contactHDR.Address.HostPort())
 
 		t.Run("UAS BYE Error", func(t *testing.T) {
 			srv.OnBye(func(req *sip.Request, tx sip.ServerTransaction) {
-				tx.Respond(sip.NewResponseFromRequest(req, sip.StatusInternalServerError, "", nil))
+				require.NoError(t, tx.Respond(sip.NewResponseFromRequest(req, sip.StatusInternalServerError, "", nil)))
 			})
 			// INVITE
 			t.Log("UAC: INVITE ", uasContact.Address.String())
 			sess, err := dialogCli.Invite(context.TODO(), uasContact.Address, nil)
 			require.NoError(t, err)
-			defer sess.Close()
+			defer testClose(t, sess)
 
 			err = sess.WaitAnswer(ctx, AnswerOptions{})
 			require.NoError(t, err)
@@ -300,7 +303,7 @@ func TestIntegrationDialogBrokenUAC(t *testing.T) {
 			t.Log("UAC: INVITE ", uasContact.Address.String())
 			sess, err := dialogCli.Invite(context.TODO(), uasContact.Address, nil)
 			require.NoError(t, err)
-			defer sess.Close()
+			defer testClose(t, sess)
 
 			err = sess.WaitAnswer(ctx, AnswerOptions{})
 			require.NoError(t, err)
@@ -309,11 +312,12 @@ func TestIntegrationDialogBrokenUAC(t *testing.T) {
 			// ACK
 			t.Log("UAC: ACK")
 			sess.InviteResponse.Contact().Address.Host = "nodestination.dst"
-			ctx, _ := context.WithTimeout(context.Background(), 1*time.Millisecond)
+			ctx, cancel := context.WithTimeout(context.Background(), 1*time.Millisecond)
+			defer cancel()
 			err = sess.Ack(ctx)
 			require.Error(t, err)
 
-			sess.Close()
+			require.NoError(t, sess.Close())
 			require.Empty(t, dialogCli.dialogsLen())
 		})
 
@@ -328,7 +332,7 @@ func TestIntegrationDialogCancel(t *testing.T) {
 	}
 
 	ua, _ := NewUA()
-	defer ua.Close()
+	defer testClose(t, ua)
 	srv, _ := NewServer(ua)
 	cli, _ := NewClient(ua)
 	// sip.SetTimers(10*time.Millisecond, 10*time.Millisecond, 10*time.Millisecond)
@@ -337,7 +341,7 @@ func TestIntegrationDialogCancel(t *testing.T) {
 	defer cancel()
 
 	uasContact := sip.ContactHeader{
-		Address: sip.Uri{User: "test", Host: "127.0.0.200", Port: 5099},
+		Address: sip.Uri{User: "test", Host: "127.0.0.1", Port: 5099},
 	}
 
 	dialogSrv := NewDialogServerCache(cli, uasContact)
@@ -365,18 +369,18 @@ func TestIntegrationDialogCancel(t *testing.T) {
 		fmt.Println("UAS server: ", r.StartLine())
 	})
 
-	startTestServer(ctx, srv, uasContact.Address.HostPort())
+	startTestServer(t, ctx, srv, uasContact.Address.HostPort())
 
 	// Client
 	{
 		ua, _ := NewUA()
-		defer ua.Close()
+		defer testClose(t, ua)
 
 		srv, _ := NewServer(ua)
 		cli, _ := NewClient(ua)
 
 		contactHDR := sip.ContactHeader{
-			Address: sip.Uri{User: "test", Host: "127.0.0.200", Port: 5088},
+			Address: sip.Uri{User: "test", Host: "127.0.0.1", Port: 5088},
 		}
 		dialogCli := NewDialogClientCache(cli, contactHDR)
 
@@ -384,16 +388,17 @@ func TestIntegrationDialogCancel(t *testing.T) {
 			t.Log("UAC server: ", r.StartLine())
 		})
 
-		startTestServer(ctx, srv, contactHDR.Address.HostPort())
+		startTestServer(t, ctx, srv, contactHDR.Address.HostPort())
 
 		// INVITE
 		t.Log("UAC: INVITE")
 		sess, err := dialogCli.Invite(context.TODO(), uasContact.Address, nil)
 		require.NoError(t, err)
-		defer sess.Close()
+		defer testClose(t, sess)
 
 		// Cancel a call
 		ctx, cancel := context.WithCancel(sess.Context())
+		defer cancel()
 		err = sess.WaitAnswer(ctx, AnswerOptions{OnResponse: func(res *sip.Response) error {
 			if res.StatusCode == sip.StatusRinging {
 				cancel()
@@ -407,14 +412,22 @@ func TestIntegrationDialogCancel(t *testing.T) {
 	wg.Wait()
 }
 
-func startTestServer(ctx context.Context, srv *Server, hostPort string) {
+func startTestServer(t testing.TB, ctx context.Context, srv *Server, hostPort string) {
+	t.Helper()
 	srvReady := make(chan struct{})
-	go srv.ListenAndServe(
-		context.WithValue(ctx, ListenReadyCtxKey, ListenReadyCtxValue(srvReady)),
-		"udp",
-		hostPort,
-	)
-	// Wait server to be ready
-	<-srvReady
-	time.Sleep(500 * time.Millisecond) // just to avoid race with listeners on UDP
+	serveErr := make(chan error, 1)
+	go func() {
+		err := srv.ListenAndServe(WithListenReady(ctx, srvReady), "udp", hostPort)
+		if err != nil && !errors.Is(err, net.ErrClosed) {
+			t.Errorf("serve UDP: %v", err)
+		}
+		serveErr <- err
+	}()
+	select {
+	case <-srvReady:
+	case err := <-serveErr:
+		t.Fatalf("server stopped before ready: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("server did not become ready")
+	}
 }

@@ -1,9 +1,9 @@
 package fakes
 
 import (
+	"errors"
 	"io"
 	"net"
-	"sync"
 	"testing"
 )
 
@@ -14,15 +14,7 @@ type TCPConn struct {
 
 	Reader io.Reader
 	Writer io.Writer
-
-	mu sync.Mutex
 }
-
-// func (c *TCPConn) ExpectAddr(addr net.TCPAddr) {
-// 	c.mu.Lock()
-// 	c.RAddr = addr
-// 	c.mu.Unlock()
-// }
 
 func (c *TCPConn) LocalAddr() net.Addr {
 	return &c.LAddr
@@ -32,18 +24,14 @@ func (c *TCPConn) RemoteAddr() net.Addr {
 	return &c.RAddr
 }
 
-// This is connection implementation
+// Read delegates to the configured reader.
 func (c *TCPConn) Read(p []byte) (n int, err error) {
-	// c.mu.Lock()
-	// defer c.mu.Unlock()
 	n, err = c.Reader.Read(p)
 	return n, err
 }
 
-// This is connection implementation
+// Write delegates to the configured writer.
 func (c *TCPConn) Write(p []byte) (n int, err error) {
-	// c.mu.Lock()
-	// defer c.mu.Unlock()
 	return c.Writer.Write(p)
 }
 
@@ -56,7 +44,7 @@ func (c *TCPConn) TestReadConn(t testing.TB) []byte {
 	// var buffer [65355]byte
 	n, err := c.Read(buffer)
 	if err != nil {
-		if err != io.EOF {
+		if !errors.Is(err, io.EOF) {
 			t.Fatal(err)
 		}
 	}

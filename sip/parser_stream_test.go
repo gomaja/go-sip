@@ -1,6 +1,7 @@
 package sip
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"math/rand/v2"
@@ -649,7 +650,7 @@ func BenchmarkParserStream(b *testing.B) {
 		}
 	})
 
-	b.Run("Paralel", func(b *testing.B) {
+	b.Run("Parallel", func(b *testing.B) {
 		b.RunParallel(func(p *testing.PB) {
 			i := 0
 			pstream := parser.NewSIPStream()
@@ -704,7 +705,7 @@ func TestParserStreamMessageSizeLimitStreamedHeaders(t *testing.T) {
 		err = parser.ParseSIPStream(data, func(msg Message) {
 			t.Error("no message may be delivered from an oversized stream")
 		})
-		if err != ErrParseSipPartial {
+		if !errors.Is(err, ErrParseSipPartial) {
 			break
 		}
 	}
@@ -736,7 +737,7 @@ func TestParserStreamMessageSizeLimitUnterminatedLine(t *testing.T) {
 		err = parser.ParseSIPStream(chunk, func(msg Message) {
 			t.Error("no message may be delivered from an oversized stream")
 		})
-		if err != ErrParseSipPartial {
+		if !errors.Is(err, ErrParseSipPartial) {
 			break
 		}
 	}

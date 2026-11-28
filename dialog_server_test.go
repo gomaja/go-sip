@@ -17,7 +17,7 @@ import (
 
 func TestDialogServerByeRequest(t *testing.T) {
 	ua, _ := NewUA()
-	defer ua.Close()
+	defer testClose(t, ua)
 	cli, _ := NewClient(ua)
 
 	uasContact := sip.ContactHeader{
@@ -41,7 +41,8 @@ func TestDialogServerByeRequest(t *testing.T) {
 	ctxCanceled, cancel := context.WithCancel(context.Background())
 	cancel()
 	// No execution
-	dialog.TransactionRequest(ctxCanceled, bye)
+	_, err = dialog.TransactionRequest(ctxCanceled, bye)
+	require.Error(t, err)
 	require.Equal(t, invite.CallID(), bye.CallID())
 
 	routes := bye.GetHeaders("Route")
@@ -54,7 +55,7 @@ func TestDialogServerTransactionCanceled(t *testing.T) {
 	// sip.Timer_H = 0
 
 	ua, _ := NewUA()
-	defer ua.Close()
+	defer testClose(t, ua)
 	cli, _ := NewClient(ua)
 
 	uasContact := sip.ContactHeader{
@@ -82,7 +83,7 @@ func TestDialogServerTransactionCanceled(t *testing.T) {
 			},
 		}
 		tx := sip.NewServerTx("test", invite, conn, slog.Default())
-		tx.Init()
+		require.NoError(t, tx.Init())
 		d, err := dialogSrv.ReadInvite(invite, tx)
 		require.NoError(t, err)
 
@@ -103,7 +104,7 @@ func TestDialogServerTransactionCanceled(t *testing.T) {
 			},
 		}
 		tx := sip.NewServerTx("test", invite, conn, slog.Default())
-		tx.Init()
+		require.NoError(t, tx.Init())
 		err := tx.Receive(newCancelRequest(invite))
 		require.NoError(t, err)
 		_, err = dialogSrv.ReadInvite(invite, tx)
@@ -116,7 +117,7 @@ func TestDialogServerRequestsWithinDialog(t *testing.T) {
 	// https://datatracker.ietf.org/doc/html/rfc3261#section-12.2.2
 
 	ua, _ := NewUA()
-	defer ua.Close()
+	defer testClose(t, ua)
 	cli, _ := NewClient(ua)
 
 	uasContact := sip.ContactHeader{
@@ -138,16 +139,16 @@ func TestDialogServerRequestsWithinDialog(t *testing.T) {
 			},
 		}
 		tx := sip.NewServerTx("test", invite, conn, slog.Default())
-		tx.Init()
+		require.NoError(t, tx.Init())
 
 		dialog, err := dialogSrv.ReadInvite(invite, tx)
 		require.NoError(t, err)
-		defer dialog.Close()
+		defer testClose(t, dialog)
 
 		byeWrongCseq := newByeRequestUAC(invite, sip.NewResponseFromRequest(invite, 200, "OK", nil), nil)
 		byeWrongCseq.CSeq().SeqNo--
 		tx = sip.NewServerTx("test", byeWrongCseq, conn, slog.Default())
-		tx.Init()
+		require.NoError(t, tx.Init())
 		err = dialog.ReadBye(byeWrongCseq, tx)
 		require.ErrorIs(t, err, ErrDialogInvalidCseq)
 	})
@@ -163,11 +164,11 @@ func TestDialogServerRequestsWithinDialog(t *testing.T) {
 			},
 		}
 		tx := sip.NewServerTx("test", invite, conn, slog.Default())
-		tx.Init()
+		require.NoError(t, tx.Init())
 
 		dialog, err := dialogSrv.ReadInvite(invite, tx)
 		require.NoError(t, err)
-		defer dialog.Close()
+		defer testClose(t, dialog)
 
 		reinvite := sip.NewRequest(sip.INVITE, invite.From().Address)
 		_, err = dialog.TransactionRequest(context.TODO(), reinvite)
@@ -175,7 +176,7 @@ func TestDialogServerRequestsWithinDialog(t *testing.T) {
 
 		bye := newByeRequestUAC(invite, sip.NewResponseFromRequest(invite, 200, "OK", nil), nil)
 		tx = sip.NewServerTx("test-bye", bye, conn, slog.Default())
-		tx.Init()
+		require.NoError(t, tx.Init())
 		err = dialog.ReadBye(bye, tx)
 		require.NoError(t, err)
 	})
@@ -184,7 +185,7 @@ func TestDialogServerRequestsWithinDialog(t *testing.T) {
 func TestDialogServer2xxRetransmission(t *testing.T) {
 	// sip.T1 = 1
 	ua, _ := NewUA()
-	defer ua.Close()
+	defer testClose(t, ua)
 	cli, _ := NewClient(ua)
 
 	uasContact := sip.ContactHeader{
@@ -207,7 +208,7 @@ func TestDialogServer2xxRetransmission(t *testing.T) {
 	go func() {
 		// Delay ACK receiving
 		time.Sleep(2 * sip.T1)
-		d.ReadAck(ackReceive, tx)
+		assert.NoError(t, d.ReadAck(ackReceive, tx))
 	}()
 	// Respond 200
 	// This will block until ACK

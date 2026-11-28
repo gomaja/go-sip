@@ -119,16 +119,16 @@ func (hp HeaderParams) ToString(sep byte) string {
 	var buffer strings.Builder
 	for _, kv := range hp {
 		buffer.WriteByte(sep)
-		buffer.WriteString(kv.K)
+		_, _ = buffer.WriteString(kv.K)
 		// This could be removed
 		if strings.ContainsAny(kv.V, abnf) {
-			buffer.WriteString("=\"")
-			buffer.WriteString(kv.V)
+			_, _ = buffer.WriteString("=\"")
+			_, _ = buffer.WriteString(kv.V)
 			buffer.WriteByte('"')
 		} else if kv.V != "" {
 			// Params can be without value like ;lr;
 			buffer.WriteByte('=')
-			buffer.WriteString(kv.V)
+			_, _ = buffer.WriteString(kv.V)
 		}
 	}
 
@@ -137,7 +137,7 @@ func (hp HeaderParams) ToString(sep byte) string {
 
 // ToStringWrite is same as ToString but it stores to defined buffer instead returning string
 func (hp HeaderParams) ToStringWrite(sep byte, buffer io.StringWriter) {
-	if hp == nil || len(hp) == 0 {
+	if len(hp) == 0 {
 		return
 	}
 
@@ -145,22 +145,22 @@ func (hp HeaderParams) ToStringWrite(sep byte, buffer io.StringWriter) {
 	i := 0
 	for _, kv := range hp {
 		if i > 0 {
-			buffer.WriteString(sepstr)
+			_, _ = buffer.WriteString(sepstr)
 		}
 		i++
 
-		buffer.WriteString(kv.K)
+		_, _ = buffer.WriteString(kv.K)
 		if kv.V == "" {
 			continue
 		}
 		// This could be removed
 		if strings.ContainsAny(kv.V, abnf) {
-			buffer.WriteString("=\"")
-			buffer.WriteString(kv.V)
-			buffer.WriteString("\"")
+			_, _ = buffer.WriteString("=\"")
+			_, _ = buffer.WriteString(kv.V)
+			_, _ = buffer.WriteString("\"")
 		} else {
-			buffer.WriteString("=")
-			buffer.WriteString(kv.V)
+			_, _ = buffer.WriteString("=")
+			_, _ = buffer.WriteString(kv.V)
 		}
 	}
 }

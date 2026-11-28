@@ -1,6 +1,7 @@
 package fakes
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -33,7 +34,7 @@ func (c *UDPConn) RemoteAddr() net.Addr {
 	return &c.RAddr
 }
 
-// This is connection implementation
+// ReadFrom delegates to the configured reader.
 func (c *UDPConn) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
 	c.mu.Lock()
 	addr = &net.UDPAddr{
@@ -46,7 +47,7 @@ func (c *UDPConn) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
 	return n, addr, err
 }
 
-// This is connection implementation
+// WriteTo delegates to the configured writer.
 func (c *UDPConn) WriteTo(p []byte, addr net.Addr) (n int, err error) {
 	a := addr.String()
 	w, exists := c.Writers[a]
@@ -62,7 +63,7 @@ func (c *UDPConn) TestReadConn(t testing.TB) []byte {
 	// var buffer [65355]byte
 	n, _, err := c.ReadFrom(buffer)
 	if err != nil {
-		if err != io.EOF {
+		if !errors.Is(err, io.EOF) {
 			t.Fatal(err)
 		}
 	}

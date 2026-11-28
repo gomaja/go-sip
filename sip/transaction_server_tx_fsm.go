@@ -215,6 +215,12 @@ func (tx *ServerTx) actRespondAccept() fsmInput {
 	}
 
 	tx.mu.Lock()
+	// Teardown may race a response already inside its FSM action.
+	if tx.closed {
+		tx.mu.Unlock()
+		return FsmInputNone
+	}
+	// RFC 6026 §7.1.
 	tx.timer_l = time.AfterFunc(Timer_L, func() {
 		tx.spinFsm(server_input_timer_l)
 	})
@@ -253,12 +259,6 @@ func (tx *ServerTx) actTransErr() fsmInput {
 	return server_input_delete
 }
 
-// Inform user of timeout fsmError
-func (tx *ServerTx) actTimeout() fsmInput {
-	tx.log.Debug("Timed out. Transaction will terminate", "fsmError", tx.fsmErr, "tx", tx.Key())
-	return server_input_delete
-}
-
 // Just delete the transaction.
 func (tx *ServerTx) actDelete() fsmInput {
 	if tx.fsmErr == nil {
@@ -281,7 +281,7 @@ func (tx *ServerTx) actConfirm() fsmInput {
 		tx.timer_h = nil
 	}
 
-	// If transport is reliable this will be 0 and fire imediately
+	// If transport is reliable this will be 0 and fire immediately
 	tx.timer_i = time.AfterFunc(tx.timer_i_time, func() {
 		tx.spinFsm(server_input_timer_i)
 	})

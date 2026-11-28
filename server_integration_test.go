@@ -2,10 +2,15 @@ package gosip
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
-	_ "embed"
+	"crypto/x509/pkix"
+	"encoding/pem"
 	"errors"
+	"math/big"
 	"net"
 	"os"
 	"strconv"
@@ -19,64 +24,67 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// This will generate TLS certificates needed for test below
-// openssl is required
-//go:generate bash -c "cd testdata && ./generate_certs_rsa.sh"
+func newTestTLSConfigs(t testing.TB) (serverTLS, clientTLS *tls.Config) {
+	t.Helper()
 
-var (
-	//go:embed testdata/certs/server.crt
-	rootCA []byte
-
-	//go:embed testdata/certs/server.crt
-	serverCRT []byte
-
-	//go:embed testdata/certs/server.key
-	serverKEY []byte
-
-	//go:embed testdata/certs/client.crt
-	clientCRT []byte
-
-	//go:embed testdata/certs/client.key
-	clientKEY []byte
-)
-
-func testServerTlsConfig(t testing.TB) *tls.Config {
-	require.NotEmpty(t, serverCRT)
-	require.NotEmpty(t, serverKEY)
-
-	cert, err := tls.X509KeyPair(serverCRT, serverKEY)
+	now := time.Now()
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	require.NoError(t, err)
-	cfg := &tls.Config{
-		Certificates: []tls.Certificate{cert},
+
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "go-sip-test-ca"},
+		NotBefore:             now.Add(-time.Hour),
+		NotAfter:              now.Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	require.NoError(t, err)
+	caCert, err := x509.ParseCertificate(caDER)
+	require.NoError(t, err)
+
+	makeLeaf := func(serial int64, cn string, extUsage x509.ExtKeyUsage) tls.Certificate {
+		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		require.NoError(t, err)
+		tmpl := &x509.Certificate{
+			SerialNumber: big.NewInt(serial),
+			Subject:      pkix.Name{CommonName: cn},
+			NotBefore:    now.Add(-time.Hour),
+			NotAfter:     now.Add(24 * time.Hour),
+			KeyUsage:     x509.KeyUsageDigitalSignature,
+			ExtKeyUsage:  []x509.ExtKeyUsage{extUsage},
+			DNSNames:     []string{"localhost"},
+			IPAddresses:  []net.IP{net.ParseIP("127.0.0.1"), net.ParseIP("::1")},
+		}
+		der, err := x509.CreateCertificate(rand.Reader, tmpl, caCert, &key.PublicKey, caKey)
+		require.NoError(t, err)
+		keyDER, err := x509.MarshalECPrivateKey(key)
+		require.NoError(t, err)
+		certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+		keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+		tlsCert, err := tls.X509KeyPair(certPEM, keyPEM)
+		require.NoError(t, err)
+		return tlsCert
 	}
 
-	return cfg
-}
-
-func testClientTlsConfig(t testing.TB) *tls.Config {
-	require.NotEmpty(t, clientCRT)
-	require.NotEmpty(t, clientKEY)
-	require.NotEmpty(t, rootCA)
-
-	cert, err := tls.X509KeyPair(clientCRT, clientKEY)
-	require.NoError(t, err)
+	serverCert := makeLeaf(2, "localhost", x509.ExtKeyUsageServerAuth)
+	clientCert := makeLeaf(3, "go-sip-test-client", x509.ExtKeyUsageClientAuth)
 
 	roots := x509.NewCertPool()
+	roots.AddCert(caCert)
 
-	ok := roots.AppendCertsFromPEM(rootCA)
-	if !ok {
-		panic("failed to parse root certificate")
+	serverTLS = &tls.Config{
+		MinVersion:   tls.VersionTLS12,
+		Certificates: []tls.Certificate{serverCert},
 	}
-
-	tlsConf := &tls.Config{
-		Certificates: []tls.Certificate{cert},
+	clientTLS = &tls.Config{
+		MinVersion:   tls.VersionTLS12,
+		Certificates: []tls.Certificate{clientCert},
 		RootCAs:      roots,
-		// InsecureSkipVerify: false,
-		// InsecureSkipVerify: true,
-		// MinVersion:         tls.VersionTLS12,
 	}
-
-	return tlsConf
+	return serverTLS, clientTLS
 }
 
 func TestIntegrationClientServer(t *testing.T) {
@@ -85,19 +93,18 @@ func TestIntegrationClientServer(t *testing.T) {
 		return
 	}
 
-	serverTLS := testServerTlsConfig(t)
-	clientTLS := testClientTlsConfig(t)
+	serverTLS, clientTLS := newTestTLSConfigs(t)
 
 	testCases := []struct {
 		transport  string
 		serverAddr string
 		encrypted  bool
 	}{
-		{transport: "udp", serverAddr: "127.1.1.100:16060"},
-		{transport: "tcp", serverAddr: "127.1.1.100:16060"},
-		{transport: "ws", serverAddr: "127.1.1.100:16061"},
-		{transport: "tls", serverAddr: "127.1.1.100:16062", encrypted: true},
-		{transport: "wss", serverAddr: "127.1.1.100:16063", encrypted: true},
+		{transport: "udp", serverAddr: "127.0.0.1:0"},
+		{transport: "tcp", serverAddr: "127.0.0.1:0"},
+		{transport: "ws", serverAddr: "127.0.0.1:0"},
+		{transport: "tls", serverAddr: "127.0.0.1:0", encrypted: true},
+		{transport: "wss", serverAddr: "127.0.0.1:0", encrypted: true},
 	}
 
 	ctx, shutdown := context.WithCancel(context.Background())
@@ -107,10 +114,11 @@ func TestIntegrationClientServer(t *testing.T) {
 		wg.Wait()
 	})
 
-	for _, tc := range testCases {
+	for i := range testCases {
+		tc := &testCases[i]
 		ua, _ := NewUA()
 		t.Cleanup(func() {
-			ua.Close()
+			testClose(t, ua)
 		})
 		srv, err := NewServer(ua)
 		require.NoError(t, err)
@@ -125,36 +133,45 @@ func TestIntegrationClientServer(t *testing.T) {
 		})
 
 		// Trick to make sure we are listening
-		serverReady := make(chan struct{})
-		ctx = context.WithValue(ctx, ListenReadyCtxKey, ListenReadyCtxValue(serverReady))
+		serverReady := make(chan string, 1)
+		serveDone := make(chan error, 1)
+		listenCtx := WithListenReadyFunc(ctx, func(_, addr string) { serverReady <- addr })
 
 		wg.Add(1)
 		go func(srv *Server, transport string, serverAddr string, encrypted bool) {
 			defer wg.Done()
 
 			if encrypted {
-				err := srv.ListenAndServeTLS(ctx, transport, serverAddr, serverTLS)
+				err := srv.ListenAndServeTLS(listenCtx, transport, serverAddr, serverTLS)
 				if err != nil && !errors.Is(err, net.ErrClosed) {
 					t.Error("ListenAndServe error: ", err)
 				}
+				serveDone <- err
 				return
 			}
 
-			err := srv.ListenAndServe(ctx, transport, serverAddr)
+			err := srv.ListenAndServe(listenCtx, transport, serverAddr)
 			if err != nil && !errors.Is(err, net.ErrClosed) {
 				t.Error("ListenAndServe error: ", err)
 			}
+			serveDone <- err
 		}(srv, tc.transport, tc.serverAddr, tc.encrypted)
-		<-serverReady
+		select {
+		case tc.serverAddr = <-serverReady:
+		case err := <-serveDone:
+			t.Fatalf("server stopped before ready: %v", err)
+		case <-time.After(5 * time.Second):
+			t.Fatal("server did not become ready")
+		}
 		t.Log("Server ready")
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.transport, func(t *testing.T) {
-			// Doing gracefull shutdown
+			// Doing graceful shutdown
 
 			// Build UAC
-			ua, _ := NewUA(WithUserAgenTLSConfig(clientTLS))
+			ua, _ := NewUA(WithTLSConfig(clientTLS))
 			client, err := NewClient(ua)
 			require.NoError(t, err)
 
@@ -183,7 +200,7 @@ func TestIntegrationServerResponse(t *testing.T) {
 	// Per rfc 18.2.2 server should
 	// use Headers for unreliable requests while connection addr for reliable
 	ua, _ := NewUA()
-	defer ua.Close()
+	defer testClose(t, ua)
 	srv, _ := NewServer(ua)
 
 	serverResDestination := atomic.Pointer[string]{}
@@ -191,28 +208,28 @@ func TestIntegrationServerResponse(t *testing.T) {
 		res := sip.NewResponseFromRequest(req, 200, "", nil)
 		dst := res.Destination()
 		serverResDestination.Store(&dst)
-		tx.Respond(res)
+		require.NoError(t, tx.Respond(res))
 	})
 
 	ludp, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 15151})
 	require.NoError(t, err)
-	defer ludp.Close()
-	go srv.ServeUDP(ludp)
+	defer testClose(t, ludp)
+	go testServe(t, func() error { return srv.ServeUDP(ludp) })
 
 	ltcp, err := net.ListenTCP("tcp", &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 15151})
 	require.NoError(t, err)
-	defer ltcp.Close()
-	go srv.ServeTCP(ltcp)
+	defer testClose(t, ltcp)
+	go testServe(t, func() error { return srv.ServeTCP(ltcp) })
 
 	t.Run("UDP", func(t *testing.T) {
 		ua, _ := NewUA()
-		defer ua.Close()
+		defer testClose(t, ua)
 		cli, _ := NewClient(ua, WithClientAddr("127.0.0.1:15152"))
 		// Make cli to listen on this port
 		l, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 15152})
 		require.NoError(t, err)
-		defer l.Close()
-		go ua.TransportLayer().ServeUDP(l)
+		defer testClose(t, l)
+		go testServe(t, func() error { return ua.TransportLayer().ServeUDP(l) })
 
 		req := sip.NewRequest(sip.OPTIONS, sip.Uri{Scheme: "sip", User: "test", Host: "127.0.0.1", Port: 15151})
 		res, err := cli.Do(context.TODO(), req)
@@ -225,7 +242,7 @@ func TestIntegrationServerResponse(t *testing.T) {
 
 	t.Run("TCP", func(t *testing.T) {
 		ua, _ := NewUA()
-		defer ua.Close()
+		defer testClose(t, ua)
 		cli, _ := NewClient(ua, WithClientAddr("127.0.0.1:9999"), WithClientConnectionAddr("127.0.0.1:15000"))
 
 		// TCP should always receive response over same connection and ignoring Via
@@ -244,19 +261,18 @@ func BenchmarkIntegrationClientServer(t *testing.B) {
 		return
 	}
 
-	serverTLS := testServerTlsConfig(t)
-	clientTLS := testClientTlsConfig(t)
+	serverTLS, clientTLS := newTestTLSConfigs(t)
 
 	testCases := []struct {
 		transport  string
 		serverAddr string
 		encrypted  bool
 	}{
-		{transport: "udp", serverAddr: "127.1.1.100:15060"},
-		{transport: "tcp", serverAddr: "127.1.1.100:15060"},
-		{transport: "ws", serverAddr: "127.1.1.100:15061"},
-		{transport: "tls", serverAddr: "127.1.1.100:15062", encrypted: true},
-		{transport: "wss", serverAddr: "127.1.1.100:15063", encrypted: true},
+		{transport: "udp", serverAddr: "127.0.0.1:0"},
+		{transport: "tcp", serverAddr: "127.0.0.1:0"},
+		{transport: "ws", serverAddr: "127.0.0.1:0"},
+		{transport: "tls", serverAddr: "127.0.0.1:0", encrypted: true},
+		{transport: "wss", serverAddr: "127.0.0.1:0", encrypted: true},
 	}
 
 	ctx, shutdown := context.WithCancel(context.Background())
@@ -266,7 +282,8 @@ func BenchmarkIntegrationClientServer(t *testing.B) {
 		wg.Wait()
 	})
 
-	for _, tc := range testCases {
+	for i := range testCases {
+		tc := &testCases[i]
 		ua, _ := NewUA()
 		srv, err := NewServer(ua)
 		require.NoError(t, err)
@@ -280,27 +297,36 @@ func BenchmarkIntegrationClientServer(t *testing.B) {
 		})
 
 		// Trick to make sure we are listening
-		serverReady := make(chan struct{})
-		ctx = context.WithValue(ctx, ListenReadyCtxKey, ListenReadyCtxValue(serverReady))
+		serverReady := make(chan string, 1)
+		serveDone := make(chan error, 1)
+		listenCtx := WithListenReadyFunc(ctx, func(_, addr string) { serverReady <- addr })
 
 		wg.Add(1)
 		go func(srv *Server, transport string, serverAddr string, encrypted bool) {
 			defer wg.Done()
 
 			if encrypted {
-				err := srv.ListenAndServeTLS(ctx, transport, serverAddr, serverTLS)
+				err := srv.ListenAndServeTLS(listenCtx, transport, serverAddr, serverTLS)
 				if err != nil && !errors.Is(err, net.ErrClosed) {
 					t.Error("ListenAndServe error: ", err)
 				}
+				serveDone <- err
 				return
 			}
 
-			err := srv.ListenAndServe(ctx, transport, serverAddr)
+			err := srv.ListenAndServe(listenCtx, transport, serverAddr)
 			if err != nil && !errors.Is(err, net.ErrClosed) {
 				t.Error("ListenAndServe error: ", err)
 			}
+			serveDone <- err
 		}(srv, tc.transport, tc.serverAddr, tc.encrypted)
-		<-serverReady
+		select {
+		case tc.serverAddr = <-serverReady:
+		case err := <-serveDone:
+			t.Fatalf("server stopped before ready: %v", err)
+		case <-time.After(5 * time.Second):
+			t.Fatal("server did not become ready")
+		}
 		t.Log("Server ready")
 	}
 
@@ -337,7 +363,7 @@ func BenchmarkIntegrationClientServer(t *testing.B) {
 
 			t.RunParallel(func(p *testing.PB) {
 				// Build UAC
-				ua, _ := NewUA(WithUserAgenTLSConfig(clientTLS))
+				ua, _ := NewUA(WithTLSConfig(clientTLS))
 				client, err := NewClient(ua)
 				require.NoError(t, err)
 
@@ -361,7 +387,7 @@ func BenchmarkIntegrationClientServer(t *testing.B) {
 
 			t.ReportMetric(float64(t.N)/t.Elapsed().Seconds(), "req/s")
 
-			// ua, _ := NewUA(WithUserAgenTLSConfig(clientTLS))
+			// ua, _ := NewUA(WithTLSConfig(clientTLS))
 			// 		client, err := NewClient(ua)
 			// 		require.NoError(t, err)
 

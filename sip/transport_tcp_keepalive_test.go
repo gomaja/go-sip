@@ -2,6 +2,7 @@ package sip
 
 import (
 	"bytes"
+	"errors"
 	"net"
 	"testing"
 	"time"
@@ -45,7 +46,11 @@ func readConnectionOverPipe(t *testing.T, want int, writes ...[]byte) []string {
 	tcp.init(NewParser())
 
 	serverConn, clientConn := net.Pipe()
-	defer clientConn.Close()
+	defer func() {
+		if err := clientConn.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			t.Error(err)
+		}
+	}()
 
 	got := make(chan Message, 8)
 	go tcp.readConnection(&TCPConnection{Conn: serverConn, refcount: 1},

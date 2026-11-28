@@ -16,9 +16,6 @@ type Response struct {
 
 	Reason     string // e.g. "200 OK"
 	StatusCode int    // e.g. 200
-
-	// raddr is resolved address from request
-	raddr Addr
 }
 
 // NewResponse creates base structure of response.
@@ -53,21 +50,21 @@ func (res *Response) Short() string {
 	)
 }
 
-// StartLine returns Response Status Line - RFC 2361 7.2.
+// StartLine returns Response Status Line - RFC 3261 7.2.
 func (res *Response) StartLine() string {
 	var buffer strings.Builder
-	// Every SIP response starts with a Status Line - RFC 2361 7.2.
+	// Every SIP response starts with a Status Line - RFC 3261 7.2.
 	res.StartLineWrite(&buffer)
 	return buffer.String()
 }
 
 func (res *Response) StartLineWrite(buffer io.StringWriter) {
 	statusCode := strconv.Itoa(int(res.StatusCode))
-	buffer.WriteString(res.SipVersion)
-	buffer.WriteString(" ")
-	buffer.WriteString(statusCode)
-	buffer.WriteString(" ")
-	buffer.WriteString(res.Reason)
+	_, _ = buffer.WriteString(res.SipVersion)
+	_, _ = buffer.WriteString(" ")
+	_, _ = buffer.WriteString(statusCode)
+	_, _ = buffer.WriteString(" ")
+	_, _ = buffer.WriteString(res.Reason)
 }
 
 func (res *Response) String() string {
@@ -78,15 +75,15 @@ func (res *Response) String() string {
 
 func (res *Response) StringWrite(buffer io.StringWriter) {
 	res.StartLineWrite(buffer)
-	buffer.WriteString("\r\n")
+	_, _ = buffer.WriteString("\r\n")
 	// Write the headers.
 	res.headers.StringWrite(buffer)
 	// Empty line
-	buffer.WriteString("\r\n")
+	_, _ = buffer.WriteString("\r\n")
 	// message body
 	if res.body != nil {
 		// buffer.WriteString("\r\n")
-		buffer.WriteString(string(res.body))
+		_, _ = buffer.WriteString(string(res.body))
 		return
 	}
 	// buffer.WriteString("\r\n")
@@ -192,7 +189,7 @@ func (res *Response) Destination() string {
 	return fmt.Sprintf("%v:%v", host, port)
 }
 
-// RFC 3261 - 8.2.6
+// NewResponseFromRequest constructs a response according to RFC 3261 §8.2.6.
 func NewResponseFromRequest(
 	req *Request,
 	statusCode int,
@@ -270,9 +267,9 @@ func NewResponseFromRequest(
 	return res
 }
 
-// TODO we may want to have resolved IP destination as seperate variable like request
-func (r *Response) remoteAddress() Addr {
-	dst := r.dest
+// TODO we may want to have resolved IP destination as separate variable like request
+func (res *Response) remoteAddress() Addr {
+	dst := res.dest
 	host, port, _ := ParseAddr(dst)
 	return Addr{
 		IP:       net.ParseIP(host),

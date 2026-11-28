@@ -123,7 +123,7 @@ func (p *ConnectionPool) Add(a string, c Connection) {
 	p.mu.Unlock()
 }
 
-// Getting connection pool increases reference
+// Get returns a connection and increases its reference count.
 // Make sure you TryClose after finish
 func (p *ConnectionPool) Get(a string) (c Connection) {
 	// p.RLock()

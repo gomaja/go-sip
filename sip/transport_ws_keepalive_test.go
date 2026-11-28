@@ -1,6 +1,7 @@
 package sip
 
 import (
+	"errors"
 	"net"
 	"testing"
 	"time"
@@ -14,8 +15,16 @@ func TestTransportLayerWSCRLFKeepAlive(t *testing.T) {
 	tran.init(NewParser())
 
 	server, client := net.Pipe()
-	defer server.Close()
-	defer client.Close()
+	defer func() {
+		if err := server.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			t.Error(err)
+		}
+	}()
+	defer func() {
+		if err := client.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			t.Error(err)
+		}
+	}()
 	require.NoError(t, client.SetDeadline(time.Now().Add(2*time.Second)))
 
 	go tran.initConnection(server, server.RemoteAddr().String(), false, func(Message) {})

@@ -42,7 +42,7 @@ func TestClientTransactionInviteFSM(t *testing.T) {
 	require.NoError(t, compareFunctions(tx.currentFsmState(), tx.inviteStateProcceeding))
 
 	// ACCEPTING STATE RFC 6026 or not allowing 2xx to kill transaction because it
-	// in case of proxy more 2xx still may need to be retransmitted as part of transaction and avoid dying imediately
+	// in case of proxy more 2xx still may need to be retransmitted as part of transaction and avoid dying immediately
 	// make timer M small
 
 	res200 := NewResponseFromRequest(req, StatusOK, "OK", nil)

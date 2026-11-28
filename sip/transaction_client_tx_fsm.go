@@ -211,11 +211,6 @@ func (tx *ClientTx) actInviteResend() fsmInput {
 	return FsmInputNone
 }
 
-func (tx *ClientTx) actInviteCanceled() fsmInput {
-	// nothing to do here for now
-	return FsmInputNone
-}
-
 func (tx *ClientTx) actResend() fsmInput {
 	// tx.Log().Debug("actResend")
 
@@ -355,7 +350,7 @@ func (tx *ClientTx) actAckResend() fsmInput {
 	// Detect ACK loop.
 	// Case ACK sent and response is received
 	if tx.fsmAck != nil {
-		// ACK was sent. Now delay to prevent infinite loop as temporarly fix
+		// ACK was sent. Now delay to prevent infinite loop as temporary fix
 		// This is not clear per RFC, but client could generate a lot requests in this case
 		tx.log.Error("ACK loop retransimission. Resending after T2", "tx", tx.Key())
 		select {
@@ -395,12 +390,6 @@ func (tx *ClientTx) actPassupRetransmission() fsmInput {
 	return FsmInputNone
 }
 
-func (tx *ClientTx) actPassupDelete() fsmInput {
-	tx.fsmPassUp()
-	tx.stopTimerA()
-	return client_input_delete
-}
-
 func (tx *ClientTx) actPassupAccept() fsmInput {
 	tx.fsmPassUp()
 
@@ -414,6 +403,12 @@ func (tx *ClientTx) actPassupAccept() fsmInput {
 		tx.timer_b = nil
 	}
 
+	// Teardown may race a response already inside its FSM action.
+	if tx.closed {
+		tx.mu.Unlock()
+		return FsmInputNone
+	}
+	// RFC 6026 §7.2.
 	tx.timer_m = time.AfterFunc(Timer_M, func() {
 		tx.spinFsm(client_input_timer_m)
 	})

@@ -15,6 +15,8 @@ type UserAgent struct {
 	parser      *sip.Parser
 	txOptions   []sip.TransactionLayerOption
 	tpOptions   []sip.TransportLayerOption
+	tracer      sip.SIPTracer
+	tracerSet   bool
 	tp          *sip.TransportLayer
 	tx          *sip.TransactionLayer
 }
@@ -46,8 +48,8 @@ func WithUserAgentDNSResolver(r *net.Resolver) UserAgentOption {
 	}
 }
 
-// WithUserAgenTLSConfig allows customizing default tls config.
-func WithUserAgenTLSConfig(c *tls.Config) UserAgentOption {
+// WithTLSConfig allows customizing default tls config.
+func WithTLSConfig(c *tls.Config) UserAgentOption {
 	return func(s *UserAgent) error {
 		s.tlsConfig = c
 		return nil
@@ -80,6 +82,16 @@ func WithUserAgentTransportLayerOptions(o ...sip.TransportLayerOption) UserAgent
 	}
 }
 
+// WithUserAgentTracer sets a tracer scoped to this user agent's transport layer.
+// It takes precedence over a tracer passed through transport-layer options.
+func WithUserAgentTracer(tracer sip.SIPTracer) UserAgentOption {
+	return func(ua *UserAgent) error {
+		ua.tracer = tracer
+		ua.tracerSet = true
+		return nil
+	}
+}
+
 // NewUA creates User Agent
 // User Agent will create transport and transaction layer
 // Check options for customizing user agent
@@ -95,6 +107,10 @@ func NewUA(options ...UserAgentOption) (*UserAgent, error) {
 		if err := o(ua); err != nil {
 			return nil, err
 		}
+	}
+
+	if ua.tracerSet {
+		ua.tpOptions = append(ua.tpOptions, sip.WithTransportLayerTracer(ua.tracer))
 	}
 
 	ua.tp = sip.NewTransportLayer(ua.dnsResolver, ua.parser, ua.tlsConfig, ua.tpOptions...)

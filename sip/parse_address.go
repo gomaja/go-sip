@@ -19,7 +19,7 @@ type addressFSM func(dispName *nameAddress, s string) (addressFSM, string, error
 // See RFC 3261 section 20.10 for details on parsing an address.
 func ParseAddressValue(addressText string, uri *Uri, headerParams *HeaderParams) (displayName string, err error) {
 	if len(addressText) == 0 {
-		return "", errors.New("Empty Address")
+		return "", errors.New("empty Address")
 	}
 
 	// adds alloc but easier to maintain
@@ -116,7 +116,7 @@ func addressStateDisplayNameQuoted(a *nameAddress, s string) (addressFSM, string
 
 func addressStateUriBracket(a *nameAddress, s string) (addressFSM, string, error) {
 	if len(s) == 0 {
-		return nil, s, errors.New("No URI present")
+		return nil, s, errors.New("no URI present")
 	}
 
 	for i, c := range s {
@@ -130,7 +130,7 @@ func addressStateUriBracket(a *nameAddress, s string) (addressFSM, string, error
 
 func addressStateUri(a *nameAddress, s string) (addressFSM, string, error) {
 	if len(s) == 0 {
-		return nil, s, errors.New("No URI present")
+		return nil, s, errors.New("no URI present")
 	}
 
 	for i, c := range s {

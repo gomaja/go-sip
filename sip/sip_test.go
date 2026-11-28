@@ -7,7 +7,7 @@ import (
 )
 
 func TestMain(m *testing.M) {
-	SIPDebug = os.Getenv("SIP_DEBUG") == "true"
+	SIPDebug.Store(os.Getenv("SIP_DEBUG") == "true")
 	TransactionFSMDebug = os.Getenv("TRANSACTION_DEBUG") == "true"
 
 	var lvl slog.Level

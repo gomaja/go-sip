@@ -6,7 +6,7 @@ var (
 	defLogger *slog.Logger
 )
 
-// SetDefaultLogger sets default logger that will be used withing sip package
+// SetDefaultLogger sets default logger that will be used within sip package
 // Must be called before any usage of library
 func SetDefaultLogger(l *slog.Logger) {
 	defLogger = l

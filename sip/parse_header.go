@@ -2,13 +2,15 @@ package sip
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
+	"maps"
 	"strconv"
 	"strings"
 )
 
 // Here we have collection of headers parsing.
-// Some of headers parsing are moved to different files for better maintance
+// Some of headers parsing are moved to different files for better maintenance
 
 // A HeaderParser is any function that turns raw header data into one or more Header objects.
 type HeaderParser func(headerName []byte, headerData string) (Header, error)
@@ -32,7 +34,7 @@ func (e errComaDetected) Error() string {
 // k	Supported	RFC 3261	"know"
 // l	Content-Length	RFC 3261
 // m	Contact	RFC 3261	"moved"
-// o	Event	-event-	"occurance"
+// o	Event	-event-	"occurrence"
 // r	Refer-To	-refer-
 // s	Subject	RFC 3261
 // t	To	RFC 3261
@@ -64,7 +66,7 @@ var headersParsers = HeadersParser{
 // DefaultHeadersParser returns minimal version header parser.
 // It can be extended or overwritten.
 func DefaultHeadersParser() map[string]HeaderParser {
-	return headersParsers
+	return maps.Clone(headersParsers)
 }
 
 // ParseHeader parses a SIP header from the line and appends it to out.
@@ -100,7 +102,8 @@ func (headersParser HeadersParser) ParseHeader(out []Header, line []byte) ([]Hea
 			return out, nil
 		}
 
-		commaErr, ok := err.(errComaDetected)
+		var commaErr errComaDetected
+		ok := errors.As(err, &commaErr)
 		if !ok {
 			return out, err
 		}

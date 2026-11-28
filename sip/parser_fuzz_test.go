@@ -23,6 +23,6 @@ func FuzzParseSipMessage(f *testing.F) {
 	parser := NewParser()
 
 	f.Fuzz(func(t *testing.T, orig string) {
-		parser.ParseSIP([]byte(orig))
+		_, _ = parser.ParseSIP([]byte(orig))
 	})
 }

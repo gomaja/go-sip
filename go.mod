@@ -1,6 +1,6 @@
 module github.com/gomaja/go-sip
 
-go 1.23.0
+go 1.27.0
 
 require (
 	github.com/gobwas/ws v1.3.2

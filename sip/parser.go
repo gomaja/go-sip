@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"strconv"
 	"strings"
 )
@@ -54,7 +55,7 @@ type Parser struct {
 // ParserOption are addition option for NewParser. Check WithParser...
 type ParserOption func(p *Parser)
 
-// Create a new Parser.
+// NewParser creates a SIP message parser.
 func NewParser(options ...ParserOption) *Parser {
 	p := &Parser{
 		headersParsers:   DefaultHeadersParser(),
@@ -75,7 +76,7 @@ func NewParser(options ...ParserOption) *Parser {
 // Check DefaultHeadersParser as starting point
 func WithHeadersParsers(m map[string]HeaderParser) ParserOption {
 	return func(p *Parser) {
-		p.headersParsers = m
+		p.headersParsers = maps.Clone(m)
 	}
 }
 
@@ -121,7 +122,7 @@ func (p *Parser) parseStartLine(data []byte, stream bool) (Message, int, error) 
 
 	startLine, n, err := nextLine(data)
 	if err != nil {
-		if err == io.EOF && skipped {
+		if errors.Is(err, io.EOF) && skipped {
 			return nil, total, io.ErrUnexpectedEOF
 		}
 		return nil, total, err
@@ -140,7 +141,7 @@ var errParseNoMoreHeaders = errors.New("no more headers")
 func (p *Parser) parseNextHeader(out []Header, data []byte) ([]Header, int, error) {
 	line, n, err := nextLine(data)
 	if err != nil {
-		if err == io.EOF {
+		if errors.Is(err, io.EOF) {
 			return out, 0, io.ErrUnexpectedEOF
 		}
 
@@ -176,7 +177,7 @@ func foldHeaderLine(line []byte, n int, data []byte) ([]byte, int, error) {
 	for total < len(data) && isHeaderContinuation(data[total]) {
 		cont, contN, err := nextLine(data[total:])
 		if err != nil {
-			if err == io.EOF {
+			if errors.Is(err, io.EOF) {
 				return nil, 0, io.ErrUnexpectedEOF
 			}
 			return nil, 0, err
@@ -238,7 +239,7 @@ func (p *Parser) parseHeadersOnly(msg Message, data []byte) (*ContentLengthHeade
 			}
 			msg.AppendHeader(h)
 		}
-		if err == errParseNoMoreHeaders {
+		if errors.Is(err, errParseNoMoreHeaders) {
 			return contentLength, total, nil
 		}
 		if err != nil {
@@ -297,7 +298,7 @@ func (p *Parser) Parse(data []byte, stream bool) (Message, int, error) {
 // ParseSIP converts data to sip message. Buffer must contain full sip message
 func (p *Parser) ParseSIP(data []byte) (msg Message, err error) {
 	msg, _, err = p.Parse(data, false)
-	if err == io.ErrUnexpectedEOF {
+	if errors.Is(err, io.ErrUnexpectedEOF) {
 		err = ErrParseEOF
 	}
 	return msg, err

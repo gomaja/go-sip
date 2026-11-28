@@ -69,7 +69,7 @@ func uriStateSlashes(uri *Uri, s string) (uriFSM, string, error) {
 }
 
 func uriStateUser(uri *Uri, s string) (uriFSM, string, error) {
-	var userend int = 0
+	var userend = 0
 	for i, c := range s {
 		if c == '[' {
 			// IPV6
