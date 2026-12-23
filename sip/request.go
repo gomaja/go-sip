@@ -14,7 +14,13 @@ import (
 
 // Request RFC 3261 - 7.1.
 type Request struct {
-	localTag *requestLocalTag
+	localTag     *requestLocalTag
+	nextHop      *Uri
+	route        *resolvedRoute
+	routeConn    Connection
+	attempts     *failoverTransaction
+	keepRoute    bool
+	viaSelection viaTransportSelection
 	MessageData
 	Method    RequestMethod
 	Recipient Uri
@@ -31,8 +37,27 @@ type Request struct {
 	// TransportDiscovery permits DNS transport discovery when a client generated
 	// the provisional Via transport. Explicit SetTransport and URI parameters win.
 	TransportDiscovery bool
-	// raddr is address set after resolving Via
+	// raddr is the wire address for datagrams and response routing.
 	raddr Addr
+}
+
+// RFC 3261 §18.1.1 requires the wire Via to identify the selected transport.
+// Keep the input for the next RFC 3263 §4.1 lookup unless the caller edits
+// or replaces that Via. A temporary MTU fallback can override even an explicit Via.
+type viaTransportSelection struct {
+	header             *ViaHeader
+	original, selected string
+}
+
+func (req *Request) selectViaTransport(via *ViaHeader, network string) {
+	if via.Transport == network {
+		return
+	}
+	s := &req.viaSelection
+	if s.header != via || s.selected != via.Transport {
+		s.header, s.original = via, via.Transport
+	}
+	s.selected, via.Transport = network, network
 }
 
 // NewRequest creates base for building sip Request
@@ -121,6 +146,9 @@ func (req *Request) IsCancel() bool {
 }
 
 func (req *Request) Transport() string {
+	if route := req.selectedRoute(); route != nil {
+		return route.network
+	}
 	if tp := req.MessageData.Transport(); tp != "" {
 		return tp
 	}
@@ -132,18 +160,14 @@ func (req *Request) Transport() string {
 		tp = DefaultProtocol
 	}
 
-	uri := req.Recipient
-	if hdr := req.Route(); hdr != nil {
-		uri = hdr.Address
-	}
-
+	uri := req.NextHop()
 	if uri.UriParams != nil {
 		if val, ok := uri.UriParams.Get("transport"); ok && val != "" {
 			tp = strings.ToUpper(val)
 		}
 	}
 
-	if uri.IsEncrypted() {
+	if uri.IsEncrypted() || req.Recipient.IsEncrypted() {
 		switch tp {
 		case "UDP", "TCP":
 			tp = "TLS"
@@ -210,20 +234,18 @@ func (req *Request) sourceViaHostPort() (string, int) {
 
 // Destination returns the destination address for the request.
 func (req *Request) Destination() string {
+	if route := req.selectedRoute(); route != nil && route.remote.IP != nil {
+		return route.remote.String()
+	}
 	if dest := req.MessageData.Destination(); dest != "" {
 		return dest
 	}
 
-	var uri *Uri
-	if hdr := req.Route(); hdr != nil {
-		// RFC 3261 §12.2.1.1: the first Route URI identifies the next hop.
-		uri = &hdr.Address
-	}
-	if uri == nil {
-		uri = &req.Recipient
-	}
-
+	uri := req.NextHop()
 	host := uri.Host
+	if maddr, ok := uri.UriParams.Get("maddr"); ok && maddr != "" {
+		host = maddr
+	}
 	if uri.Port > 0 {
 		return net.JoinHostPort(strings.Trim(host, "[]"), strconv.Itoa(uri.Port))
 	}
@@ -281,6 +303,7 @@ func newAckRequestNon2xx(inviteRequest *Request, inviteResponse *Response, body 
 	ackRequest.Laddr = inviteRequest.Laddr
 	ackRequest.SetDestination(inviteRequest.Destination())
 	ackRequest.raddr = inviteRequest.raddr
+	ackRequest.nextHop, ackRequest.route = inviteRequest.nextHop, inviteRequest.route
 	return ackRequest
 }
 
@@ -294,6 +317,10 @@ func cloneRequest(req *Request) *Request {
 		*req.Recipient.Clone(),
 	)
 	newReq.localTag = req.localTagState()
+	newReq.nextHop = req.nextHop
+	if req.IsCancel() {
+		newReq.route, newReq.routeConn = req.route, req.routeConn
+	}
 	newReq.SipVersion = req.SipVersion
 
 	for _, h := range req.CloneHeaders() {
@@ -301,6 +328,19 @@ func cloneRequest(req *Request) *Request {
 	}
 	newReq.SetBody(slices.Clone(req.Body()))
 	newReq.SetTransport(req.MessageData.Transport())
+	if s := req.viaSelection; s.header != nil && s.header == req.Via() {
+		s.header = newReq.Via()
+		newReq.viaSelection = s
+	}
+	// A live failover branch can differ from the first Via. Its transport
+	// is a wire selection, never an explicit SetTransport on the clone.
+	if f := req.attempts; f != nil && newReq.Via() != nil {
+		f.mu.Lock()
+		if !f.finished {
+			newReq.selectViaTransport(newReq.Via(), f.currentLocked().Origin().Transport())
+		}
+		f.mu.Unlock()
+	}
 	newReq.SetSource(req.Source())
 	newReq.SetDestination(req.MessageData.Destination())
 	newReq.raddr = req.raddr

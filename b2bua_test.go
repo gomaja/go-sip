@@ -314,7 +314,7 @@ func TestB2BUAProvisionalAndCancel(t *testing.T) {
 	}}
 	tx.onResponse = func(res *sip.Response) {
 		if res.StatusCode == 183 {
-			tx.cancel(newCancelRequest(inbound))
+			tx.cancel(sip.NewCancelRequest(inbound))
 		}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -389,3 +389,20 @@ func (t *bridgeFailedTx) Done() <-chan struct{}                  { return t.done
 func (t *bridgeFailedTx) Err() error                             { return t.err }
 func (t *bridgeFailedTx) Responses() <-chan *sip.Response        { return t.responses }
 func (t *bridgeFailedTx) OnRetransmission(sip.FnTxResponse) bool { return false }
+
+func TestB2BUAReinviteAlreadyCanceled(t *testing.T) {
+	p, invite := proxyTestSetup(t)
+	calls := 0
+	p.Client.TxRequester = dialogM5ARequester(func(context.Context, *sip.Request) (sip.ClientTransaction, error) {
+		calls++
+		return nil, sip.ErrTransactionTransport
+	})
+	leg := &DialogClientSession{UA: &DialogUA{Client: p.Client}, Dialog: Dialog{InviteRequest: invite, InviteResponse: sip.NewResponseFromRequest(invite, 200, "OK", nil)}}
+	leg.Init()
+	call := &B2BUACall{LegB: leg}
+	tx := rejectCancelTx{newBridgeTestTx()}
+	err := call.forwardInvite(t.Context(), invite, tx, sip.NewRequest(sip.INVITE, sip.Uri{}), true)
+	require.Zero(t, calls)
+	require.ErrorIs(t, err, sip.ErrTransactionCanceled)
+	require.Empty(t, tx.result())
+}

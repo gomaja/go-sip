@@ -120,6 +120,23 @@ func (t *TransportSCTP) socketConfig() (*sctp.Config, error) {
 	return conf, nil
 }
 
+// LocalAddr replaces the request bind, including its port. Use a matching
+// path for family checks and pool lookup. Dial still uses every configured IP.
+func (t *TransportSCTP) localBind(fallback Addr, remote net.IP) Addr {
+	configured := t.Config.LocalAddr
+	if configured == nil {
+		return fallback
+	}
+	local := Addr{Port: int(configured.Port)}
+	for _, ip := range configured.IPs {
+		local.IP, local.Zone = net.IP(ip.AsSlice()), ip.Zone()
+		if matchesFamily(local.IP, remote) {
+			break
+		}
+	}
+	return local
+}
+
 func sctpTransportAddr(a Addr, configured *sctp.Addr) (*sctp.Addr, error) {
 	if configured != nil {
 		return &sctp.Addr{IPs: append([]netip.Addr(nil), configured.IPs...), Port: configured.Port}, nil

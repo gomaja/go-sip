@@ -68,17 +68,26 @@ func (c *Client) prepareWireRequest(req *sip.Request) {
 }
 
 func (c *Client) applyOutboundProxy(req *sip.Request) {
-	if c.outboundProxy == nil {
+	if c.outboundProxy == nil || req.IsCancel() {
 		return
 	}
 	if to := req.To(); to != nil && to.Params.Has("tag") {
 		return
 	}
-	// Repeated retries must not accumulate the configured route.
-	if route := req.Route(); route != nil && route.Address.String() == c.outboundProxy.String() {
-		return
+	// RFC 5630 §5.1.1: upgrade the entire route set, including the
+	// configured loose hop, without changing the proxy for later requests.
+	routes := dialogRouteSet(req.GetHeaders("Route"), false)
+	proxy := *c.outboundProxy
+	if req.Recipient.IsEncrypted() {
+		proxy.Scheme = "sips"
+		if len(routes) > 0 && (routes[0].Scheme == "" || strings.EqualFold(routes[0].Scheme, "sip")) {
+			routes[0].Scheme = "sips"
+		}
 	}
-	req.PrependHeader(&sip.RouteHeader{Address: *c.outboundProxy.Clone()})
+	if len(routes) == 0 || !routes[0].UriParams.Has("lr") || !routes[0].Equal(proxy) {
+		routes = append([]sip.Uri{proxy}, routes...)
+	}
+	applyDialogRoute(req, req.Recipient, routes)
 }
 
 // WithClientLogger allows customizing client logger
@@ -176,8 +185,9 @@ func (c *Client) Hostname() string {
 	return c.host
 }
 
-// TransactionRequest uses transaction layer to send request and returns transaction
-// For more correct behavior use client.Do instead which acts same like HTTP req/response
+// TransactionRequest starts a client transaction. The context bounds setup
+// and further failover attempts. After a successful return, the caller owns
+// the active transaction and must Release or Terminate it.
 //
 // NOTE RACE: By default request will not be cloned and it will populate request with missing headers and data unless options are used
 // In most cases you want this as you will retry with additional headers
@@ -188,6 +198,10 @@ func (c *Client) Hostname() string {
 // Passing options will override this behavior, that is, it is expected that your request is already prebuild
 // This is mostly the case when creating proxy
 func (c *Client) TransactionRequest(ctx context.Context, req *sip.Request, options ...ClientRequestOption) (sip.ClientTransaction, error) {
+	return c.newTransaction(ctx, req, nil, options...)
+}
+
+func (c *Client) newTransaction(ctx context.Context, req *sip.Request, onConnection func(conn sip.Connection) error, options ...ClientRequestOption) (sip.ClientTransaction, error) {
 	if req.IsAck() {
 		return nil, fmt.Errorf("ACK request must be sent directly through transport. Use WriteRequest")
 	}
@@ -218,43 +232,7 @@ func (c *Client) TransactionRequest(ctx context.Context, req *sip.Request, optio
 		c.log.Warn("Missing Content-Length for reliable transport")
 	}
 
-	return c.tx.Request(ctx, req)
-}
-
-func (c *Client) newTransaction(ctx context.Context, req *sip.Request, onConnection func(conn sip.Connection) error, options ...ClientRequestOption) (sip.ClientTransaction, error) {
-	if len(options) == 0 {
-		if err := clientRequestBuildReq(c, req); err != nil {
-			return nil, err
-		}
-	} else {
-		for _, o := range options {
-			if err := o(c, req); err != nil {
-				return nil, err
-			}
-		}
-	}
-
-	c.prepareWireRequest(req)
-
-	if c.TxRequester != nil {
-		return c.TxRequester.Request(ctx, req)
-	}
-
-	tx, err := c.tx.NewClientTransaction(ctx, req)
-	if err != nil {
-		return nil, err
-	}
-
-	if err := onConnection(tx.Connection()); err != nil {
-		tx.Terminate()
-		return nil, err
-	}
-
-	err = tx.Init()
-	if err != nil {
-		tx.Terminate()
-	}
-	return tx, err
+	return c.tx.RequestWithFailover(ctx, req, onConnection)
 }
 
 // Do request is HTTP client like Do request/response.

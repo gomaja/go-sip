@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"net/netip"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -285,23 +287,6 @@ func WithDialogTransport(transport string) DialogRequestOption {
 }
 func WithDialogFlow(flow string) DialogRequestOption { return func(r *sip.Request) { r.Flow = flow } }
 
-// planDialogRoute implements RFC 3261 §12.2.1.1 (Errata 4084) and RFC 5658 §6.
-// Returned URIs own their parameter storage and never alias the route set.
-func planDialogRoute(remoteTarget sip.Uri, routeSet []sip.Uri) (sip.Uri, []sip.Uri) {
-	target := *remoteTarget.Clone()
-	routes := make([]sip.Uri, len(routeSet))
-	for i := range routeSet {
-		routes[i] = *routeSet[i].Clone()
-	}
-	if len(routes) == 0 || routes[0].UriParams.Has("lr") {
-		return target, routes
-	}
-	first := routes[0]
-	first.Headers = nil
-	first.UriParams.Remove("method")
-	return first, append(routes[1:], target)
-}
-
 func dialogRouteSet(headers []sip.Header, reverse bool) []sip.Uri {
 	routes := make([]sip.Uri, 0, len(headers))
 	for _, header := range headers {
@@ -331,8 +316,52 @@ func dialogRouteSet(headers []sip.Header, reverse bool) []sip.Uri {
 	return routes
 }
 
+// RFC 3261 §9.1: only a complete CANCEL can bypass dialog construction
+// and retain its INVITE's routing across a target refresh.
+func preparedCancel(req *sip.Request) bool {
+	return req.IsCancel() && req.Via() != nil && req.From() != nil &&
+		req.To() != nil && req.CallID() != nil && req.CSeq() != nil
+}
+
+// Resolve the current next hop, including after a target refresh (RFC 3261
+// §12.2.1.1, RFC 6141 §§4.6–4.7). A bound flow already has a transport
+// (RFC 5626 §4.3).
+func inheritDialogTransport(req, invite *sip.Request) {
+	hop := req.NextHop()
+	if hop.IsEncrypted() || hop.UriParams.Has("transport") {
+		return
+	}
+	if req.Flow != "" {
+		req.SetTransport(invite.Transport())
+		return
+	}
+	if req.Route() != nil {
+		return
+	}
+	// RFC 3263 §§4–4.1: a domain without a port can discover its own
+	// transport. Preserve direct-peer compatibility where NAPTR cannot
+	// apply, including an explicit destination supplied by RewriteContact.
+	host := hop.UriParams.GetOr("maddr", hop.Host)
+	_, err := netip.ParseAddr(strings.Trim(host, "[]"))
+	if err == nil || hop.Port > 0 || req.MessageData.Destination() != "" {
+		req.SetTransport(invite.Transport())
+	}
+}
+
+func (d *Dialog) applyRequestOptions(req *sip.Request, options []DialogRequestOption) {
+	for _, option := range options {
+		option(req)
+	}
+	// WithDialogFlow can select a flow after the route set was built.
+	if req.Flow != "" && req.MessageData.Transport() == "" {
+		inheritDialogTransport(req, d.InviteRequest)
+	}
+}
+
 func applyDialogRoute(req *sip.Request, target sip.Uri, routes []sip.Uri) {
-	req.Recipient, routes = planDialogRoute(target, routes)
+	var hop sip.Uri
+	req.Recipient, routes, hop = sip.PlanRoute(target, routes)
+	req.SetNextHop(hop)
 	for req.RemoveHeader("Route") {
 	}
 	for _, uri := range routes {

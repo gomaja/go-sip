@@ -75,9 +75,7 @@ func (s *DialogClientSession) transactionRequest(ctx context.Context, req *sip.R
 	}
 	s.buildReq(req)
 	sequence := s.ownLocalInvite(req)
-	for _, option := range options {
-		option(req)
-	}
+	s.applyRequestOptions(req, options)
 	if challenge != nil {
 		if _, err := s.UA.Client.Digest.Apply(req, challenge, s.auth); err != nil {
 			s.finishLocalInvite(req)
@@ -101,9 +99,7 @@ func (s *DialogClientSession) WriteRequest(req *sip.Request, options ...DialogRe
 	s.sendMu.Lock()
 	defer s.sendMu.Unlock()
 	s.buildReq(req)
-	for _, option := range options {
-		option(req)
-	}
+	s.applyRequestOptions(req, options)
 	return s.UA.Client.WriteRequest(req, s.requestValidate)
 }
 
@@ -121,6 +117,9 @@ func (s *DialogClientSession) requestValidate(c *Client, req *sip.Request) error
 }
 
 func (s *DialogClientSession) buildReq(req *sip.Request) {
+	if preparedCancel(req) {
+		return
+	}
 	if (req.IsInvite() || req.Method == sip.UPDATE || req.Method == sip.PRACK || req.Method == sip.INFO) && req.GetHeader("Recv-Info") == nil {
 		req.AppendHeader(s.RecvInfo())
 	}
@@ -172,6 +171,9 @@ func (s *DialogClientSession) buildReq(req *sip.Request) {
 		cseq.SeqNo = s.InviteRequest.CSeq().SeqNo
 	}
 	cseq.MethodName = req.Method
+	if req.Flow == "" {
+		req.Flow = s.InviteRequest.Flow
+	}
 	if s.InviteResponse != nil && req != s.InviteRequest {
 		target := s.InviteRequest.Recipient
 		if h := s.InviteResponse.Contact(); h != nil {
@@ -207,12 +209,9 @@ func (s *DialogClientSession) buildReq(req *sip.Request) {
 		}
 	}
 
-	// Make sure transport matches original invite
+	// A route may select a different transport from the original INVITE.
 	if req.MessageData.Transport() == "" {
-		req.SetTransport(s.InviteRequest.Transport())
-	}
-	if req.Flow == "" {
-		req.Flow = s.InviteRequest.Flow
+		inheritDialogTransport(req, s.InviteRequest)
 	}
 }
 
@@ -324,12 +323,13 @@ func (s *DialogClientSession) WaitAnswer(ctx context.Context, opts AnswerOptions
 	for {
 		select {
 		case <-ctx.Done():
+			invite.StopFailover()
 			s.canceled.Store(true)
 			if !errors.Is(context.Cause(ctx), ErrWaitAnswerForceCancel) {
 				s.prepareMu.Lock()
 				hasProvisional := s.InviteResponse != nil && s.InviteResponse.IsProvisional()
 				s.prepareMu.Unlock()
-				if hasProvisional {
+				if invite.CanCancel(hasProvisional) {
 					// RFC 3261 §9.1: a provisional response was already received,
 					// so send CANCEL and collect the 487 (or clean up a racing 2xx).
 					s.cleanupCanceledInvite(context.WithoutCancel(ctx), tx)
@@ -406,6 +406,9 @@ func (s *DialogClientSession) WaitAnswer(ctx context.Context, opts AnswerOptions
 					attempts++
 				}
 				invite.RemoveHeader("Via")
+				s.prepareMu.Lock()
+				s.InviteResponse = nil
+				s.prepareMu.Unlock()
 				tx, err = s.TransactionRequest(ctx, invite)
 				if err != nil {
 					return err
@@ -454,15 +457,13 @@ func (s *DialogClientSession) cleanupCanceledInvite(parent context.Context, tx s
 	s.prepareMu.Unlock()
 	sentCancel := false
 	sendCancel := func() {
-		if sentCancel {
+		if sentCancel || !s.InviteRequest.CanCancel(provisional) {
 			return
 		}
 		sentCancel = true
-		go func() { _, _ = s.UA.Client.Do(ctx, newCancelRequest(s.InviteRequest), s.requestValidate) }()
+		go func() { _, _ = s.UA.Client.Do(ctx, sip.NewCancelRequest(s.InviteRequest), s.requestValidate) }()
 	}
-	if provisional {
-		sendCancel()
-	}
+	sendCancel()
 	for {
 		select {
 		case <-ctx.Done():
@@ -487,6 +488,7 @@ func (s *DialogClientSession) cleanupCanceledInvite(parent context.Context, tx s
 				return
 			}
 			if r.IsProvisional() {
+				provisional = true
 				sendCancel()
 				continue
 			}
@@ -597,6 +599,7 @@ func (s *DialogClientSession) installForkHandler(tx sip.ClientTransaction) {
 		} else {
 			ack = newAckRequestUAC(s.InviteRequest, r, nil)
 			applyDialogRoute(ack, leg.RemoteTarget, leg.RouteSet)
+			inheritDialogTransport(ack, s.InviteRequest)
 		}
 		if err := s.UA.Client.WriteRequest(ack, s.requestValidate); err != nil {
 			s.endWithCause(err)
@@ -623,6 +626,7 @@ func (s *DialogClientSession) cleanupLeg(ctx context.Context, r *sip.Response) {
 	} else {
 		ack = newAckRequestUAC(s.InviteRequest, r, nil)
 		applyDialogRoute(ack, leg.RemoteTarget, leg.RouteSet)
+		inheritDialogTransport(ack, s.InviteRequest)
 		if err := s.requestValidate(s.UA.Client, ack); err != nil {
 			s.legsMu.Unlock()
 			s.endWithCause(err)
@@ -650,6 +654,7 @@ func (s *DialogClientSession) cleanupLeg(ctx context.Context, r *sip.Response) {
 	bye := newByeRequestUAC(s.InviteRequest, r, nil)
 	bye.CSeq().SeqNo = s.lastCSeqNo.Add(1)
 	applyDialogRoute(bye, leg.RemoteTarget, leg.RouteSet)
+	inheritDialogTransport(bye, s.InviteRequest)
 	response, err := s.UA.Client.Do(ctx, bye, s.requestValidate)
 	if err == nil && response != nil && (response.StatusCode == 401 || response.StatusCode == 407) {
 		response, err = s.UA.Client.DoDigestAuth(ctx, bye, response, s.auth)
@@ -682,9 +687,7 @@ func (s *DialogClientSession) WriteAck(ctx context.Context, ack *sip.Request, op
 	// rather than a client transaction.  This is because the UAC core
 	// handles retransmissions of the ACK, not the transaction layer.
 	s.buildReq(ack)
-	for _, option := range options {
-		option(ack)
-	}
+	s.applyRequestOptions(ack, options)
 	if err := s.requestValidate(s.UA.Client, ack); err != nil {
 		return err
 	}
@@ -804,9 +807,9 @@ func newAckRequestUAC(inviteRequest *sip.Request, inviteResponse *sip.Response, 
 	}
 
 	ackRequest.SetBody(body)
-	ackRequest.SetTransport(inviteRequest.Transport())
 	ackRequest.SetSource(inviteRequest.Source())
 	ackRequest.Laddr = inviteRequest.Laddr
+	ackRequest.Flow = inviteRequest.Flow
 	return ackRequest
 }
 
@@ -856,36 +859,9 @@ func newByeRequestUAC(inviteRequest *sip.Request, inviteResponse *sip.Response, 
 	cseq.MethodName = sip.BYE
 
 	byeRequest.SetBody(body)
-	byeRequest.SetTransport(inviteRequest.Transport())
 	byeRequest.SetSource(inviteRequest.Source())
+	byeRequest.Flow = inviteRequest.Flow
 	return byeRequest
-}
-
-func newCancelRequest(inviteRequest *sip.Request) *sip.Request {
-	cancelReq := sip.NewRequest(sip.CANCEL, *inviteRequest.Recipient.Clone())
-	cancelReq.AppendHeader(sip.HeaderClone(inviteRequest.Via())) // Cancel request must match invite TOP via and only have that Via
-	cancelReq.AppendHeader(sip.HeaderClone(inviteRequest.From()))
-	cancelReq.AppendHeader(sip.HeaderClone(inviteRequest.To()))
-	cancelReq.AppendHeader(sip.HeaderClone(inviteRequest.CallID()))
-	// RFC 3261 §§8.1.1,9.1: CANCEL is a new request with the INVITE's
-	// transaction identifiers, route set and next hop, and no message body.
-	if h := inviteRequest.MaxForwards(); h != nil {
-		cancelReq.AppendHeader(sip.HeaderClone(h))
-	} else {
-		maxForwards := sip.MaxForwardsHeader(70)
-		cancelReq.AppendHeader(&maxForwards)
-	}
-	sip.CopyHeaders("Route", inviteRequest, cancelReq)
-	if h := inviteRequest.CSeq(); h != nil {
-		cancelReq.AppendHeader(&sip.CSeqHeader{SeqNo: h.SeqNo, MethodName: sip.CANCEL})
-	}
-	cancelReq.SetTransport(inviteRequest.Transport())
-	cancelReq.SetDestination(inviteRequest.Destination())
-	cancelReq.SetSource(inviteRequest.Source())
-	cancelReq.Laddr = inviteRequest.Laddr
-	cancelReq.Flow = inviteRequest.Flow
-	cancelReq.SetBody(nil)
-	return cancelReq
 }
 
 type DialogClientCache struct {
@@ -1021,7 +997,6 @@ func (s *DialogClientSession) buildDialogACK(inv *sip.Request, res *sip.Response
 	routes := dialogRouteSet(s.InviteResponse.GetHeaders("Record-Route"), true)
 	s.prepareMu.Unlock()
 	applyDialogRoute(ack, target, routes)
-	ack.Flow = inv.Flow
-	ack.SetTransport(inv.Transport())
+	inheritDialogTransport(ack, inv)
 	return ack
 }

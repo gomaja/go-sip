@@ -8,11 +8,50 @@ import (
 	"net"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gomaja/go-sip/fakes"
 	"github.com/stretchr/testify/require"
 )
+
+func TestAcceptedBoundsPendingResponses(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		timers := NewTimers(10*time.Millisecond, 40*time.Millisecond, 50*time.Millisecond)
+		req := testCreateNonInvite(t, "INVITE", "TCP", "repeats")
+		tx := NewClientTx("repeats", req, &m4Connection{}, slog.Default(), timers)
+		require.NoError(t, tx.Init())
+		defer tx.Terminate()
+		start := time.Now()
+		tx.Receive(m4Response(tx, 200))
+		require.Equal(t, 200, (<-tx.Responses()).StatusCode)
+
+		// Hold delivery inside a slow ACK while the reader receives fresh
+		// copies of the same final. Count retained responses, independent
+		// of allocations or garbage collection elsewhere in the process.
+		var delivered []int
+		require.True(t, tx.OnRetransmission(func(res *Response) {
+			delivered = append(delivered, res.StatusCode)
+			time.Sleep(timers.T1)
+		}))
+		tx.Release()
+		tx.Receive(m4Response(tx, 200))
+		synctest.Wait()
+		for range 50_000 {
+			tx.Receive(m4Response(tx, 200))
+		}
+		tx.Receive(m4Response(tx, 202))
+		tx.Receive(m4Response(tx, 202))
+		tx.mu.Lock()
+		pending, capacity := len(tx.forks), cap(tx.forks)
+		tx.mu.Unlock()
+		<-tx.Done()
+		require.Equal(t, 2, pending)
+		require.LessOrEqual(t, capacity, 64)
+		require.Equal(t, timers.TimerM, time.Since(start))
+		require.Equal(t, []int{200, 200, 202}, delivered)
+	})
+}
 
 func TestClientTransactionInviteFSM(t *testing.T) {
 	// make things fast

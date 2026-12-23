@@ -87,7 +87,7 @@ func TestDialogServerTransactionCanceled(t *testing.T) {
 		d, err := dialogSrv.ReadInvite(invite, tx)
 		require.NoError(t, err)
 
-		err = tx.Receive(newCancelRequest(invite))
+		err = tx.Receive(sip.NewCancelRequest(invite))
 		require.NoError(t, err)
 		// Context dialog will be terminated and in this case
 		// cause of context cancelation could be found
@@ -105,7 +105,7 @@ func TestDialogServerTransactionCanceled(t *testing.T) {
 		}
 		tx := sip.NewServerTx("test", invite, conn, slog.Default())
 		require.NoError(t, tx.Init())
-		err := tx.Receive(newCancelRequest(invite))
+		err := tx.Receive(sip.NewCancelRequest(invite))
 		require.NoError(t, err)
 		_, err = dialogSrv.ReadInvite(invite, tx)
 		require.ErrorIs(t, err, sip.ErrTransactionCanceled)

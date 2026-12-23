@@ -9,7 +9,10 @@ import (
 	"github.com/gomaja/go-sip/sip"
 )
 
-// ProxyRoute selects a next hop without changing the received request.
+// ProxyRoute selects the physical next hop after Route preprocessing.
+// Return the first remaining Route to follow it, or a URI with lr to insert
+// a known loose proxy ahead of it. A conflicting hop without lr is rejected
+// (RFC 3261 §16.6 step 6). The callback must not modify the request.
 type ProxyRoute func(context.Context, *sip.Request) (sip.Uri, error)
 
 // StatefulProxy forwards one stateful branch per request. The shared transaction
@@ -108,13 +111,35 @@ func (p *StatefulProxy) prepareForward(req *sip.Request, target sip.Uri) (*sip.R
 	if err != nil {
 		return nil, 400, err
 	}
-	forwarded.SetDestination(target.HostPort())
-	if transport, _ := target.UriParams.Get("transport"); transport != "" {
-		forwarded.SetTransport(transport)
+	// RFC 3261 §16.6 steps 6–7: insert policy routes before strict routing.
+	routes := dialogRouteSet(forwarded.GetHeaders("Route"), false)
+	// Compare the policy hop as a URI (RFC 3261 §19.1.4, RFC 5954 §4.2).
+	if len(routes) > 0 && !routes[0].Equal(target) {
+		if !target.UriParams.Has("lr") {
+			return nil, 502, errors.New("proxy policy hop conflicts with Route and is not a known loose router")
+		}
+		routes = append([]sip.Uri{target}, routes...)
 	}
+	uri, remaining, hop := sip.PlanRoute(forwarded.Recipient, routes)
+	if len(routes) == 0 {
+		hop = target
+	}
+	forwarded.Recipient = uri
+	for forwarded.RemoveHeader("Route") {
+	}
+	for _, u := range remaining {
+		forwarded.AppendHeader(&sip.RouteHeader{Address: u})
+	}
+	forwarded.SetDestination("")
+	forwarded.SetTransport("")
+	forwarded.SetNextHop(hop)
+	// Ignore the inbound Via when selecting the outbound transport.
 	via := clientRequestCreateVia(p.Client, forwarded)
-	via.Params.Add("branch", branch)
+	via.Transport = ""
 	forwarded.PrependHeader(via)
+	via.Transport = forwarded.Transport()
+	forwarded.TransportDiscovery = !hop.UriParams.Has("transport")
+	via.Params.Add("branch", branch)
 	if p.RecordRoute != nil && req.IsInvite() {
 		uri := p.RecordRoute.Clone()
 		uri.UriParams.Add("lr", "")
@@ -155,11 +180,32 @@ func (p *StatefulProxy) HandleRequest(ctx context.Context, req *sip.Request, tx 
 		return errors.New("stateful proxy requires server transaction")
 	}
 	branchCtx := ctx
+	canceled := make(chan struct{}, 1)
 	if req.IsInvite() {
-		branchCtx = context.WithoutCancel(ctx)
+		// Register before DNS and dialing. The context can stop setup without
+		// racing publication of the active request. Once sent, the INVITE
+		// must stay alive for a provisional and CANCEL (RFC 3261 §9.1).
+		var stop context.CancelFunc
+		branchCtx, stop = context.WithCancel(ctx)
+		defer stop()
+		if !tx.OnCancel(func(_ *sip.Request) {
+			stop()
+			select {
+			case canceled <- struct{}{}:
+			default:
+			}
+		}) {
+			return errors.Join(sip.ErrTransactionCanceled, tx.Err())
+		}
 	}
 	downstream, err := p.Client.TransactionRequest(branchCtx, forwarded, preserve)
 	if err != nil {
+		if req.IsInvite() && branchCtx.Err() != nil {
+			return errors.Join(sip.ErrTransactionCanceled, err)
+		}
+		if errors.Is(err, sip.ErrTransactionTransport) {
+			return proxyUnavailable(req, tx)
+		}
 		return errors.Join(err, tx.Respond(sip.NewResponseFromRequest(req, 502, "Bad Gateway", nil)))
 	}
 	finalReceived := false
@@ -170,16 +216,11 @@ func (p *StatefulProxy) HandleRequest(ctx context.Context, req *sip.Request, tx 
 			downstream.Terminate()
 		}
 	}()
-	canceled := make(chan struct{}, 1)
 	expired := make(chan sip.ProxyTimerCAction, 1)
 	if req.IsInvite() {
-		tx.OnCancel(func(_ *sip.Request) {
-			select {
-			case canceled <- struct{}{}:
-			default:
-			}
+		concrete, ok := downstream.(interface {
+			StartProxyTimerC(func(sip.ProxyTimerCAction)) (*sip.ProxyTimerC, error)
 		})
-		concrete, ok := downstream.(*sip.ClientTx)
 		if !ok {
 			return errors.New("proxy INVITE requires Timer C capable client transaction")
 		}
@@ -199,11 +240,12 @@ func (p *StatefulProxy) HandleRequest(ctx context.Context, req *sip.Request, tx 
 	provisional, cancelPending, cancelSent := false, false, false
 	ctxDone, serverDone := ctx.Done(), tx.Done()
 	sendCancel := func() error {
-		if cancelSent {
+		forwarded.StopFailover()
+		if cancelSent || !forwarded.CanCancel(provisional) {
 			return nil
 		}
 		cancelSent = true
-		cancel := newCancelRequest(forwarded)
+		cancel := sip.NewCancelRequest(forwarded)
 		cancelTx, e := p.Client.TransactionRequest(context.WithoutCancel(ctx), cancel, preserve)
 		if e != nil {
 			return e
@@ -237,14 +279,13 @@ func (p *StatefulProxy) HandleRequest(ctx context.Context, req *sip.Request, tx 
 			select {
 			case <-canceled:
 				cancelPending = true
-				if provisional {
-					if err := sendCancel(); err != nil {
-						return err
-					}
+				if err := sendCancel(); err != nil {
+					return err
 				}
 				continue
 			case action := <-expired:
 				if action == sip.ProxyTimerCCancel {
+					provisional = true
 					if err := sendCancel(); err != nil {
 						return err
 					}
@@ -256,10 +297,8 @@ func (p *StatefulProxy) HandleRequest(ctx context.Context, req *sip.Request, tx 
 				}
 				ctxDone = nil
 				cancelPending = true
-				if provisional {
-					if err := sendCancel(); err != nil {
-						return err
-					}
+				if err := sendCancel(); err != nil {
+					return err
 				}
 				continue
 			case <-serverDone:
@@ -268,10 +307,8 @@ func (p *StatefulProxy) HandleRequest(ctx context.Context, req *sip.Request, tx 
 				}
 				serverDone = nil
 				cancelPending = true
-				if provisional {
-					if err := sendCancel(); err != nil {
-						return err
-					}
+				if err := sendCancel(); err != nil {
+					return err
 				}
 				continue
 			case <-downstream.Done():
@@ -279,7 +316,15 @@ func (p *StatefulProxy) HandleRequest(ctx context.Context, req *sip.Request, tx 
 				select {
 				case res, ok = <-downstream.Responses():
 				default:
-					return errors.Join(downstream.Err(), tx.Respond(sip.NewResponseFromRequest(req, 408, "Request Timeout", nil)))
+					err := downstream.Err()
+					if errors.Is(err, sip.ErrTransactionTransport) {
+						return proxyUnavailable(req, tx)
+					}
+					// RFC 4320 §4.2 forbids a 408 for non-INVITE timeouts.
+					if !req.IsInvite() {
+						return err
+					}
+					return errors.Join(err, tx.Respond(sip.NewResponseFromRequest(req, 408, "Request Timeout", nil)))
 				}
 			case res, ok = <-downstream.Responses():
 			}
@@ -300,6 +345,9 @@ func (p *StatefulProxy) HandleRequest(ctx context.Context, req *sip.Request, tx 
 			}
 		}
 		finalReceived = !res.IsProvisional()
+		if res.StatusCode == 503 {
+			return proxyUnavailable(req, tx)
+		}
 		response := res.Clone()
 		response.RemoveHeader("Via")
 		response.SetDestination(req.Source())
@@ -322,8 +370,16 @@ func (p *StatefulProxy) HandleRequest(ctx context.Context, req *sip.Request, tx 
 	}
 }
 
+// RFC 3261 §§16.7 step 6, 16.9: a transport failure counts as another
+// 503. Exhausting this target alone warrants a fresh 500 without Retry-After.
+func proxyUnavailable(req *sip.Request, tx sip.ServerTransaction) error {
+	return tx.Respond(sip.NewResponseFromRequest(req, 500, "Server Internal Error", nil))
+}
+
 func proxyReason(code int) string {
 	switch code {
+	case 502:
+		return "Bad Gateway"
 	case 483:
 		return "Too Many Hops"
 	case 482:

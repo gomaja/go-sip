@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -471,17 +472,51 @@ func (l *TransportLayer) WriteMsgTo(msg Message, addr string, network string) er
 	return err
 }
 
-// ClientRequestConnection is based on
-// https://www.rfc-editor.org/rfc/rfc3261#section-18.1.1
-// It is wrapper for getting and creating connection
-//
-// In case req destination is DNS resolved, destination will be cached or in
-// other words SetDestination will be called
+// ClientRequestConnection resolves a new request once and pins its chosen hop.
+// RFC 3261 §18.1.1 and RFC 3263 §§4.1–4.4.
 func (l *TransportLayer) ClientRequestConnection(ctx context.Context, req *Request) (Connection, error) {
-	uri := req.Recipient
-	if route := req.Route(); route != nil {
-		uri = route.Address
+	routes, err := l.resolve(ctx, req)
+	if err != nil {
+		return nil, err
 	}
+	return l.connect(ctx, req, &routePlan{routes: routes, budget: max(len(routes), maxRouteAttempts)})
+}
+
+func (l *TransportLayer) resolve(ctx context.Context, req *Request) ([]resolvedRoute, error) {
+	via := req.Via()
+	if via == nil {
+		return nil, fmt.Errorf("missing Via Header")
+	}
+	// RFC 3263 §4 scopes server selection to one transaction and its
+	// CANCEL. A digest retry explicitly retains the challenging branch.
+	if req.IsCancel() || req.keepRoute {
+		req.route = req.selectedRoute()
+	} else {
+		req.route, req.routeConn = nil, nil
+		if s := req.viaSelection; s.header == via && s.selected == via.Transport {
+			via.Transport = s.original
+		}
+		req.viaSelection = viaTransportSelection{}
+	}
+	req.attempts, req.keepRoute = nil, false
+	if req.route != nil {
+		hop := req.NextHop()
+		if !req.route.secure && (req.Recipient.IsEncrypted() || hop.IsEncrypted()) {
+			return nil, fmt.Errorf("SIPS forbids pinned transport %s", req.route.network)
+		}
+		route := *req.route
+		// RFC 3261 §§18.1.1, 22.2: switch transport on the challenging
+		// server's numeric endpoint. Never rediscover a credential recipient.
+		if l.needsUDPFallback(req, route.network) {
+			route.network = l.udpFallback
+		}
+		return []resolvedRoute{route}, nil
+	}
+	return l.resolveTransport(ctx, req, false)
+}
+
+func (l *TransportLayer) resolveTransport(ctx context.Context, req *Request, fallback bool) ([]resolvedRoute, error) {
+	uri := req.NextHop()
 	secure := req.Recipient.IsEncrypted() || uri.IsEncrypted()
 	network := NetworkToUpper(req.Transport())
 	if secure && req.MessageData.Transport() == "" && !uri.UriParams.Has("transport") {
@@ -502,22 +537,9 @@ func (l *TransportLayer) ClientRequestConnection(ctx context.Context, req *Reque
 		}
 	}
 	via := req.Via()
-	if via == nil {
-		return nil, fmt.Errorf("missing Via Header")
-	}
-	// RFC 3261 §18.1.1: measure serialized bytes, not body size.
-	if network == "UDP" && !l.allowLargeUDP {
-		data, err := requestSizeBytes(req)
-		if err != nil {
-			return nil, err
-		}
-		if len(data) > l.udpMTU {
-			network = l.udpFallback
-			req.SetTransport(network)
-			via.Transport = network
-			via.Host = ""
-			via.Port = 0
-		}
+	fallback = fallback || l.needsUDPFallback(req, network)
+	if fallback {
+		network = l.udpFallback
 	}
 	host, port, explicit := strings.Trim(uri.Host, "[]"), uri.Port, uri.Port > 0
 	if maddr, ok := uri.UriParams.Get("maddr"); ok && maddr != "" {
@@ -536,20 +558,7 @@ func (l *TransportLayer) ClientRequestConnection(ctx context.Context, req *Reque
 		peerName = req.TLSPeerName
 	}
 	if req.Flow != "" {
-		c, err := l.getConnection(NetworkToLower(network), "flow:"+req.Flow)
-		if err != nil {
-			return nil, err
-		}
-		if (network == "TLS" || network == "WSS") && !secureConnectionAuthorized(c, peerName) {
-			_, _ = c.TryClose()
-			return nil, fmt.Errorf("flow is not authorized for SIP domain %s", peerName)
-		}
-		via.Transport = network
-		if err := l.overrideSentBy(c, via); err != nil {
-			_, _ = c.TryClose()
-			return nil, err
-		}
-		return c, nil
+		return []resolvedRoute{{network: network, flow: req.Flow, peerName: peerName, secure: secure || network == "TLS" || network == "WSS"}}, nil
 	}
 	resolver := l.resolver
 	if resolver == nil {
@@ -557,82 +566,210 @@ func (l *TransportLayer) ClientRequestConnection(ctx context.Context, req *Reque
 	}
 	discoveryTransport := network
 	// An explicit Via or URI transport constrains discovery. Otherwise permit NAPTR.
-	if req.MessageData.Transport() == "" && (via.Transport == "" || req.TransportDiscovery) && !uri.UriParams.Has("transport") {
+	if !fallback && req.MessageData.Transport() == "" && (via.Transport == "" || req.TransportDiscovery) && !uri.UriParams.Has("transport") {
 		discoveryTransport = ""
 	}
 	candidates, err := resolver.Resolve(ctx, ResolveTarget{Host: host, Transport: discoveryTransport, Port: port, ExplicitPort: explicit, Secure: secure})
 	if err != nil {
 		return nil, wrapTransportError(err)
 	}
-	var failures error
+	routes := make([]resolvedRoute, 0, len(candidates))
+	var bindErr error
 	for _, candidate := range candidates {
-		if err := ctx.Err(); err != nil {
-			return nil, wrapTransportError(err)
-		}
 		network = NetworkToUpper(candidate.Transport)
-		if secure && network != "TLS" && network != "WSS" {
-			return nil, fmt.Errorf("SIPS resolver returned insecure transport %s", network)
-		}
-		transport := l.getTransport(NetworkToLower(network))
-		if transport == nil {
-			failures = errors.Join(failures, fmt.Errorf("transport %s is not supported", network))
+		if fallback && network != l.udpFallback {
 			continue
 		}
-		if req.Laddr.IP != nil && candidate.IP != nil && (req.Laddr.IP.To4() != nil) != (candidate.IP.To4() != nil) {
-			failures = errors.Join(failures, fmt.Errorf("candidate %s does not match local IP family %s", candidate.IP, req.Laddr.IP))
+		// RFC 7984 §3.1: unusable address families do not count as
+		// attempts against the RFC 3263 §4.3 failover budget.
+		if _, err := l.routeBind(req.Laddr, network, candidate.IP); err != nil {
+			bindErr = err
 			continue
 		}
-		remote := Addr{IP: candidate.IP, Port: candidate.Port, Zone: candidate.Zone, Hostname: peerName}
+		remote := Addr{IP: slices.Clone(candidate.IP), Port: candidate.Port, Zone: candidate.Zone, Hostname: peerName}
 		if network == "TLS" || network == "WSS" {
 			remote.poolDomain = peerName
 		}
-		c := Connection(nil)
-		fixed := req.Laddr.IP != nil && req.Laddr.Port > 0
-		if fixed && network == "UDP" {
-			c = transport.GetConnection(req.Laddr.String())
-		} else if fixed || l.connectionReuse {
-			c = transport.GetConnection(remote.poolKey())
+		routes = append(routes, resolvedRoute{network: network, peerName: peerName, remote: remote, secure: secure || network == "TLS" || network == "WSS"})
+	}
+	if len(routes) == 0 {
+		if bindErr != nil {
+			return nil, wrapTransportError(bindErr)
 		}
-		if c != nil && (fixed && c.LocalAddr().String() != req.Laddr.String() || (network == "TLS" || network == "WSS") && !secureConnectionAuthorized(c, peerName)) {
-			_, _ = c.TryClose()
-			c = nil
+		if fallback {
+			return nil, fmt.Errorf("resolver returned no %s MTU fallback destinations", l.udpFallback)
 		}
-		if c == nil {
-			c, err = transport.CreateConnection(ctx, req.Laddr, remote, l.handleMessage)
-			if err != nil {
-				failures = errors.Join(failures, wrapTransportError(err))
-				continue
-			}
+		return nil, fmt.Errorf("resolver returned no SIP destinations")
+	}
+	return routes, nil
+}
+
+const maxRouteAttempts = 4
+
+// A late MTU fallback replaces the destinations, never the remaining budget.
+// Every candidate consumes one attempt, including a failed dial or write.
+type routePlan struct {
+	routes []resolvedRoute
+	budget int
+}
+
+func (p *routePlan) more() bool { return p.budget > 0 && len(p.routes) > 0 }
+
+func (l *TransportLayer) connect(ctx context.Context, req *Request, plan *routePlan) (Connection, error) {
+	var failures error
+	for plan.more() {
+		route := plan.routes[0]
+		plan.routes = plan.routes[1:]
+		plan.budget--
+		if err := ctx.Err(); err != nil {
+			return nil, wrapTransportError(err)
 		}
-		req.raddr = remote
-		req.SetTransport(network)
-		via.Transport = network
+		if route.secure && route.network != "TLS" && route.network != "WSS" {
+			return nil, fmt.Errorf("SIPS resolver returned insecure transport %s", route.network)
+		}
+		c, err := l.routeConnection(ctx, req, route)
+		if err != nil {
+			// RFC 3261 §16.9 applies to failure to obtain a usable
+			// transport, including an incompatible local bind.
+			failures = errors.Join(failures, wrapTransportError(err))
+			continue
+		}
+		via := req.Via()
+		sentHost, sentPort := via.Host, via.Port
+		req.selectViaTransport(via, route.network)
 		if err := l.overrideSentBy(c, via); err != nil {
 			_, _ = c.TryClose()
 			return nil, err
 		}
-		// The final sent-by can push a near-threshold datagram over the budget.
-		if network == "UDP" && !l.allowLargeUDP {
-			data, err := requestSizeBytes(req)
-			if err != nil {
-				_, _ = c.TryClose()
-				return nil, err
+		// A final sent-by can push a near-threshold datagram over budget.
+		if l.needsUDPFallback(req, route.network) {
+			_, _ = c.TryClose()
+			via.Host, via.Port = sentHost, sentPort
+			if plan.budget == 0 {
+				return nil, fmt.Errorf("MTU fallback exhausted route attempts")
 			}
-			if len(data) > l.udpMTU {
+			if req.route != nil {
+				route.network = l.udpFallback
+				plan.routes = []resolvedRoute{route}
+			} else {
+				plan.routes, err = l.resolveTransport(ctx, req, true)
+				if err != nil {
+					return nil, err
+				}
+			}
+			continue
+		}
+		if req.route == nil && route.flow != "" {
+			route.remote = flowPeer(c, route)
+		}
+		// Keep the selected transport separate from an explicit SetTransport
+		// so a subsequent transaction can perform fresh NAPTR discovery.
+		req.route = &route
+		req.raddr = req.route.remote
+		if req.IsInvite() {
+			req.routeConn = c
+		}
+		return c, nil
+	}
+	return nil, failures
+}
+
+// A flow ID can be rebound. Pin its numeric peer for CANCEL if the
+// connection later closes (RFC 3261 §9.1).
+func flowPeer(c Connection, route resolvedRoute) Addr {
+	stream, ok := c.(interface{ RemoteAddr() net.Addr })
+	if !ok {
+		return Addr{}
+	}
+	addr := stream.RemoteAddr()
+	if addr == nil {
+		return Addr{}
+	}
+	host, port, err := ParseAddr(sctpPrimaryAddress(addr))
+	if err != nil {
+		return Addr{}
+	}
+	ip, zone, _ := strings.Cut(host, "%")
+	remote := Addr{IP: net.ParseIP(ip), Zone: zone, Port: port, Hostname: route.peerName}
+	if route.network == "TLS" || route.network == "WSS" {
+		remote.poolDomain = route.peerName
+	}
+	return remote
+}
+
+func (l *TransportLayer) routeConnection(ctx context.Context, req *Request, route resolvedRoute) (Connection, error) {
+	// Take a reference only at send time. An abandoned CANCEL owns no socket.
+	if c := req.routeConn; req.IsCancel() && !connectionClosed(c) && c.Ref(1) > 0 {
+		return c, nil
+	}
+	network, remote := route.network, route.remote
+	encrypted := network == "TLS" || network == "WSS"
+	if route.flow != "" && req.IsCancel() && (remote.IP == nil || remote.Port <= 0) {
+		return nil, fmt.Errorf("cannot recover original CANCEL flow peer")
+	}
+	if route.flow != "" && !req.IsCancel() {
+		c, err := l.getConnection(NetworkToLower(network), "flow:"+route.flow)
+		if err != nil {
+			return nil, err
+		}
+		if encrypted && !secureConnectionAuthorized(c, route.peerName) {
+			_, _ = c.TryClose()
+			return nil, fmt.Errorf("flow is not authorized for SIP domain %s", route.peerName)
+		}
+		// RFC 3261 §§9.1, 22.2: a rebound flow ID cannot redirect a
+		// challenge response or separate it from the eventual CANCEL.
+		if req.route != nil {
+			peer := flowPeer(c, route)
+			if remote.IP == nil || remote.Port <= 0 || !remote.IP.Equal(peer.IP) || remote.Zone != peer.Zone || remote.Port != peer.Port {
 				_, _ = c.TryClose()
-				req.SetTransport(l.udpFallback)
-				via.Transport = l.udpFallback
-				via.Host = ""
-				via.Port = 0
-				return l.ClientRequestConnection(ctx, req)
+				return nil, fmt.Errorf("flow peer does not match pinned destination")
 			}
 		}
 		return c, nil
 	}
-	if failures == nil {
-		failures = fmt.Errorf("resolver returned no SIP destinations")
+	transport := l.getTransport(NetworkToLower(network))
+	if transport == nil {
+		return nil, fmt.Errorf("transport %s is not supported", network)
 	}
-	return nil, failures
+	local, err := l.routeBind(req.Laddr, network, remote.IP)
+	if err != nil {
+		return nil, err
+	}
+	var c Connection
+	fixed := local.Port > 0
+	if fixed && network == "UDP" {
+		if listener := l.udp.pool.udpLocal(local, remote); listener != nil && listener.Ref(1) > 0 {
+			return listener, nil
+		}
+	}
+	if fixed || l.connectionReuse {
+		c = transport.GetConnection(remote.poolKey())
+	}
+	if c != nil {
+		if matchesSocket(local, remote, c.LocalAddr()) && (!encrypted || secureConnectionAuthorized(c, route.peerName)) {
+			return c, nil
+		}
+		_, _ = c.TryClose()
+	}
+	return transport.CreateConnection(ctx, local, remote, l.handleMessage)
+}
+
+// Recheck pinned routes at dial time in case the local bind has changed.
+func (l *TransportLayer) routeBind(local Addr, network string, remote net.IP) (Addr, error) {
+	if network == "SCTP" {
+		if peer := l.sctp.Config.RemoteAddr; peer != nil && len(peer.IPs) != 0 {
+			remote = net.IP(peer.IPs[0].AsSlice())
+		}
+		local = l.sctp.localBind(local, remote)
+	}
+	if !matchesFamily(local.IP, remote) {
+		return Addr{}, fmt.Errorf("candidate %s does not match local IP family %s", remote, local.IP)
+	}
+	return local, nil
+}
+
+func matchesFamily(local, remote net.IP) bool {
+	return len(local) == 0 || local.IsUnspecified() || len(remote) == 0 || (local.To4() != nil) == (remote.To4() != nil)
 }
 
 // serverRequestConnection implements serving connection when response needs to be returned

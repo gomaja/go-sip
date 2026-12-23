@@ -67,10 +67,6 @@ func (t *TransportSCTP) Serve(listener *sctp.Listener, handler MessageHandler) e
 }
 
 func (t *TransportSCTP) CreateConnection(ctx context.Context, laddr Addr, raddr Addr, handler MessageHandler) (Connection, error) {
-	local, err := sctpTransportAddr(laddr, t.Config.LocalAddr)
-	if err != nil {
-		return nil, err
-	}
 	remote, err := sctpTransportAddr(raddr, t.Config.RemoteAddr)
 	if err != nil {
 		return nil, err
@@ -81,12 +77,16 @@ func (t *TransportSCTP) CreateConnection(ctx context.Context, laddr Addr, raddr 
 	if remote.Port == 0 {
 		remote.Port = 5060
 	}
+	// Select the local path for the peer actually passed to sctp_connectx
+	// (RFC 6458 §9.9), including when RemoteAddr replaces an unresolved peer.
+	laddr = t.localBind(laddr, net.IP(remote.IPs[0].AsSlice()))
+	local, err := sctpTransportAddr(laddr, t.Config.LocalAddr)
+	if err != nil {
+		return nil, err
+	}
 	// Include every configured peer path in the key. Two associations that
 	// share a primary address but have different path sets are distinct.
-	keyAddr := raddr
-	keyAddr.IP = nil
-	keyAddr.Hostname = remote.String()
-	keyAddr.Port = 0
+	keyAddr := Addr{Hostname: remote.String()}
 	return t.pool.addSingleflightContext(ctx, keyAddr, laddr, t.connectionReuse, false, func() (Connection, error) {
 		if !t.acquire() {
 			return nil, errors.New("SCTP connection limit reached")

@@ -202,3 +202,169 @@ func TestSCTPLinuxMultihomedAddresses(t *testing.T) {
 		t.Fatalf("path sets: local=%v remote=%v", local, remote)
 	}
 }
+
+// Exercise the actual association with an opposite-family request bind.
+// The configured wildcard overrides it for both dialing and reuse.
+func TestRoutingSCTPConfiguredBind(t *testing.T) {
+	requireSCTPDocker(t)
+	t.Run("IPv4", func(t *testing.T) { testSCTPConfiguredBind(t, "sctp4", "127.0.0.1") })
+	// go-sctp's "sctp" dialer maps 0.0.0.0 to :: on dual-stack sockets.
+	t.Run("IPv6", func(t *testing.T) { testSCTPConfiguredBind(t, "sctp6", "::1") })
+}
+
+func testSCTPConfiguredBind(t *testing.T, network, host string) {
+	server := &TransportSCTP{}
+	server.init(NewParser())
+	defer func() { _ = server.Close() }()
+	listener, err := server.Listen(network, net.JoinHostPort(host, "0"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = listener.Close() }()
+	messages := make(chan Message, 2)
+	go func() { _ = server.Serve(listener, func(m Message) { messages <- m }) }()
+	layer := NewTransportLayer(nil, nil, nil)
+	defer func() { _ = layer.Close() }()
+	layer.sctp.Config.LocalAddr = &sctp.Addr{IPs: []netip.Addr{netip.IPv4Unspecified()}}
+	var first Connection
+	for range 2 {
+		r := testCreateNonInvite(t, "OPTIONS", "SCTP", "configured-bind")
+		r.Recipient = Uri{Scheme: "sip", Host: host, Port: int(listener.Addr().(*sctp.Addr).Port)}
+		r.Laddr = Addr{IP: net.ParseIP("2001:db8::1"), Port: 5060}
+		if network == "sctp6" {
+			r.Laddr.IP = net.IPv4(192, 0, 2, 1)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		c, err := layer.ClientRequestConnection(ctx, r)
+		cancel()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if first != nil && c != first {
+			t.Fatal("did not reuse configured association")
+		}
+		first = c
+		if err := c.WriteMsg(r); err != nil {
+			t.Fatal(err)
+		}
+		receiveSCTPMessage(t, messages)
+		if _, err := c.TryClose(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestRoutingSCTPRemoteOverride(t *testing.T) {
+	requireSCTPDocker(t)
+	server := &TransportSCTP{}
+	server.init(NewParser())
+	defer func() { _ = server.Close() }()
+	listener, err := server.Listen("sctp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = listener.Close() }()
+	messages := make(chan Message, 2)
+	go func() { _ = server.Serve(listener, func(m Message) { messages <- m }) }()
+
+	layer := NewTransportLayer(nil, nil, nil)
+	defer func() { _ = layer.Close() }()
+	client := layer.sctp
+	client.Config.LocalAddr = &sctp.Addr{IPs: []netip.Addr{netip.IPv6Loopback(), netip.MustParseAddr("127.0.0.1")}}
+	client.Config.RemoteAddr = listener.Addr().(*sctp.Addr)
+	bind, err := layer.routeBind(Addr{}, "SCTP", net.IPv6loopback)
+	if err != nil || !bind.IP.Equal(net.IPv4(127, 0, 0, 1)) {
+		t.Fatalf("local path for configured peer: %v, %v", bind, err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	var wg sync.WaitGroup
+	var conns [2]Connection
+	for i, remote := range []Addr{{}, {IP: net.IPv6loopback, Port: int(client.Config.RemoteAddr.Port)}} {
+		wg.Go(func() {
+			c, err := client.CreateConnection(ctx, Addr{}, remote, layer.handleMessage)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			conns[i] = c
+		})
+	}
+	wg.Wait()
+	if conns[0] == nil || conns[0] != conns[1] {
+		t.Fatal("configured peer opened separate associations")
+	}
+	for _, c := range conns {
+		if err := c.WriteMsg(sctpTestRequest(nil)); err != nil {
+			t.Fatal(err)
+		}
+		receiveSCTPMessage(t, messages)
+		if _, err := c.TryClose(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// RFC 6458 §9.5: compare the bind against the association's whole local
+// address list. The configured IPv4 path follows IPv6 in the bind set.
+func TestRoutingSCTPMixedFamilyReuse(t *testing.T) {
+	requireSCTPDocker(t)
+	server := &TransportSCTP{}
+	server.init(NewParser())
+	defer func() { _ = server.Close() }()
+	listener, err := server.Listen("sctp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = listener.Close() }()
+	messages := make(chan Message, 3)
+	go func() { _ = server.Serve(listener, func(m Message) { messages <- m }) }()
+	layer := NewTransportLayer(nil, nil, nil)
+	defer func() { _ = layer.Close() }()
+	layer.sctp.Config.LocalAddr = &sctp.Addr{IPs: []netip.Addr{netip.MustParseAddr("::1"), netip.MustParseAddr("127.0.0.1")}}
+	port := int(listener.Addr().(*sctp.Addr).Port)
+	remote := Addr{IP: net.IPv4(127, 0, 0, 1), Port: port}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	var first Connection
+	for i := range 3 {
+		r := testCreateNonInvite(t, "OPTIONS", "SCTP", "mixed-family")
+		r.Recipient = Uri{Scheme: "sip", Host: "127.0.0.1", Port: port}
+		r.Laddr = Addr{IP: net.ParseIP("2001:db8::1")}
+		var c Connection
+		if i == 2 {
+			// Also exercise the association-key lookup inside singleflight.
+			c, err = layer.sctp.CreateConnection(ctx, r.Laddr, remote, layer.handleMessage)
+		} else {
+			c, err = layer.ClientRequestConnection(ctx, r)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 {
+			first = c
+			local := c.LocalAddr().(*sctp.Addr)
+			t.Logf("association local paths %v, remote %v", local, remote.String())
+			if len(local.IPs) < 2 || local.IPs[0].Is4() == local.IPs[1].Is4() {
+				t.Fatalf("expected mixed families, got %v", local)
+			}
+			second := Addr{IP: net.IP(local.IPs[1].AsSlice()), Port: int(local.Port)}
+			if !matchesLocal(second, local) {
+				t.Fatalf("secondary bind %s did not match %v", second.String(), local)
+			}
+			second.Port++
+			if matchesLocal(second, local) {
+				t.Fatal("matched wrong local port")
+			}
+		} else if c != first {
+			t.Fatal("opened another association")
+		}
+		if err := c.WriteMsg(r); err != nil {
+			t.Fatal(err)
+		}
+		receiveSCTPMessage(t, messages)
+		if _, err := c.TryClose(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

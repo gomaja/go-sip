@@ -83,6 +83,7 @@ func (d *DigestClient) Apply(req *sip.Request, res *sip.Response, auth DigestAut
 	for req.RemoveHeader(header) {
 	}
 	req.AppendHeader(sip.NewHeader(header, cred.String()))
+	req.KeepRoute()
 	return chal.Stale, nil
 }
 

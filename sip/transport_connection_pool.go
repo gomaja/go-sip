@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"net"
+	"strings"
 	"sync"
 
+	"github.com/gomaja/go-sctp"
 	"golang.org/x/sync/singleflight"
 )
 
@@ -33,6 +35,41 @@ type ConnectionPool struct {
 	sf     singleflight.Group
 }
 
+// A wildcard bind constrains the port but lets the socket pick its IP.
+func matchesLocal(want Addr, got net.Addr) bool {
+	wildcard := len(want.IP) == 0 || want.IP.IsUnspecified()
+	if want.Port == 0 && wildcard {
+		return true
+	}
+	if got == nil {
+		return false
+	}
+	// RFC 6458 §9.5: the selected bind may be a secondary local path.
+	if a, ok := got.(*sctp.Addr); ok {
+		if want.Port != 0 && want.Port != int(a.Port) {
+			return false
+		}
+		if wildcard {
+			return true
+		}
+		for _, ip := range a.IPs {
+			if want.IP.Equal(net.IP(ip.AsSlice())) && want.Zone == ip.Zone() {
+				return true
+			}
+		}
+		return false
+	}
+	host, port, err := ParseAddr(got.String())
+	if err != nil || want.Port != 0 && want.Port != port {
+		return false
+	}
+	if wildcard {
+		return true
+	}
+	ip, zone, _ := strings.Cut(host, "%")
+	return want.IP.Equal(net.ParseIP(ip)) && want.Zone == zone
+}
+
 func newConnectionPool() *ConnectionPool {
 	p := &ConnectionPool{}
 	p.init()
@@ -42,6 +79,36 @@ func newConnectionPool() *ConnectionPool {
 func (p *ConnectionPool) init() {
 	p.done = make(chan struct{})
 	p.m = make(map[string]Connection)
+}
+
+// A requested wildcard may choose either family, but an existing UDP
+// listener is already bound. Apply the same check to remote aliases.
+func matchesSocket(local, remote Addr, got net.Addr) bool {
+	if addr, ok := got.(*net.UDPAddr); ok && len(remote.IP) != 0 && (addr.IP.To4() != nil) != (remote.IP.To4() != nil) {
+		return false
+	}
+	return matchesLocal(local, got)
+}
+
+// A UDP listener can be indexed solely by its concrete local address.
+// Only consider local keys and sockets that can reach the requested family.
+func (p *ConnectionPool) udpLocal(local, remote Addr) Connection {
+	// A remote alias can have the same textual key as a requested bind.
+	if c := p.getUnref(local.String()); c != nil && matchesSocket(local, remote, c.LocalAddr()) {
+		return c
+	}
+	if len(local.IP) != 0 && !local.IP.IsUnspecified() {
+		return nil
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	for key, c := range p.m {
+		addr, ok := c.LocalAddr().(*net.UDPAddr)
+		if ok && addr.Port == local.Port && key == addr.String() && matchesSocket(local, remote, addr) && !connectionClosed(c) {
+			return c
+		}
+	}
+	return nil
 }
 
 func (p *ConnectionPool) addSingleflight(raddr Addr, laddr Addr, reuse, reuseByLocalAddr bool, do func() (Connection, error)) (Connection, error) {
@@ -69,11 +136,14 @@ func (p *ConnectionPool) addSingleflightAttempt(ctx context.Context, raddr, ladd
 		laddrStr := laddr.String()
 		// We create or return existing
 		resultCh := p.sf.DoChan(laddrStr+a, func() (any, error) {
-			key := a
+			var c Connection
 			if reuseByLocalAddr && laddr.Port > 0 {
-				key = laddrStr
+				c = p.udpLocal(laddr, raddr)
 			}
-			if c := p.getUnref(key); c != nil && (laddr.IP == nil || laddr.Port == 0 || c.LocalAddr().String() == laddrStr) {
+			if c == nil {
+				c = p.getUnref(a)
+			}
+			if c != nil && matchesSocket(laddr, raddr, c.LocalAddr()) {
 				return c, nil
 			}
 

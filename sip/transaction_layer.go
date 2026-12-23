@@ -140,8 +140,7 @@ func (txl *TransactionLayer) terminateClientTransactions(conn Connection) {
 	txl.clientTransactions.mu.RLock()
 	for _, tx := range txl.clientTransactions.items {
 		if tx.conn == conn {
-			go tx.spinFsmWithError(client_input_transport_err,
-				fmt.Errorf("connection closed: %w", ErrTransactionTransport))
+			go tx.connectionClosed(fmt.Errorf("connection closed: %w", ErrTransactionTransport))
 		}
 	}
 	txl.clientTransactions.mu.RUnlock()
@@ -437,6 +436,10 @@ func (txl *TransactionLayer) clientTxRequest(ctx context.Context, req *Request, 
 		return nil, fmt.Errorf("client transcation failed to request connection: %w", err)
 	}
 
+	return txl.registerClient(req, key, conn, nil)
+}
+
+func (txl *TransactionLayer) registerClient(req *Request, key ClientTxKey, conn Connection, branch *failoverBranch) (*ClientTx, error) {
 	txl.clientTransactions.lock()
 	if txl.stopping.Load() {
 		txl.clientTransactions.unlock()
@@ -451,7 +454,7 @@ func (txl *TransactionLayer) clientTxRequest(ctx context.Context, req *Request, 
 		}
 		return nil, fmt.Errorf("client transaction %q already exists", key)
 	}
-	tx := NewClientTx(key.String(), req, conn, txl.log, txl.timers)
+	tx := newClientTx(key.String(), req, conn, txl.log, branch, txl.timers)
 
 	txl.clientTransactions.items[key] = tx
 	tx.onClosed = func() { txl.clientTransactions.drop(key) }
