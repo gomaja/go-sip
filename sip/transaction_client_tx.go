@@ -158,15 +158,13 @@ func (tx *ClientTx) OnRetransmission(f FnTxResponse) bool {
 }
 
 func (tx *ClientTx) registerOnResponse(f FnTxResponse) {
-	if tx.onRetransmission != nil {
-		prev := tx.onRetransmission
-		tx.onRetransmission = func(r *Response) {
+	prev := tx.onRetransmission
+	tx.onRetransmission = func(r *Response) {
+		if prev != nil {
 			prev(r)
-			f(r)
 		}
-		return
+		_ = callHandler(tx.log, "retransmission", func() { f(r) })
 	}
-	tx.onRetransmission = f
 }
 
 // Cancel cancels client transaction by sending CANCEL request

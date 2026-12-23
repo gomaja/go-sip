@@ -78,7 +78,7 @@ func SIPTLSConfig(base *tls.Config, domain string) *tls.Config {
 	}
 	// crypto/tls's HTTPS hostname policy permits wildcards and rejects SIP URI
 	// SANs. Replace only that policy; perform chain and EKU verification below.
-	conf.InsecureSkipVerify = true
+	conf.InsecureSkipVerify = true // #nosec G402 -- VerifyConnection checks the chain, usage and SIP identity (RFC 5922 §§7.1–7.3).
 	conf.VerifyConnection = func(cs tls.ConnectionState) error {
 		if len(cs.PeerCertificates) == 0 {
 			return fmt.Errorf("TLS peer supplied no certificate")

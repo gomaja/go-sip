@@ -216,15 +216,13 @@ func (tx *ServerTx) OnCancel(f FnTxCancel) bool {
 }
 
 func (tx *ServerTx) registerOnCancel(f FnTxCancel) {
-	if tx.onCancel != nil {
-		prev := tx.onCancel
-		tx.onCancel = func(r *Request) {
+	prev := tx.onCancel
+	tx.onCancel = func(r *Request) {
+		if prev != nil {
 			prev(r)
-			f(r)
 		}
-		return
+		_ = callHandler(tx.log, "cancel", func() { f(r) })
 	}
-	tx.onCancel = f
 }
 
 // Choose the right FSM init function depending on request method.
@@ -360,7 +358,7 @@ func (tx *ServerTx) prepareResponse(res *Response) (*Response, error) {
 	hook := tx.responseHook
 	tx.hookMu.RUnlock()
 	if hook != nil {
-		if err := hook(prepared); err != nil {
+		if err := callResponseHook(tx.log, hook, prepared); err != nil {
 			return nil, err
 		}
 	}

@@ -288,6 +288,48 @@ func TestServerMiddlewareAutomaticTryingCancelAndRetransmission(t *testing.T) {
 	require.NoError(t, srv.Shutdown(context.Background()))
 }
 
+func TestCancelResponseMiddlewarePanicDrainsTransaction(t *testing.T) {
+	srv := newLifecycleServer(t)
+	final := make(chan int, 1)
+	srv.UseResponse(func(_ context.Context, req *sip.Request, res *sip.Response) error {
+		if req.IsCancel() && !res.IsProvisional() {
+			final <- res.StatusCode
+			panic("CANCEL response middleware")
+		}
+		return nil
+	})
+	listener, err := net.ListenPacket("udp", "127.0.0.1:0")
+	require.NoError(t, err)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		testServe(t, func() error { return srv.ServeUDP(listener) })
+	}()
+	defer func() {
+		testClose(t, listener)
+		<-done
+	}()
+	client, err := net.Dial("udp", listener.LocalAddr().String())
+	require.NoError(t, err)
+	defer testClose(t, client)
+	req := createSimpleRequest(sip.CANCEL, sip.Uri{Host: "127.0.0.1"}, sip.Uri{Host: "bob.invalid"}, "UDP")
+	_, err = client.Write([]byte(req.String()))
+	require.NoError(t, err)
+	select {
+	case status := <-final:
+		require.Equal(t, 481, status)
+	case <-time.After(time.Second):
+		t.Fatal("CANCEL response middleware was not called")
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	require.NoError(t, srv.UserAgent.Shutdown(ctx))
+	srv.mu.Lock()
+	defer srv.mu.Unlock()
+	require.Zero(t, srv.active)
+}
+
 func TestServerMiddlewareHookedHandlerContextAndReentrantResponse(t *testing.T) {
 	srv := newLifecycleServer(t)
 	req := createSimpleRequest(sip.INVITE, sip.Uri{Host: "alice.invalid"}, sip.Uri{Host: "bob.invalid"}, "UDP")

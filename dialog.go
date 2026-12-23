@@ -444,12 +444,17 @@ func (d *Dialog) doRequest(ctx context.Context, req *sip.Request, client *Client
 			}
 			template := ack.Clone()
 			tx.OnRetransmission(func(r *sip.Response) {
-				if !r.IsSuccess() {
+				if r == nil || !r.IsSuccess() {
+					return
+				}
+				// RFC 3261 §13.2.2.4 requires a dialog identity for ACK replay.
+				originalTo, to := res.To(), r.To()
+				if originalTo == nil || to == nil {
 					return
 				}
 				replay := template.Clone()
-				originalTag, _ := res.To().Params.Get("tag")
-				tag, _ := r.To().Params.Get("tag")
+				originalTag, _ := originalTo.Params.Get("tag")
+				tag, _ := to.Params.Get("tag")
 				if tag != originalTag {
 					replay = makeACK(req, r)
 				}
