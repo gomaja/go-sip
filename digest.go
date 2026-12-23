@@ -2,8 +2,11 @@ package gosip
 
 import (
 	"bytes"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -260,23 +263,24 @@ type DigestVerifierConfig struct {
 	AllowMD5   bool
 	Proxy      bool
 	NonceTTL   time.Duration
-	MaxNonces  int
+	// MaxNonces bounds authenticated replay entries. Challenges are stateless.
+	MaxNonces int
 	// Now permits deterministic expiration tests. It must be safe concurrently.
 	Now func() time.Time
 }
 
 type digestNonce struct {
-	expires   time.Time
-	algorithm string
-	counts    map[string]int
+	expires time.Time
+	counts  map[string]int
 }
 
 // DigestVerifier checks credentials in constant time and commits replay state
 // only after successful verification (RFC 7616 §§3.4, 3.6, 5.4).
 type DigestVerifier struct {
-	config DigestVerifierConfig
-	mu     sync.Mutex
-	nonces map[string]*digestNonce
+	config   DigestVerifierConfig
+	nonceKey [32]byte
+	mu       sync.Mutex
+	nonces   map[string]*digestNonce
 }
 
 func NewDigestVerifier(config DigestVerifierConfig) (*DigestVerifier, error) {
@@ -315,35 +319,63 @@ func NewDigestVerifier(config DigestVerifierConfig) (*DigestVerifier, error) {
 	if config.Now == nil {
 		config.Now = time.Now
 	}
-	return &DigestVerifier{config: config, nonces: make(map[string]*digestNonce)}, nil
+	v := &DigestVerifier{config: config, nonces: make(map[string]*digestNonce)}
+	if _, err := rand.Read(v.nonceKey[:]); err != nil {
+		return nil, err
+	}
+	return v, nil
 }
 
-// Challenge issues fresh independent nonces for each algorithm. Set stale only
-// when a previously valid nonce expired, rather than for incorrect credentials.
+// RFC 7616 §3.3 and RFC 8760 §2. An opaque nonce authenticates the
+// expiration (Unix nanoseconds), algorithm identifier and 128 random bits.
+const noncePayloadSize = 8 + 1 + 16
+
+func (v *DigestVerifier) nonceMAC(payload []byte) []byte {
+	mac := hmac.New(sha256.New, v.nonceKey[:])
+	mac.Write(payload)
+	return mac.Sum(nil)
+}
+
+func (v *DigestVerifier) verifyNonce(nonce, algorithm string) (time.Time, error) {
+	if len(nonce) != 2*(noncePayloadSize+sha256.Size) {
+		return time.Time{}, ErrAuthStaleNonce
+	}
+	raw, err := hex.DecodeString(nonce)
+	// Only accept the issued spelling: replay entries are keyed by the wire value.
+	if err != nil || nonce != strings.ToLower(nonce) {
+		return time.Time{}, ErrAuthStaleNonce
+	}
+	if !hmac.Equal(raw[noncePayloadSize:], v.nonceMAC(raw[:noncePayloadSize])) {
+		return time.Time{}, ErrAuthStaleNonce
+	}
+	if raw[8] != byte(digestRank(algorithm, v.config.AllowMD5)) {
+		return time.Time{}, ErrAuthRejected
+	}
+	expires := time.Unix(0, int64(binary.BigEndian.Uint64(raw[:8])))
+	if !v.config.Now().Before(expires) {
+		return time.Time{}, ErrAuthStaleNonce
+	}
+	return expires, nil
+}
+
+// Challenge issues independent nonces for each algorithm. Pass stale=true
+// on ErrAuthStaleNonce, including when replay state cannot be reserved.
 func (v *DigestVerifier) Challenge(stale bool) ([]sip.Header, error) {
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	now := v.config.Now()
-	for n, s := range v.nonces {
-		if !now.Before(s.expires) {
-			delete(v.nonces, n)
-		}
-	}
-	if len(v.nonces)+len(v.config.Algorithms) > v.config.MaxNonces {
-		return nil, fmt.Errorf("digest: nonce store full")
-	}
+	expires := v.config.Now().Add(v.config.NonceTTL)
 	headers := make([]sip.Header, 0, len(v.config.Algorithms))
 	name := "WWW-Authenticate"
 	if v.config.Proxy {
 		name = "Proxy-Authenticate"
 	}
 	for _, a := range v.config.Algorithms {
-		var raw [32]byte
-		if _, err := rand.Read(raw[:]); err != nil {
+		var raw [noncePayloadSize + sha256.Size]byte
+		binary.BigEndian.PutUint64(raw[:8], uint64(expires.UnixNano()))
+		raw[8] = byte(digestRank(a, v.config.AllowMD5))
+		if _, err := rand.Read(raw[9:noncePayloadSize]); err != nil {
 			return nil, err
 		}
+		copy(raw[noncePayloadSize:], v.nonceMAC(raw[:noncePayloadSize]))
 		nonce := hex.EncodeToString(raw[:])
-		v.nonces[nonce] = &digestNonce{expires: now.Add(v.config.NonceTTL), algorithm: a, counts: make(map[string]int)}
 		c := digest.Challenge{Realm: v.config.Realm, Nonce: nonce, Algorithm: a, QOP: v.config.QOP, Stale: stale}
 		headers = append(headers, sip.NewHeader(name, c.String()))
 	}
@@ -375,21 +407,14 @@ func (v *DigestVerifier) Verify(req *sip.Request, lookup func(username string) (
 	if c.Realm != v.config.Realm || c.URI != req.Recipient.String() || c.Userhash || c.Opaque != "" || c.Nc <= 0 || c.Cnonce == "" || !slices.Contains(v.config.QOP, c.QOP) {
 		return ErrAuthRejected
 	}
-	v.mu.Lock()
-	state := v.nonces[c.Nonce]
-	if state == nil || !v.config.Now().Before(state.expires) {
-		v.mu.Unlock()
-		return ErrAuthStaleNonce
-	}
-	algorithm := state.algorithm
-	v.mu.Unlock()
-	if c.Algorithm != algorithm {
-		return ErrAuthRejected
+	expires, err := v.verifyNonce(c.Nonce, c.Algorithm)
+	if err != nil {
+		return err
 	}
 	password, ok := lookup(c.Username)
 	// Compute even for an unknown user to avoid a shortcut through the hash work.
 	body := slices.Clone(req.Body())
-	expected, err := digest.Digest(&digest.Challenge{Realm: c.Realm, Nonce: c.Nonce, Algorithm: algorithm, QOP: []string{c.QOP}}, digest.Options{Username: c.Username, Password: password, Method: req.Method.String(), URI: req.Recipient.String(), Count: c.Nc, Cnonce: c.Cnonce, GetBody: func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(body)), nil }})
+	expected, err := digest.Digest(&digest.Challenge{Realm: c.Realm, Nonce: c.Nonce, Algorithm: c.Algorithm, QOP: []string{c.QOP}}, digest.Options{Username: c.Username, Password: password, Method: req.Method.String(), URI: req.Recipient.String(), Count: c.Nc, Cnonce: c.Cnonce, GetBody: func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(body)), nil }})
 	if err != nil {
 		return ErrAuthRejected
 	}
@@ -403,16 +428,33 @@ func (v *DigestVerifier) Verify(req *sip.Request, lookup func(username string) (
 	}
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	// Expiration and replay checks are repeated at commit after password lookup.
-	if v.nonces[c.Nonce] != state || !v.config.Now().Before(state.expires) {
+	// A password lookup can outlast the nonce. Commit the count atomically
+	// and never evict a live entry to admit a new nonce (RFC 7616 §5.4).
+	now := v.config.Now()
+	if !now.Before(expires) {
 		return ErrAuthStaleNonce
+	}
+	state := v.nonces[c.Nonce]
+	if state == nil {
+		if len(v.nonces) >= v.config.MaxNonces {
+			for n, entry := range v.nonces {
+				if !now.Before(entry.expires) {
+					delete(v.nonces, n)
+				}
+			}
+			if len(v.nonces) >= v.config.MaxNonces {
+				return ErrAuthStaleNonce
+			}
+		}
+		state = &digestNonce{expires: expires, counts: make(map[string]int)}
+		v.nonces[c.Nonce] = state
 	}
 	key := c.Username
 	if c.Nc <= state.counts[key] {
 		return ErrAuthReplay
 	}
 	if state.counts[key] == 0 && len(state.counts) >= 1024 {
-		return ErrAuthRejected
+		return ErrAuthStaleNonce
 	}
 	state.counts[key] = c.Nc
 	return nil

@@ -130,7 +130,7 @@ func (t *TransportUDP) readUDPConnection(conn *UDPConnection, raddr string, ladd
 }
 
 func (t *TransportUDP) readListenerConnection(conn *UDPConnection, laddr string, handler MessageHandler) {
-	buf := make([]byte, TransportBufferReadSize)
+	buf := make([]byte, udpReceiveBufferSize)
 	defer func() {
 		if err := t.pool.CloseAndDelete(conn, laddr); err != nil {
 			t.log.Warn("connection pool not clean cleanup", "error", err)
@@ -138,21 +138,25 @@ func (t *TransportUDP) readListenerConnection(conn *UDPConnection, laddr string,
 	}()
 	defer t.log.Debug("Read listener connection stopped", "laddr", laddr)
 
+	var delay retryDelay
 	for {
 		num, raddr, err := conn.ReadFrom(buf)
 		if err != nil {
-			if errors.Is(err, net.ErrClosed) {
+			if errors.Is(err, net.ErrClosed) || errors.Is(err, context.Canceled) {
 				t.log.Debug("Read connection closed", "laddr", laddr, "error", err)
 				return
 			}
-			// Windows reports an error when a datagram exceeds the read buffer.
+			// Windows has already discarded an oversized datagram.
 			if isRecvMsgSizeErr(err) {
 				continue
 			}
-			t.log.Error("Read connection error", "laddr", laddr, "error", err)
-			return
+			t.log.Warn("UDP read failed, retrying", "laddr", laddr, "error", err)
+			if !delay.wait(t.pool.done) {
+				return
+			}
+			continue
 		}
-
+		delay = 0
 		data := buf[:num]
 		if len(bytes.Trim(data, "\x00")) == 0 {
 			continue
@@ -166,7 +170,7 @@ func (t *TransportUDP) readListenerConnection(conn *UDPConnection, laddr string,
 			}, data)
 			if err != nil {
 				t.log.Error("Read filter error", "laddr", laddr, "raddr", rastr, "error", err)
-				return
+				continue
 			}
 			if len(filtered) == 0 {
 				continue

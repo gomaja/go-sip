@@ -44,6 +44,10 @@ func (c *UDPConn) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
 
 	n, err = c.Reader.Read(p)
 	c.mu.Unlock()
+	// Exhausting a finite fixture simulates closing the packet socket.
+	if n == 0 && errors.Is(err, io.EOF) {
+		err = net.ErrClosed
+	}
 	return n, addr, err
 }
 

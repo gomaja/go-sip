@@ -176,14 +176,10 @@ func (t *TransportWS) Serve(l net.Listener, handler MessageHandler) error {
 	log.Debug("begin listening on", "network", t.Network(), "laddr", l.Addr().String())
 
 	for {
-		conn, err := l.Accept()
+		conn, err := acceptWithRetry(l.Accept, t.pool.done, t.log)
 		if err != nil {
-			if !errors.Is(err, net.ErrClosed) {
-				log.Error("Failed to accept connection", "error", err)
-			}
 			return err
 		}
-
 		release, ok := t.reserve()
 		if !ok {
 			_ = conn.Close()
@@ -531,13 +527,6 @@ func (c *WSConnection) invalidate() {
 // Read assembles a complete message, bounded across all fragments (RFC 7118 §4.2).
 // A buffer too small for the complete payload is an explicit overflow error.
 func (c *WSConnection) Read(b []byte) (int, error) {
-	c.mu.Lock()
-	c.absoluteReadDeadline = time.Time{}
-	if c.messageTimeout > 0 {
-		c.absoluteReadDeadline = time.Now().Add(c.messageTimeout)
-	}
-	deadline := c.absoluteReadDeadline
-	c.mu.Unlock()
 	if err := c.refreshReadDeadline(); err != nil {
 		return 0, err
 	}
@@ -594,8 +583,12 @@ func (c *WSConnection) Read(b []byte) (int, error) {
 		if h.OpCode != ws.OpText && h.OpCode != ws.OpBinary {
 			return 0, fmt.Errorf("unexpected WebSocket opcode %d", h.OpCode)
 		}
-		// RFC 3261 §26.1.5: a trickled fragmented message has an absolute budget.
-		if !deadline.IsZero() {
+		// RFC 6455 §5.4 and RFC 7118 §4.2. Only the initial data frame
+		// starts the absolute budget, which covers all continuations.
+		if c.messageTimeout > 0 {
+			c.mu.Lock()
+			c.absoluteReadDeadline = time.Now().Add(c.messageTimeout)
+			c.mu.Unlock()
 			if err := c.refreshReadDeadline(); err != nil {
 				return 0, err
 			}
@@ -718,9 +711,9 @@ func (c *WSConnection) refreshReadDeadline() error {
 		deadline = time.Now().Add(c.readTimeout)
 	}
 	c.mu.RLock()
+	defer c.mu.RUnlock()
 	pong := c.pongDeadline
 	absolute := c.absoluteReadDeadline
-	c.mu.RUnlock()
 	if !absolute.IsZero() && (deadline.IsZero() || absolute.Before(deadline)) {
 		deadline = absolute
 	}

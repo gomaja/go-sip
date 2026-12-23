@@ -62,7 +62,7 @@ func invalidWireText(s string) bool { return strings.ContainsAny(s, "\r\n\x00") 
 
 // Parameter budgets are checked before dispatching any registered header parser,
 // including address/extension parsers and application supplied parsers.
-func checkParameterBudget(s string, limit int) error {
+func checkParameterBudget(s string, limit, headersLeft int) error {
 	if limit <= 0 {
 		return nil
 	}
@@ -122,9 +122,17 @@ func checkParameterBudget(s string, limit int) error {
 		}
 		switch c {
 		case ',':
+			// Stop before validating URIs beyond the expanded header budget.
+			switch name {
+			case "contact", "route", "record-route", "refer-to", "via":
+				headersLeft--
+				if headersLeft == 0 {
+					return ErrHeaderBudget
+				}
+			}
 			count = initial
 		case ';':
-			if strings.Trim(value[i+1:], " \t") != "" {
+			if strings.TrimLeft(value[i+1:], " \t") != "" {
 				count++
 			}
 			if count > limit {

@@ -28,6 +28,7 @@ type ConnectionPool struct {
 	// TODO consider sync.Map way with atomic checks to reduce mutex contention
 	mu     sync.RWMutex
 	closed bool
+	done   chan struct{}
 	m      map[string]Connection
 	sf     singleflight.Group
 }
@@ -39,6 +40,7 @@ func newConnectionPool() *ConnectionPool {
 }
 
 func (p *ConnectionPool) init() {
+	p.done = make(chan struct{})
 	p.m = make(map[string]Connection)
 }
 
@@ -257,6 +259,9 @@ func (p *ConnectionPool) deleteIfCurrentLocked(addr string, c Connection) {
 // Clear will clear all connection from pool and close them
 func (p *ConnectionPool) Clear() error {
 	p.mu.Lock()
+	if !p.closed && p.done != nil {
+		close(p.done)
+	}
 	p.closed = true
 	connections := make(map[Connection]struct{}, len(p.m))
 	for _, c := range p.m {

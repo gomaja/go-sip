@@ -108,21 +108,6 @@ func parseAddressValueLimit(s string, uri *Uri, params *HeaderParams, limit int)
 	return display, nil
 }
 
-func firstAddressValue(s string) (string, int, error) {
-	values, err := splitQuoted(s, ',')
-	if err != nil {
-		return "", -1, err
-	}
-	if len(values) == 0 || trimSWS(values[0]) == "" {
-		return "", -1, fmt.Errorf("empty address list entry")
-	}
-	boundary := -1
-	if len(values) > 1 {
-		boundary = len(values[0])
-	}
-	return values[0], boundary, nil
-}
-
 // headerParserTo generates ToHeader
 func headerParserTo(headerName []byte, headerText string) (header Header, err error) {
 	h := &ToHeader{}
@@ -183,7 +168,7 @@ func headerParserContact(headerName []byte, headerText string) (header Header, e
 
 // parseContactHeader generates ContactHeader
 func parseContactHeader(headerText string, h *ContactHeader) error {
-	value, boundary, err := firstAddressValue(headerText)
+	value, boundary, err := firstListValue(headerText)
 	if err != nil {
 		return err
 	}
@@ -199,8 +184,6 @@ func parseContactHeader(headerText string, h *ContactHeader) error {
 }
 
 func headerParserRoute(headerName []byte, headerText string) (header Header, err error) {
-	// Append a comma to simplify the parsing code; we split address sections
-	// on commas, so use a comma to signify the end of the final address section.
 	h := RouteHeader{}
 	return &h, parseRouteHeader(headerText, &h)
 }
@@ -212,8 +195,6 @@ func parseRouteHeader(headerText string, h *RouteHeader) error {
 
 // parseRouteHeader generates RecordRouteHeader
 func headerParserRecordRoute(headerName []byte, headerText string) (header Header, err error) {
-	// Append a comma to simplify the parsing code; we split address sections
-	// on commas, so use a comma to signify the end of the final address section.
 	h := RecordRouteHeader{}
 	return &h, parseRecordRouteHeader(headerText, &h)
 }
@@ -257,7 +238,7 @@ func parseReferredByHeader(headerText string, h *ReferredByHeader) error {
 }
 
 func parseRouteAddress(headerText string, address *Uri) error {
-	value, boundary, err := firstAddressValue(headerText)
+	value, boundary, err := firstListValue(headerText)
 	if err != nil {
 		return err
 	}
