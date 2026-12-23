@@ -14,12 +14,13 @@ import (
 
 // Request RFC 3261 - 7.1.
 type Request struct {
-	localTag  *requestLocalTag
-	nextHop   *Uri
-	route     *resolvedRoute
-	routeConn Connection
-	attempts  *failoverTransaction
-	keepRoute bool
+	localTag     *requestLocalTag
+	nextHop      *Uri
+	route        *resolvedRoute
+	routeConn    Connection
+	attempts     *failoverTransaction
+	keepRoute    bool
+	viaSelection viaTransportSelection
 	MessageData
 	Method    RequestMethod
 	Recipient Uri
@@ -38,6 +39,25 @@ type Request struct {
 	TransportDiscovery bool
 	// raddr is the wire address for datagrams and response routing.
 	raddr Addr
+}
+
+// RFC 3261 §18.1.1 requires the wire Via to identify the selected transport.
+// Keep the input for the next RFC 3263 §4.1 lookup unless the caller edits
+// or replaces that Via. A temporary MTU fallback can override even an explicit Via.
+type viaTransportSelection struct {
+	header             *ViaHeader
+	original, selected string
+}
+
+func (req *Request) selectViaTransport(via *ViaHeader, network string) {
+	if via.Transport == network {
+		return
+	}
+	s := &req.viaSelection
+	if s.header != via || s.selected != via.Transport {
+		s.header, s.original = via, via.Transport
+	}
+	s.selected, via.Transport = network, network
 }
 
 // NewRequest creates base for building sip Request
@@ -308,8 +328,18 @@ func cloneRequest(req *Request) *Request {
 	}
 	newReq.SetBody(slices.Clone(req.Body()))
 	newReq.SetTransport(req.MessageData.Transport())
-	if req.attempts != nil {
-		newReq.SetTransport(req.Transport())
+	if s := req.viaSelection; s.header != nil && s.header == req.Via() {
+		s.header = newReq.Via()
+		newReq.viaSelection = s
+	}
+	// A live failover branch can differ from the first Via. Its transport
+	// is a wire selection, never an explicit SetTransport on the clone.
+	if f := req.attempts; f != nil && newReq.Via() != nil {
+		f.mu.Lock()
+		if !f.finished {
+			newReq.selectViaTransport(newReq.Via(), f.currentLocked().Origin().Transport())
+		}
+		f.mu.Unlock()
 	}
 	newReq.SetSource(req.Source())
 	newReq.SetDestination(req.MessageData.Destination())

@@ -35,6 +35,10 @@ func TestM5BUpdateGlareRetriesWithNewSequence(t *testing.T) {
 	require.NotEqual(t, requests[0].Via().Value(), requests[1].Via().Value())
 	require.Equal(t, "early.example", requests[1].Recipient.Host, "491 must not commit target refresh")
 	require.Equal(t, "refreshed.example", session.remoteTarget.Host)
+	bye := sip.NewRequest(sip.BYE, sip.Uri{})
+	session.buildReq(bye)
+	require.Equal(t, "refreshed.example", bye.NextHop().Host)
+	require.Empty(t, bye.MessageData.Transport())
 }
 
 func TestM5BRejectedUpdatePreservesRemoteTarget(t *testing.T) {
@@ -71,6 +75,33 @@ func TestM5BCancelCarriesMandatoryHeadersAndOwnsURI(t *testing.T) {
 	require.Equal(t, "tcp", inv.Recipient.UriParams.GetOr("transport", ""))
 	*cancel.MaxForwards() = 0
 	require.EqualValues(t, 25, inv.MaxForwards().Val())
+}
+
+func TestDialogPartialCancel(t *testing.T) {
+	inv, _, _ := createTestInvite(t, "sip:peer@example.com", "TCP", "127.0.0.1")
+	res := sip.NewResponseFromRequest(inv, 200, "OK", nil)
+	client := &DialogClientSession{Dialog: Dialog{InviteRequest: inv, InviteResponse: res}, UA: &DialogUA{}}
+	server := &DialogServerSession{Dialog: Dialog{InviteRequest: inv, InviteResponse: res}, ua: &DialogUA{}}
+	client.Init()
+	server.Init()
+	for side, build := range map[string]func(*sip.Request){"client": client.buildReq, "server": server.buildReq} {
+		reinvite := sip.NewRequest(sip.INVITE, inv.Recipient)
+		build(reinvite)
+		reinvite.AppendHeader(inv.Via().Clone())
+		reinvite.CSeq().SeqNo = 42
+		for _, missing := range []string{"From", "To", "Call-ID"} {
+			t.Run(side+"/"+missing, func(t *testing.T) {
+				cancel := sip.NewCancelRequest(reinvite)
+				require.True(t, cancel.RemoveHeader(missing))
+				build(cancel)
+				require.Equal(t, reinvite.From(), cancel.From())
+				require.Equal(t, reinvite.To(), cancel.To())
+				require.Equal(t, reinvite.CallID(), cancel.CallID())
+				require.Equal(t, reinvite.Via(), cancel.Via())
+				require.Equal(t, &sip.CSeqHeader{SeqNo: 42, MethodName: sip.CANCEL}, cancel.CSeq())
+			})
+		}
+	}
 }
 
 func TestM5BInfoAdvertisementCommitsAfterAcceptance(t *testing.T) {

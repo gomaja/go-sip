@@ -297,6 +297,46 @@ func TestRoutingSecureDiscovery(t *testing.T) {
 	}
 }
 
+func TestRoutingReuseViaTransport(t *testing.T) {
+	dns := &resolverDNSStub{
+		srvs: map[string][]*net.SRV{"//service.test.": {{Target: "peer.test.", Port: 5060}}},
+		ips:  map[string][]net.IPAddr{"peer.test.": resolverIPs("192.0.2.1"), "peer.test": resolverIPs("192.0.2.1")},
+	}
+	records := resolverNAPTRStub{{Flags: "s", Service: "SIP+D2T", Replacement: "service.test."}}
+	l := NewTransportLayer(nil, nil, nil, WithTransportLayerResolver(&DNSResolver{DNS: dns, NAPTR: records}))
+	defer func() { _ = l.Close() }()
+	l.tcp.pool.Add("192.0.2.1:5060", &m4Connection{})
+	l.udp.pool.Add("192.0.2.1:5060", &m4Connection{})
+	req := NewRequest(OPTIONS, Uri{Host: "peer.test"})
+	req.AppendHeader(&ViaHeader{Host: "local.test", Port: 5060})
+	connect := func(r *Request, want string) {
+		t.Helper()
+		c, err := l.ClientRequestConnection(t.Context(), r)
+		require.NoError(t, err)
+		defer func() { _, _ = c.TryClose() }()
+		require.Equal(t, want, r.Via().Transport)
+		require.Equal(t, want, r.Transport())
+	}
+	connect(req, "TCP")
+	records[0].Service = "SIP+D2U"
+	dns.calls = nil
+	connect(req.Clone(), "UDP")
+	connect(req, "UDP")
+	require.Equal(t, []string{"srv //service.test.", "ip peer.test.", "srv //service.test.", "ip peer.test."}, dns.calls)
+
+	// A replacement Via with the same wire value is a new constraint.
+	records[0].Service = "SIP+D2T"
+	req.RemoveHeader("Via")
+	req.AppendHeader(&ViaHeader{Transport: "UDP", Host: "local.test", Port: 5060})
+	connect(req, "UDP")
+
+	// A temporary MTU fallback must not replace an explicit Via constraint.
+	l.udpMTU = 1
+	connect(req, "TCP")
+	l.udpMTU = 1300
+	connect(req, "UDP")
+}
+
 func TestRoutingClosedFlowWithoutPeer(t *testing.T) {
 	l := NewTransportLayer(nil, nil, nil)
 	defer func() { _ = l.Close() }()
@@ -356,7 +396,7 @@ func TestRoutingWildcardSockets(t *testing.T) {
 		for _, bind := range []net.IP{net.IPv4zero, net.IPv6zero} {
 			t.Run(network+"/"+bind.String(), func(t *testing.T) {
 				addr := "127.0.0.1:0"
-				if bind.To4() != nil {
+				if bind.To4() == nil {
 					addr = "[::1]:0"
 				}
 				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)

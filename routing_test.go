@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/gomaja/go-sip/sip"
+	"github.com/gomaja/go-sip/siptest"
 	"github.com/stretchr/testify/require"
 )
 
@@ -470,9 +471,15 @@ func TestRoutingMixedTransportDigest(t *testing.T) {
 			require.Equal(t, source.IP.String(), b.Via().Host)
 			require.Equal(t, addr.String(), req.Destination())
 			require.Equal(t, "UDP", req.Transport())
+			snapshot := req.Clone()
+			require.Equal(t, "UDP", snapshot.Transport())
+			require.Empty(t, snapshot.MessageData.Transport())
 			bye := sip.NewRequest(sip.BYE, sip.Uri{Host: "target.test"})
 			inheritDialogTransport(bye, req)
-			require.Equal(t, "UDP", bye.MessageData.Transport())
+			require.Empty(t, bye.MessageData.Transport(), "a domain can discover a new transport")
+			direct := sip.NewRequest(sip.BYE, sip.Uri{Host: addr.IP.String(), Port: addr.Port})
+			inheritDialogTransport(direct, req)
+			require.Equal(t, "UDP", direct.MessageData.Transport())
 			authenticate, authorization := "WWW-Authenticate", "Authorization"
 			if code == 407 {
 				authenticate, authorization = "Proxy-Authenticate", "Proxy-Authorization"
@@ -943,6 +950,79 @@ func TestCancelDuringInviteWrite(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDialogDirectTransport(t *testing.T) {
+	for _, transport := range []string{"TCP", "TLS"} {
+		t.Run(transport, func(t *testing.T) {
+			inv, _, _ := createTestInvite(t, "sip:peer@example.test", transport, "127.0.0.1:5060")
+			res := sip.NewResponseFromRequest(inv, 200, "OK", nil)
+			s := &DialogClientSession{Dialog: Dialog{InviteRequest: inv, InviteResponse: res}, UA: &DialogUA{}}
+			s.Init()
+			contact := &sip.ContactHeader{}
+			res.AppendHeader(contact)
+			for _, target := range []sip.Uri{{Host: "127.0.0.1"}, {Host: "::1"}, {Host: "peer.test", Port: 5090}} {
+				contact.Address = target
+				bye := newByeRequestUAC(inv, res, nil)
+				s.buildReq(bye)
+				for _, req := range []*sip.Request{bye, s.buildDialogACK(inv, res)} {
+					require.Empty(t, req.Flow)
+					require.Equal(t, transport, req.Transport())
+				}
+			}
+			contact.Address = sip.Uri{Host: "new.test"}
+			ack := s.buildDialogACK(inv, res)
+			require.Empty(t, ack.MessageData.Transport())
+			s.applyRequestOptions(ack, []DialogRequestOption{WithDialogFlow("edge")})
+			require.Equal(t, transport, ack.Transport())
+		})
+	}
+}
+
+type dialogDNS struct {
+	routingDNS
+	port    uint16
+	lookups []string
+}
+
+func (d *dialogDNS) LookupNAPTR(_ context.Context, host string) ([]sip.NAPTRRecord, error) {
+	d.lookups = append(d.lookups, host)
+	return []sip.NAPTRRecord{{Flags: "s", Service: "SIP+D2U", Replacement: "_sip._udp.new.test."}}, nil
+}
+
+func (d *dialogDNS) LookupSRV(_ context.Context, service, proto, host string) (string, []*net.SRV, error) {
+	if service != "" || proto != "" || host != "_sip._udp.new.test." {
+		return "", nil, net.ErrClosed
+	}
+	return "", []*net.SRV{{Target: "peer.test.", Port: d.port}}, nil
+}
+
+func TestDialogTargetRefreshNAPTR(t *testing.T) {
+	peer := routingSocket(t)
+	dns := &dialogDNS{port: uint16(peer.LocalAddr().(*net.UDPAddr).Port)}
+	resolver := &sip.DNSResolver{DNS: dns, NAPTR: dns}
+	client := routingClient(t, resolver.Resolve)
+	inv, _, _ := createTestInvite(t, "sip:local@example.test", "TCP", "127.0.0.1:5060")
+	inv.AppendHeader(&sip.ContactHeader{Address: sip.Uri{Host: "127.0.0.1"}})
+	s := &DialogServerSession{Dialog: Dialog{InviteRequest: inv, InviteResponse: sip.NewResponseFromRequest(inv, 200, "OK", nil)}, ua: &DialogUA{Client: client}}
+	s.Init()
+	update := inv.Clone()
+	update.Method, update.CSeq().MethodName = sip.UPDATE, sip.UPDATE
+	update.CSeq().SeqNo++
+	update.Contact().Address = sip.Uri{Host: "new.test"}
+	recorder := siptest.NewServerTxRecorder(update)
+	defer recorder.Terminate()
+	require.NoError(t, s.readUpdate(update, recorder))
+
+	tx, err := s.TransactionRequest(t.Context(), sip.NewRequest(sip.BYE, sip.Uri{}))
+	require.NoError(t, err)
+	defer tx.Terminate()
+	bye, from := readRoutingRequest(t, peer)
+	require.Equal(t, []string{"new.test"}, dns.lookups)
+	require.Equal(t, "new.test", bye.Recipient.Host)
+	require.Equal(t, "UDP", bye.Via().Transport)
+	writeRoutingResponse(t, peer, from, sip.NewResponseFromRequest(bye, 200, "OK", nil))
+	require.Equal(t, 200, routingFinal(t, tx).StatusCode)
 }
 
 func TestDialogRecordRouteOnBoundTCPFlow(t *testing.T) {

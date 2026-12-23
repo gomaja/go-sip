@@ -135,9 +135,7 @@ func (s *DialogServerSession) WriteRequest(req *sip.Request, options ...DialogRe
 }
 
 func (s *DialogServerSession) buildReq(req *sip.Request) {
-	// RFC 3261 §9.1: CANCEL already carries its INVITE's complete routing
-	// and sequence, even if a target refresh has since changed the dialog.
-	if req.IsCancel() && req.Via() != nil && req.CSeq() != nil {
+	if preparedCancel(req) {
 		return
 	}
 	if (req.IsInvite() || req.Method == sip.UPDATE || req.Method == sip.PRACK || req.Method == sip.INFO) && req.GetHeader("Recv-Info") == nil {

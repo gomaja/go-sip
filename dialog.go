@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"net/netip"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -314,11 +316,34 @@ func dialogRouteSet(headers []sip.Header, reverse bool) []sip.Uri {
 	return routes
 }
 
-// An unconstrained Record-Route normally selects its own transport (RFC 3263
-// §4.1). An explicitly bound flow already has a transport (RFC 5626 §4.3).
+// RFC 3261 §9.1: only a complete CANCEL can bypass dialog construction
+// and retain its INVITE's routing across a target refresh.
+func preparedCancel(req *sip.Request) bool {
+	return req.IsCancel() && req.Via() != nil && req.From() != nil &&
+		req.To() != nil && req.CallID() != nil && req.CSeq() != nil
+}
+
+// Resolve the current next hop, including after a target refresh (RFC 3261
+// §12.2.1.1, RFC 6141 §§4.6–4.7). A bound flow already has a transport
+// (RFC 5626 §4.3).
 func inheritDialogTransport(req, invite *sip.Request) {
 	hop := req.NextHop()
-	if (req.Route() == nil || req.Flow != "") && !hop.IsEncrypted() && !hop.UriParams.Has("transport") {
+	if hop.IsEncrypted() || hop.UriParams.Has("transport") {
+		return
+	}
+	if req.Flow != "" {
+		req.SetTransport(invite.Transport())
+		return
+	}
+	if req.Route() != nil {
+		return
+	}
+	// RFC 3263 §§4–4.1: a domain without a port can discover its own
+	// transport. Preserve direct-peer compatibility where NAPTR cannot
+	// apply, including an explicit destination supplied by RewriteContact.
+	host := hop.UriParams.GetOr("maddr", hop.Host)
+	_, err := netip.ParseAddr(strings.Trim(host, "[]"))
+	if err == nil || hop.Port > 0 || req.MessageData.Destination() != "" {
 		req.SetTransport(invite.Transport())
 	}
 }

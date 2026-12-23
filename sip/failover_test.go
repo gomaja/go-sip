@@ -398,3 +398,75 @@ func TestFailoverFinalBetweenRegistrationAndInit(t *testing.T) {
 		require.Empty(t, p.wires[0].writes)
 	})
 }
+
+func TestFailoverCloneRetainsDiscovery(t *testing.T) {
+	p := newBranchPair(t)
+	p.invite.Recipient = Uri{Host: "peer.test"}
+	p.invite.TransportDiscovery = true
+	tx := p.start(t, t.Context())
+	p.respond(t, awaitRouting(t, p.wires[0].writes), 503)
+	p.respond(t, awaitRouting(t, p.wires[1].writes), 486)
+	require.Equal(t, 486, awaitRouting(t, tx.Responses()).StatusCode)
+	awaitRouting(t, tx.Done())
+
+	retry := p.invite.Clone()
+	require.Empty(t, retry.MessageData.Transport())
+	l := p.layer.Transport()
+	l.resolver = m3ResolverFunc(func(_ context.Context, target ResolveTarget) ([]ResolvedCandidate, error) {
+		require.Equal(t, ResolveTarget{Host: "peer.test"}, target)
+		return []ResolvedCandidate{{Transport: "UDP", IP: net.IPv4(192, 0, 2, 3), Port: 5060}}, nil
+	})
+	routes, err := l.resolve(t.Context(), retry)
+	require.NoError(t, err)
+	require.Equal(t, "UDP", routes[0].network)
+	require.Equal(t, "TCP", p.invite.Transport())
+}
+
+func TestFailoverEarlyFinalLimit(t *testing.T) {
+	for _, status := range []int{200, 486} {
+		t.Run(strconv.Itoa(status), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				conn := &m4Connection{}
+				tx := NewClientTx("early", testCreateNonInvite(t, "INVITE", "UDP", "early"), conn, DefaultLogger(), m4Timers())
+				defer tx.Terminate()
+				for range 65 {
+					tx.Receive(m4Response(tx, 100))
+				}
+				first := m4Response(tx, status)
+				tx.Receive(first)
+				for i := range 256 {
+					res := m4Response(tx, status)
+					res.To().Params.Add("tag", strconv.Itoa(i/2))
+					tx.Receive(res)
+				}
+				require.Equal(t, 65, len(tx.earlyResponses), "64 provisionals and the first final")
+				require.NoError(t, tx.Init())
+				for range 64 {
+					require.Equal(t, 100, awaitRouting(t, tx.Responses()).StatusCode)
+				}
+				require.Same(t, first, awaitRouting(t, tx.Responses()))
+				if status == 200 {
+					for i := range 64 {
+						require.Equal(t, strconv.Itoa(i), toTag(awaitRouting(t, tx.Responses())))
+					}
+					require.Empty(t, conn.snapshot())
+				} else {
+					synctest.Wait()
+					writes := conn.snapshot()
+					require.Len(t, writes, 65, "first ACK plus 64 retransmissions")
+					for _, msg := range writes {
+						require.True(t, msg.(*Request).IsAck())
+						require.Equal(t, first.To(), msg.To())
+					}
+				}
+				tx.Receive(m4Response(tx, status))
+				if status == 200 {
+					require.Equal(t, toTag(first), toTag(awaitRouting(t, tx.Responses())))
+				} else {
+					synctest.Wait()
+					require.Len(t, conn.snapshot(), 66)
+				}
+			})
+		})
+	}
+}

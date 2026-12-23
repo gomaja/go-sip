@@ -22,6 +22,7 @@ type ClientTx struct {
 	cleanupComplete     bool
 	deliveryChanged     chan struct{}
 	earlyResponses      []*Response
+	earlyACKs           int
 	provisionalReceived bool
 	finalReceived       bool
 	timer_a_time        time.Duration // Current duration of timer A.
@@ -120,6 +121,10 @@ func (tx *ClientTx) Init() error {
 	}
 	if !tx.finalReceived {
 		tx.deferWrite(tx.origin, func(err error) { tx.spinFsmWithError(client_input_transport_err, err) })
+	} else {
+		// No request write. The first ACK has its own control slot.
+		<-tx.ioSlots
+		tx.ioReserved = false
 	}
 	// Once the request is queued, any non-2xx ACK will follow it on the
 	// same writer. Process responses now, even while WriteMsg is running:
@@ -132,6 +137,10 @@ func (tx *ClientTx) Init() error {
 		tx.receiveUnsafe(res)
 	}
 	tx.earlyResponses = nil
+	for range tx.earlyACKs {
+		tx.ack()
+	}
+	tx.earlyACKs = 0
 	if len(tx.forks) > 0 {
 		tx.delivery <- responseDelivery{retransmission: true}
 	}
@@ -246,9 +255,11 @@ func (tx *ClientTx) Receive(res *Response) {
 			switch {
 			case last.IsSuccess() && res.IsSuccess():
 				tx.queueFork(res)
-			case !last.IsSuccess() && !res.IsSuccess():
-				// Each repeated non-2xx needs another transaction ACK.
-				tx.earlyResponses = append(tx.earlyResponses, res)
+			case !last.IsSuccess() && !res.IsSuccess() && tx.earlyACKs < cap(tx.ioSlots):
+				// RFC 6026 §8.4 (verified erratum 2539): resend the same
+				// ACK. Count pending writes up to the normal writer limit
+				// without retaining another copy of the response.
+				tx.earlyACKs++
 			}
 		}
 		tx.mu.Unlock()

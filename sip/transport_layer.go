@@ -483,7 +483,8 @@ func (l *TransportLayer) ClientRequestConnection(ctx context.Context, req *Reque
 }
 
 func (l *TransportLayer) resolve(ctx context.Context, req *Request) ([]resolvedRoute, error) {
-	if req.Via() == nil {
+	via := req.Via()
+	if via == nil {
 		return nil, fmt.Errorf("missing Via Header")
 	}
 	// RFC 3263 §4 scopes server selection to one transaction and its
@@ -492,6 +493,10 @@ func (l *TransportLayer) resolve(ctx context.Context, req *Request) ([]resolvedR
 		req.route = req.selectedRoute()
 	} else {
 		req.route, req.routeConn = nil, nil
+		if s := req.viaSelection; s.header == via && s.selected == via.Transport {
+			via.Transport = s.original
+		}
+		req.viaSelection = viaTransportSelection{}
 	}
 	req.attempts, req.keepRoute = nil, false
 	if req.route != nil {
@@ -535,7 +540,6 @@ func (l *TransportLayer) resolveTransport(ctx context.Context, req *Request, fal
 	fallback = fallback || l.needsUDPFallback(req, network)
 	if fallback {
 		network = l.udpFallback
-		via.Transport = network
 	}
 	host, port, explicit := strings.Trim(uri.Host, "[]"), uri.Port, uri.Port > 0
 	if maddr, ok := uri.UriParams.Get("maddr"); ok && maddr != "" {
@@ -632,7 +636,7 @@ func (l *TransportLayer) connect(ctx context.Context, req *Request, plan *routeP
 		}
 		via := req.Via()
 		sentHost, sentPort := via.Host, via.Port
-		via.Transport = route.network
+		req.selectViaTransport(via, route.network)
 		if err := l.overrideSentBy(c, via); err != nil {
 			_, _ = c.TryClose()
 			return nil, err
@@ -753,6 +757,9 @@ func (l *TransportLayer) routeConnection(ctx context.Context, req *Request, rout
 // Recheck pinned routes at dial time in case the local bind has changed.
 func (l *TransportLayer) routeBind(local Addr, network string, remote net.IP) (Addr, error) {
 	if network == "SCTP" {
+		if peer := l.sctp.Config.RemoteAddr; peer != nil && len(peer.IPs) != 0 {
+			remote = net.IP(peer.IPs[0].AsSlice())
+		}
 		local = l.sctp.localBind(local, remote)
 	}
 	if !matchesFamily(local.IP, remote) {
