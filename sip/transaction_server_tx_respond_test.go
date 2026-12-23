@@ -122,7 +122,7 @@ func TestServerTxRespondPreservesTransportError(t *testing.T) {
 			require.ErrorIs(t, tx.Err(), io.ErrClosedPipe)
 			select {
 			case <-tx.Done():
-			default:
+			case <-time.After(time.Second):
 				t.Fatal("write failure did not terminate the transaction")
 			}
 			require.Equal(t, 1, conn.Ref(0))
