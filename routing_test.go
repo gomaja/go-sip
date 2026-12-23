@@ -272,7 +272,8 @@ func TestRoutingPolicyBeforeSuppliedRoutes(t *testing.T) {
 
 type rejectCancelTx struct{ *bridgeTestTx }
 
-func (rejectCancelTx) OnCancel(sip.FnTxCancel) bool { return false }
+func (rejectCancelTx) OnCancel(sip.FnTxCancel) bool            { return false }
+func (rejectCancelTx) DelegateCancel(func(*sip.Request)) error { return sip.ErrTransactionCanceled }
 
 func TestRoutingProxyCancelSetup(t *testing.T) {
 	p, req := proxyTestSetup(t)
@@ -298,7 +299,10 @@ func TestRoutingProxyCancelSetup(t *testing.T) {
 	require.Zero(t, calls)
 	require.ErrorIs(t, p.HandleRequest(t.Context(), req, tx), sip.ErrTransactionCanceled)
 	require.Equal(t, 1, calls)
-	require.Empty(t, tx.result())
+	// Delegation succeeded, but setup was interrupted before any INVITE
+	// went out. Only the proxy can finish the upstream transaction.
+	require.Len(t, tx.result(), 1)
+	require.Equal(t, 487, tx.result()[0].StatusCode)
 }
 
 func routingSocket(t *testing.T) *net.UDPConn {

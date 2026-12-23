@@ -354,6 +354,10 @@ func (srv *Server) ServeWSS(l net.Listener) error {
 
 // handleRequest is handling transaction layer
 func (srv *Server) handleRequest(req *sip.Request, tx *sip.ServerTx) {
+	srv.dispatchRequest(req, tx, nil)
+}
+
+func (srv *Server) dispatchRequest(req *sip.Request, tx *sip.ServerTx, handler RequestHandler) {
 	if !srv.admit() {
 		if tx != nil {
 			tx.Terminate()
@@ -388,7 +392,10 @@ func (srv *Server) handleRequest(req *sip.Request, tx *sip.ServerTx) {
 			return
 		}
 	}
-	if err := srv.getHandler(req.Method)(ctx, req, serverTx); err != nil {
+	if handler == nil {
+		handler = srv.getHandler(req.Method)
+	}
+	if err := handler(ctx, req, serverTx); err != nil {
 		srv.log.Error("Request handler failed", "error", err)
 	}
 }
@@ -429,6 +436,18 @@ func (srv *Server) OnAck(handler RequestHandler) {
 // OnCancel registers Cancel request handler
 func (srv *Server) OnCancel(handler RequestHandler) {
 	srv.OnRequest(sip.CANCEL, handler)
+}
+
+// OnUnmatchedCancel handles each unmatched CANCEL without a server
+// transaction (RFC 3261 §16.10). A nil handler restores the UAS 481.
+func (srv *Server) OnUnmatchedCancel(handler RequestHandler) {
+	if handler == nil {
+		srv.tx.OnUnmatchedCancel(nil)
+		return
+	}
+	srv.tx.OnUnmatchedCancel(func(req *sip.Request) {
+		srv.dispatchRequest(req, nil, handler)
+	})
 }
 
 // OnBye registers Bye request handler
@@ -658,6 +677,21 @@ type responseTransaction struct {
 	server *Server
 	ctx    context.Context
 	req    *sip.Request
+}
+
+// Keep delegation optional for applications that implement ServerTransaction.
+func delegateCancel(tx sip.ServerTransaction, fn func(*sip.Request)) error {
+	d, ok := tx.(interface {
+		DelegateCancel(func(*sip.Request)) error
+	})
+	if !ok {
+		return errors.New("proxy INVITE requires a server transaction with CANCEL delegation")
+	}
+	return d.DelegateCancel(fn)
+}
+
+func (tx *responseTransaction) DelegateCancel(fn func(*sip.Request)) error {
+	return delegateCancel(tx.ServerTransaction, fn)
 }
 
 func (tx *responseTransaction) Respond(res *sip.Response) error {

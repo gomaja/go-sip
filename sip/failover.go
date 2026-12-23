@@ -289,6 +289,12 @@ func (f *failoverTransaction) Connection() Connection {
 	return f.currentLocked().Connection()
 }
 
+func (f *failoverTransaction) FinalReceived() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.currentLocked().FinalReceived()
+}
+
 func (f *failoverTransaction) OnTerminate(fn FnTxTerminate) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()

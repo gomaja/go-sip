@@ -170,6 +170,14 @@ func (tx *ClientTx) Responses() <-chan *Response {
 	return tx.responses
 }
 
+// FinalReceived includes a final accepted by the FSM but still queued for
+// delivery to the TU (RFC 6026 §8.4, verified erratum 2539).
+func (tx *ClientTx) FinalReceived() bool {
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	return tx.finalReceived
+}
+
 func (tx *ClientTx) OnRetransmission(f FnTxResponse) bool {
 	tx.mu.Lock()
 	if tx.closed {

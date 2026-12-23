@@ -289,8 +289,16 @@ func (tx *ServerTx) actConfirm() fsmInput {
 
 func (tx *ServerTx) actCancel() fsmInput {
 	r := tx.fsmCancel
-
-	if r == nil {
+	if r == nil || tx.cancelProcessed {
+		return FsmInputNone
+	}
+	tx.cancelProcessed = true
+	if onCancel := tx.onCancel; onCancel != nil {
+		tx.callbacks = append(tx.callbacks, func() error { onCancel(r); return nil })
+	}
+	// RFC 3261 §§16.7, 16.10: a proxy still needs the INVITE in
+	// Proceeding to forward a final that crossed the downstream CANCEL.
+	if tx.cancelDelegated {
 		return FsmInputNone
 	}
 
@@ -302,13 +310,7 @@ func (tx *ServerTx) actCancel() fsmInput {
 		}
 	}
 	tx.fsmResp = cancelled
-	tx.fsmErr = ErrTransactionCanceled // For now only informative
-
-	// Check is there some listener on cancel
-	onCancel := tx.onCancel
-	if onCancel != nil {
-		tx.callbacks = append(tx.callbacks, func() error { onCancel(r); return nil })
-	}
+	tx.fsmErr = ErrTransactionCanceled
 
 	return server_input_user_300_plus
 }

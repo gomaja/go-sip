@@ -32,6 +32,7 @@ type TransactionLayer struct {
 
 	clientTransactions *transactionStore[ClientTxKey, *ClientTx]
 	serverTransactions *transactionStore[ServerTxKey, *ServerTx]
+	unmatchedCancel    func(*Request) // protected by serverTransactions.mu
 
 	terminateOnConnClose       bool
 	timers                     TimerConfig
@@ -125,6 +126,20 @@ func NewTransactionLayer(tpl *TransportLayer, options ...TransactionLayerOption)
 
 func (txl *TransactionLayer) OnRequest(h TransactionRequestHandler) {
 	txl.reqHandler = h
+}
+
+// OnUnmatchedCancel opts into stateless CANCEL processing (RFC 3261 §16.10).
+// With no hook, the layer answers unmatched CANCELs with 481 (§9.2).
+func (txl *TransactionLayer) OnUnmatchedCancel(h func(*Request)) {
+	txl.serverTransactions.lock()
+	txl.unmatchedCancel = h
+	txl.serverTransactions.unlock()
+}
+
+func (txl *TransactionLayer) dispatchUnmatchedCancel(req *Request, h func(*Request)) {
+	if !txl.stopping.Load() {
+		_ = callHandler(txl.log, "unmatched CANCEL", func() { h(req) })
+	}
 }
 
 // OnConnectionClose is called when a reliable transport connection (TCP, TLS,
@@ -278,8 +293,22 @@ func (txl *TransactionLayer) rejectMalformedRequest(req *Request, reason error) 
 }
 
 func (txl *TransactionLayer) serverTxRequest(req *Request, key ServerTxKey) error {
-	if tx, exists := txl.getServerTx(key); exists {
-		return tx.Receive(req)
+	// Match retransmissions first, including a CANCEL whose INVITE has
+	// since ended. A stateless request needs no connection or transaction.
+	store := txl.serverTransactions
+	inviteKey := key
+	inviteKey.Method = INVITE
+	store.mu.RLock()
+	existing := store.items[key]
+	unmatched := txl.unmatchedCancel
+	stateless := req.IsCancel() && unmatched != nil && store.items[inviteKey] == nil
+	store.mu.RUnlock()
+	if existing != nil {
+		return existing.Receive(req)
+	}
+	if stateless {
+		go txl.dispatchUnmatchedCancel(req, unmatched)
+		return nil
 	}
 
 	// Connections are singleflight operations
@@ -309,20 +338,38 @@ func (txl *TransactionLayer) serverTxRequest(req *Request, key ServerTxKey) erro
 	}
 	tx.SetResponseHook(hook)
 
-	txl.serverTransactions.lock()
-	if existing, exists := txl.serverTransactions.items[key]; exists {
-		txl.serverTransactions.unlock()
+	store.lock()
+	if existing, exists := store.items[key]; exists {
+		store.unlock()
 		tx.Terminate()
 		return existing.Receive(req)
 	}
 	if txl.stopping.Load() {
-		txl.serverTransactions.unlock()
+		store.unlock()
 		tx.Terminate()
 		return ErrTransactionTerminated
 	}
-	tx.onClosed = func() { txl.serverTransactions.drop(key) }
+	// Match again after middleware and publish the CANCEL atomically with
+	// the INVITE transition. No application callback runs under the lock.
+	var cancelTarget func() error
+	var tag string
+	if req.IsCancel() {
+		if target := store.items[inviteKey]; target != nil {
+			cancelTarget, _, tag = target.claimCancel(req)
+		}
+		if cancelTarget != nil {
+			// Run after releasing the store and queuing the CANCEL response.
+			defer func() { _ = cancelTarget() }()
+		} else if unmatched != nil {
+			store.unlock()
+			tx.Terminate()
+			go txl.dispatchUnmatchedCancel(req, unmatched)
+			return nil
+		}
+	}
+	tx.onClosed = func() { store.drop(key) }
 	if err := tx.Init(); err != nil {
-		txl.serverTransactions.unlock()
+		store.unlock()
 		// Init failed: this tx never reaches delete(), so release the connection
 		// reference serverRequestConnection took here (mirrors the conn.TryClose
 		// the client path does when it discards a transaction).
@@ -332,24 +379,13 @@ func (txl *TransactionLayer) serverTxRequest(req *Request, key ServerTxKey) erro
 		return err
 	}
 
-	// put tx to store
-	txl.serverTransactions.items[key] = tx
-	txl.serverTransactions.unlock()
+	store.items[key] = tx
+	store.unlock()
 
-	// RFC 3261 §9.2: CANCEL always owns a dedicated non-INVITE transaction.
+	// RFC 3261 §9.2: a locally answered CANCEL owns a non-INVITE transaction.
 	if req.IsCancel() {
-		inviteKey := key
-		inviteKey.Method = INVITE
-		txl.serverTransactions.mu.RLock()
-		target, matched := txl.serverTransactions.items[inviteKey]
-		var cancelTarget func() error
-		tag := ""
-		if matched {
-			cancelTarget, matched, tag = target.claimCancel(req)
-		}
-		txl.serverTransactions.mu.RUnlock()
 		status, reason := 481, "Call/Transaction Does Not Exist"
-		if matched {
+		if cancelTarget != nil {
 			status, reason = 200, "OK"
 		}
 		response := NewResponseFromRequest(req, status, reason, nil)
@@ -360,9 +396,6 @@ func (txl *TransactionLayer) serverTxRequest(req *Request, key ServerTxKey) erro
 		if err != nil {
 			// No request handler owns this CANCEL to clean up a failed response.
 			tx.TerminateGracefully()
-		}
-		if cancelTarget != nil {
-			_ = cancelTarget()
 		}
 		return err
 	}

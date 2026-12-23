@@ -428,9 +428,9 @@ func (l *TransportLayer) WriteMsgTo(msg Message, addr string, network string) er
 	//    changed.
 	case *Request:
 		ctx := context.Background()
-		if m.IsAck() {
-			// Stateless ACKs have no transaction deadline. Share one budget
-			// across DNS, candidate selection and connection establishment.
+		if m.IsAck() || m.IsCancel() {
+			// Stateless ACKs and CANCELs have no transaction deadline.
+			// Share one budget across DNS, candidate selection and dialing.
 			var cancel context.CancelFunc
 			ctx, cancel = context.WithTimeout(ctx, 10*time.Second)
 			defer cancel()
