@@ -4,7 +4,7 @@ go 1.27.0
 
 require (
 	github.com/gobwas/ws v1.6.0
-	github.com/gomaja/go-sctp v0.0.0-20261112061005-2d7d4d9cb936
+	github.com/gomaja/go-sctp v0.0.0-20261223001921-d2fae01e1388
 	github.com/google/uuid v1.6.0
 	github.com/icholy/digest v1.2.1
 	github.com/stretchr/testify v1.9.0
