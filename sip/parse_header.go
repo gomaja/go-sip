@@ -75,6 +75,13 @@ func DefaultHeadersParser() map[string]HeaderParser {
 
 // ParseHeader parses a SIP header from the line and appends it to out.
 func (headersParser HeadersParser) ParseHeader(out []Header, line []byte) ([]Header, error) {
+	return headersParser.parseHeader(out, line, -1)
+}
+
+func (headersParser HeadersParser) parseHeader(out []Header, line []byte, remaining int) ([]Header, error) {
+	if remaining == 0 {
+		return out, ErrHeaderBudget
+	}
 	colonIdx := bytes.IndexByte(line, ':')
 	if colonIdx == -1 {
 		return out, fmt.Errorf("field name with no value in header: %q", line)
@@ -118,8 +125,11 @@ func (headersParser HeadersParser) ParseHeader(out []Header, line []byte) ([]Hea
 		if !ok {
 			return out, err
 		}
-		// Ok we detected we have comma in header value
 		out = append(out, h)
+		remaining--
+		if remaining == 0 {
+			return out, ErrHeaderBudget
+		}
 		fieldText = fieldText[commaErr+1:]
 	}
 }

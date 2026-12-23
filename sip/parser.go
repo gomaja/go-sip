@@ -147,7 +147,13 @@ func (p *Parser) parseStartLine(data []byte, stream bool) (Message, int, error) 
 
 var errParseNoMoreHeaders = errors.New("no more headers")
 
-func (p *Parser) parseNextHeader(out []Header, data []byte) ([]Header, int, error) {
+func (p *Parser) parseNextHeader(out []Header, data []byte, bytesLeft, headersLeft int) ([]Header, int, error) {
+	if bytesLeft < 0 {
+		return out, 0, ErrHeaderBudget
+	}
+	// Bound the wire bytes before unfolding or dispatching a field. The caller
+	// distinguishes an incomplete line from one truncated by the byte budget.
+	data = data[:min(len(data), bytesLeft)]
 	line, n, err := nextLine(data)
 	if err != nil {
 		if errors.Is(err, io.EOF) {
@@ -164,6 +170,9 @@ func (p *Parser) parseNextHeader(out []Header, data []byte) ([]Header, int, erro
 		return out, n, errParseNoMoreHeaders
 	}
 
+	if headersLeft <= 0 {
+		return out, 0, ErrHeaderBudget
+	}
 	if n < len(data) && isHeaderContinuation(data[n]) {
 		line, n, err = foldHeaderLine(line, n, data)
 		if err != nil {
@@ -175,10 +184,10 @@ func (p *Parser) parseNextHeader(out []Header, data []byte) ([]Header, int, erro
 	if n == len(data) {
 		return out, 0, io.ErrUnexpectedEOF
 	}
-	if err := checkParameterBudget(string(line), p.MaxHeaderParams); err != nil {
+	if err := checkParameterBudget(string(line), p.MaxHeaderParams, headersLeft); err != nil {
 		return out, n, err
 	}
-	out, err = p.headersParsers.ParseHeader(out, line)
+	out, err = p.headersParsers.parseHeader(out, line, headersLeft)
 	if err != nil {
 		// We might not need to return n here?
 		return out, n, err
@@ -246,7 +255,7 @@ func (p *Parser) parseHeadersOnly(msg Message, data []byte) (*ContentLengthHeade
 		count         int
 	)
 	for {
-		headerBuf, n, err = p.parseNextHeader(headerBuf[:0], data)
+		headerBuf, n, err = p.parseNextHeader(headerBuf[:0], data, p.MaxHeaderBytes-total, p.MaxHeaders-count)
 		data = data[n:]
 		total += n
 		count += len(headerBuf)

@@ -5,8 +5,10 @@ import (
 	"io"
 	"net"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/gobwas/ws"
 	"github.com/gobwas/ws/wsutil"
 	"github.com/stretchr/testify/require"
 )
@@ -75,4 +77,45 @@ func TestTransportLayerWSParseErrorClosesConnection(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestWSIdleThenStalledMessage(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tr := &TransportWS{}
+		tr.init(NewParser())
+		defer closeTestTransport(t, tr)
+		server, client := net.Pipe()
+		defer closeTestTransport(t, client)
+		conn := tr.newConnection(server, 1, false)
+		messages := make(chan Message, 2)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			tr.readConnection(conn, "local", "remote", func(m Message) { messages <- m })
+		}()
+		require.NoError(t, client.SetDeadline(time.Now().Add(time.Minute)))
+		for _, id := range []string{"before", "after"} {
+			require.NoError(t, wsutil.WriteClientText(client, testRawOptions(id)))
+			select {
+			case msg := <-messages:
+				require.Equal(t, id, msg.CallID().Value())
+			case <-done:
+				t.Fatal("idle WebSocket closed")
+			}
+			if id == "before" {
+				synctest.Wait()
+				time.Sleep(tr.HeaderTimeout + time.Second)
+			}
+		}
+		require.NoError(t, ws.WriteFrame(client, ws.MaskFrameInPlace(ws.NewFrame(ws.OpText, false, []byte("OPTIONS ")))))
+		synctest.Wait()
+		time.Sleep(tr.HeaderTimeout + time.Second)
+		synctest.Wait()
+		select {
+		case <-done:
+			require.True(t, conn.IsClosed())
+		default:
+			t.Fatal("fragment stalled past message deadline")
+		}
+	})
 }

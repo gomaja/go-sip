@@ -16,15 +16,20 @@ const (
 	ContentType        = "application/vnd.3gpp.ussd+xml"
 	ICSIRef            = "urn%3Aurn-7%3A3gpp-service.ims.icsi.mmtel"
 	DefaultMaxXMLBytes = 65536
+
+	// Local resource limits for TS 24.390 §5.1.3.4's unbounded xs:any.
+	maxNamespaces        = 128
+	maxExtensionElements = 256
 )
 
 // ExtensionElement preserves an extension's expanded XML names and attributes.
 // InnerXML contains namespace-complete XML, including mixed character content.
 // Extensions must belong to a nonempty namespace (TS 24.390 §5.1.3.4 xs:any).
 type ExtensionElement struct {
-	XMLName    xml.Name
-	Attr       []xml.Attr
-	InnerXML   string
+	XMLName  xml.Name
+	Attr     []xml.Attr
+	InnerXML string
+	// Decoded namespace bindings may be shared. Clone before editing.
 	Namespaces []xml.Attr
 }
 
@@ -67,20 +72,33 @@ func Encode(d USSDData) ([]byte, error) {
 	if !validXMLString(d.Language) || !validXMLString(d.USSDString) || !validXMLString(d.ErrorCode) {
 		return nil, errors.New("USSI fields must be UTF-8")
 	}
+	if len(d.AnyExt) > maxExtensionElements {
+		return nil, errors.New("USSI extension element limit exceeded")
+	}
+	shared := sharedNamespaces(d.AnyExt)
+	var sharedMap map[string]string
+	if len(shared) > 0 {
+		sharedMap = make(map[string]string, len(shared))
+		for _, a := range shared {
+			sharedMap[a.Name.Local] = a.Value
+		}
+	}
 	for _, x := range d.AnyExt {
 		if !validXMLString(x.XMLName.Local) || !validXMLString(x.XMLName.Space) || !validXMLString(x.InnerXML) {
 			return nil, errors.New("USSI extension must be UTF-8")
 		}
-		for _, a := range append(append([]xml.Attr{}, x.Attr...), x.Namespaces...) {
-			if !validXMLString(a.Name.Local) || !validXMLString(a.Name.Space) || !validXMLString(a.Value) {
-				return nil, errors.New("USSI attribute must be UTF-8")
+		for _, attrs := range [][]xml.Attr{x.Attr, x.Namespaces} {
+			for _, a := range attrs {
+				if !validXMLString(a.Name.Local) || !validXMLString(a.Name.Space) || !validXMLString(a.Value) {
+					return nil, errors.New("USSI attribute must be UTF-8")
+				}
 			}
 		}
 	}
 	var b bytes.Buffer
 	b.WriteString(xml.Header)
 	e := xml.NewEncoder(&b)
-	root := xml.StartElement{Name: xml.Name{Local: "ussd-data"}}
+	root := canonicalStart(xml.StartElement{Name: xml.Name{Local: "ussd-data"}, Attr: shared})
 	if err := e.EncodeToken(root); err != nil {
 		return nil, err
 	}
@@ -108,7 +126,20 @@ func Encode(d USSDData) ([]byte, error) {
 		if x.XMLName.Space == "" || x.XMLName.Local == "" {
 			return nil, errors.New("USSI extension requires a namespace and name")
 		}
-		start := canonicalStart(xml.StartElement{Name: x.XMLName, Attr: append(append([]xml.Attr{}, x.Namespaces...), x.Attr...)})
+		attrs := x.Attr
+		if len(x.Namespaces) > 0 {
+			var localNS []xml.Attr
+			for _, a := range x.Namespaces {
+				if a.Name.Space == "xmlns" && sharedMap[a.Name.Local] == a.Value {
+					continue
+				}
+				localNS = append(localNS, a)
+			}
+			if len(localNS) > 0 {
+				attrs = append(localNS, attrs...)
+			}
+		}
+		start := canonicalStartWithBindings(xml.StartElement{Name: x.XMLName, Attr: attrs}, shared)
 		if err := e.EncodeToken(start); err != nil {
 			return nil, err
 		}
@@ -183,6 +214,7 @@ func Decode(data []byte, opts ...DecodeOption) (USSDData, error) {
 	if !namespaceAttrs(root.Attr) {
 		return result, errors.New("unexpected USSI root attribute")
 	}
+	root.Attr = root.Attr[:len(root.Attr):len(root.Attr)]
 	seen := make(map[string]bool)
 	for {
 		tok, err := dec.Token()
@@ -261,7 +293,17 @@ var declarationGrammar = regexp.MustCompile(`^xml[ \t\r\n]+version[ \t\r\n]*=[ \
 
 func validateDeclaration(data []byte) error {
 	d := xml.NewDecoder(bytes.NewReader(data))
+	// Each level stores only its own declarations. Lookup is depth-bounded.
 	scopes := []map[string]string{{"xml": "http://www.w3.org/XML/1998/namespace"}}
+	lookup := func(prefix string) string {
+		for i := len(scopes) - 1; i >= 0; i-- {
+			if uri, ok := scopes[i][prefix]; ok {
+				return uri
+			}
+		}
+		return ""
+	}
+	namespaces, elements := 0, 0
 	for {
 		offset := d.InputOffset()
 		tok, err := d.RawToken()
@@ -282,11 +324,7 @@ func validateDeclaration(data []byte) error {
 			if len(scopes) > 65 {
 				return errors.New("USSI XML nesting exceeds 64")
 			}
-			scope := make(map[string]string, len(scopes[len(scopes)-1]))
-			for k, v := range scopes[len(scopes)-1] {
-				scope[k] = v
-			}
-			declared := make(map[string]bool)
+			var scope map[string]string
 			for _, a := range t.Attr {
 				if !isNamespace(a) {
 					continue
@@ -295,17 +333,33 @@ func validateDeclaration(data []byte) error {
 				if a.Name.Space == "" {
 					prefix = ""
 				}
-				if declared[prefix] {
+				namespaces++
+				if namespaces > maxNamespaces {
+					return errors.New("USSI namespace limit exceeded")
+				}
+				if scope == nil {
+					scope = make(map[string]string)
+				}
+				if _, ok := scope[prefix]; ok {
 					return errors.New("duplicate XML namespace declaration")
 				}
-				declared[prefix] = true
+
 				if prefix == "xmlns" || a.Value == "http://www.w3.org/2000/xmlns/" || prefix != "xml" && a.Value == "http://www.w3.org/XML/1998/namespace" || prefix == "xml" && a.Value != "http://www.w3.org/XML/1998/namespace" || prefix != "" && a.Value == "" {
 					return errors.New("invalid XML namespace declaration")
 				}
 				scope[prefix] = a.Value
 			}
-			if t.Name.Space != "" && scope[t.Name.Space] == "" {
+			scopes = append(scopes, scope)
+			uri := lookup(t.Name.Space)
+			if t.Name.Space != "" && uri == "" {
 				return errors.New("unbound XML element prefix")
+			}
+			// Count nested extension elements as well as direct children.
+			if len(scopes) > 3 || len(scopes) == 3 && uri != "" {
+				elements++
+				if elements > maxExtensionElements {
+					return errors.New("USSI extension element limit exceeded")
+				}
 			}
 			seen := make(map[xml.Name]bool)
 			for _, a := range t.Attr {
@@ -314,8 +368,8 @@ func validateDeclaration(data []byte) error {
 				}
 				name := a.Name
 				if name.Space != "" {
-					uri, ok := scope[name.Space]
-					if !ok || uri == "" {
+					uri := lookup(name.Space)
+					if uri == "" {
 						return errors.New("unbound XML attribute prefix")
 					}
 					name.Space = uri
@@ -325,11 +379,11 @@ func validateDeclaration(data []byte) error {
 				}
 				seen[name] = true
 			}
-			scopes = append(scopes, scope)
 		case xml.EndElement:
 			if len(scopes) <= 1 {
 				return errors.New("unexpected XML end")
 			}
+			namespaces -= len(scopes[len(scopes)-1])
 			scopes = scopes[:len(scopes)-1]
 		}
 	}
@@ -370,16 +424,92 @@ func isNamespace(a xml.Attr) bool {
 	return a.Name.Space == "xmlns" || a.Name.Space == "" && (a.Name.Local == "xmlns" || strings.HasPrefix(a.Name.Local, "xmlns:"))
 }
 
+// Emit common prefixed bindings once on the root so extensions with local
+// bindings do not force shared declarations to be repeated on every element.
+// Never lift a default namespace, which would change the expanded name of ussd-data.
+func sharedNamespaces(ext []ExtensionElement) []xml.Attr {
+	if len(ext) < 2 {
+		return nil
+	}
+	first := ext[0].Namespaces
+	if len(first) == 0 {
+		return nil
+	}
+	if len(first) > 0 {
+		allIdentical := true
+		for _, a := range first {
+			if a.Name.Space != "xmlns" {
+				allIdentical = false
+				break
+			}
+		}
+		if allIdentical {
+			for _, x := range ext[1:] {
+				if len(x.Namespaces) != len(first) || &x.Namespaces[0] != &first[0] {
+					allIdentical = false
+					break
+				}
+			}
+			if allIdentical {
+				return first
+			}
+		}
+	}
+	candidates := make([]xml.Attr, 0, len(first))
+	seen := make(map[string]bool, len(first))
+	for _, a := range first {
+		if a.Name.Space == "xmlns" && !seen[a.Name.Local] {
+			seen[a.Name.Local] = true
+			candidates = append(candidates, a)
+		}
+	}
+	if len(candidates) == 0 {
+		return nil
+	}
+	for _, x := range ext[1:] {
+		if len(x.Namespaces) == 0 {
+			return nil
+		}
+		present := make(map[string]string, len(x.Namespaces))
+		for _, a := range x.Namespaces {
+			if a.Name.Space == "xmlns" {
+				present[a.Name.Local] = a.Value
+			}
+		}
+		kept := candidates[:0]
+		for _, a := range candidates {
+			if uri, ok := present[a.Name.Local]; ok && uri == a.Value {
+				kept = append(kept, a)
+			}
+		}
+		candidates = kept
+		if len(candidates) == 0 {
+			return nil
+		}
+	}
+	return candidates
+}
+
 // Literal namespace declarations retain bindings used inside opaque QName values.
 func canonicalStart(t xml.StartElement) xml.StartElement {
+	return canonicalStartWithBindings(t, nil)
+}
+func canonicalStartWithBindings(t xml.StartElement, inherited []xml.Attr) xml.StartElement {
 	attrs := make([]xml.Attr, 0, len(t.Attr)+1)
-	used := make(map[string]bool)
+	localUsed := make(map[string]bool, len(t.Attr))
+	used := make(map[string]bool, len(t.Attr)+len(inherited))
 	for _, a := range t.Attr {
 		if a.Name.Space == "xmlns" {
 			a.Name = xml.Name{Local: "xmlns:" + a.Name.Local}
 		}
+		localUsed[a.Name.Local] = true
 		used[a.Name.Local] = true
 		attrs = append(attrs, a)
+	}
+	for _, a := range inherited {
+		if a.Name.Space == "xmlns" {
+			used["xmlns:"+a.Name.Local] = true
+		}
 	}
 	prefixFor := func(uri string) string {
 		if uri == "http://www.w3.org/XML/1998/namespace" {
@@ -390,10 +520,16 @@ func canonicalStart(t xml.StartElement) xml.StartElement {
 				return strings.TrimPrefix(a.Name.Local, "xmlns:")
 			}
 		}
+		for _, a := range inherited {
+			if a.Name.Space == "xmlns" && a.Value == uri && !localUsed["xmlns:"+a.Name.Local] {
+				return a.Name.Local
+			}
+		}
 		prefix := "ussi_ext"
 		for used["xmlns:"+prefix] {
 			prefix += "_"
 		}
+		localUsed["xmlns:"+prefix] = true
 		used["xmlns:"+prefix] = true
 		attrs = append(attrs, xml.Attr{Name: xml.Name{Local: "xmlns:" + prefix}, Value: uri})
 		return prefix
@@ -414,18 +550,25 @@ func canonicalStart(t xml.StartElement) xml.StartElement {
 
 func readExtension(d *xml.Decoder, start xml.StartElement, inherited []xml.Attr) (ExtensionElement, error) {
 	x := ExtensionElement{XMLName: start.Name}
-	seen := make(map[xml.Name]bool)
 	for _, a := range start.Attr {
-		seen[a.Name] = true
 		if isNamespace(a) {
 			x.Namespaces = append(x.Namespaces, a)
 		} else {
 			x.Attr = append(x.Attr, a)
 		}
 	}
-	for _, a := range inherited {
-		if isNamespace(a) && !seen[a.Name] {
-			x.Namespaces = append(x.Namespaces, a)
+	if len(x.Namespaces) == 0 {
+		x.Namespaces = inherited
+	} else if len(inherited) > 0 {
+		// Only elements introducing local bindings need a private merged view.
+		local := make(map[xml.Name]bool, len(x.Namespaces))
+		for _, a := range x.Namespaces {
+			local[a.Name] = true
+		}
+		for _, a := range inherited {
+			if !local[a.Name] {
+				x.Namespaces = append(x.Namespaces, a)
+			}
 		}
 	}
 	var b bytes.Buffer

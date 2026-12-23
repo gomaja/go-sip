@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gobwas/ws"
@@ -327,6 +328,7 @@ func TestWSPongFloodCannotExtendMessageBudget(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { _, err := c.Read(make([]byte, 64)); done <- err; _ = c.Close() }()
 	require.NoError(t, remote.SetWriteDeadline(time.Now().Add(time.Second)))
+	require.NoError(t, ws.WriteFrame(remote, ws.MaskFrameInPlace(ws.NewFrame(ws.OpText, false, []byte("OPTIONS ")))))
 	ticker := time.NewTicker(5 * time.Millisecond)
 	defer ticker.Stop()
 	timeout := time.NewTimer(time.Second)
@@ -417,4 +419,44 @@ func TestTCPHeaderDeadlineClearedForUnlimitedBody(t *testing.T) {
 	require.Len(t, raw.readDeadlines, 2)
 	require.False(t, raw.readDeadlines[0].IsZero())
 	require.True(t, raw.readDeadlines[1].IsZero())
+}
+
+func TestTCPContinuousHeaderDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tr := &TransportTCP{}
+		tr.init(NewParser())
+		defer closeTestTransport(t, tr)
+		server, client := net.Pipe()
+		defer closeTestTransport(t, client)
+		conn := tr.newConnection(server, 1)
+		messages := make(chan Message, 1)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			tr.readConnection(conn, "local", "remote", func(m Message) { messages <- m })
+		}()
+		require.NoError(t, client.SetDeadline(time.Now().Add(time.Minute)))
+		// Every read leaves the next request's first byte buffered.
+		_, err := client.Write([]byte("O"))
+		require.NoError(t, err)
+		for i := range 6 {
+			synctest.Wait()
+			time.Sleep(tr.HeaderTimeout / 3)
+			id := fmt.Sprint(i)
+			chunk := testRawOptions(id)[1:]
+			if i < 5 {
+				chunk = append(chunk, 'O')
+			}
+			_, err = client.Write(chunk)
+			require.NoError(t, err)
+			select {
+			case msg := <-messages:
+				require.Equal(t, id, msg.CallID().Value())
+			case <-done:
+				t.Fatal("busy connection closed")
+			}
+		}
+		require.NoError(t, client.Close())
+		<-done
+	})
 }

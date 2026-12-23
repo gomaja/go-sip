@@ -123,9 +123,8 @@ func (t *TransportTCP) Close() error {
 func (t *TransportTCP) Serve(l net.Listener, handler MessageHandler) error {
 	t.log.Debug("begin listening on", "network", t.Network(), "laddr", l.Addr().String())
 	for {
-		conn, err := l.Accept()
+		conn, err := acceptWithRetry(l.Accept, t.pool.done, t.log)
 		if err != nil {
-			t.log.Debug("Fail to accept connection", "error", err)
 			return err
 		}
 		release, ok := t.reserve()
@@ -287,10 +286,16 @@ func (t *TransportTCP) readConnection(conn *TCPConnection, laddr string, raddr s
 			data = filtered
 		}
 
+		readAt := time.Now()
 		if len(data) > 0 && headerStart.IsZero() {
-			headerStart = time.Now()
+			headerStart = readAt
 		}
-		if err := t.consumeStream(par, data, conn, raddr, handler); err != nil {
+		if err := t.consumeStream(par, data, conn, raddr, func(msg Message) {
+			// RFC 3261 §7.5. A pipelined next header can already be in this
+			// read. Charge it from arrival, independently of the previous header.
+			headerStart = readAt
+			handler(msg)
+		}); err != nil {
 			return
 		}
 		pending := par.Buffer().Bytes()

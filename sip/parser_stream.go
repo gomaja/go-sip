@@ -197,7 +197,7 @@ func (p *ParserStream) parseSingle() error {
 		fallthrough
 	case stateHeader:
 		for {
-			p.headerBuf, n, err = p.p.parseNextHeader(p.headerBuf[:0], p.buf.Bytes())
+			p.headerBuf, n, err = p.p.parseNextHeader(p.headerBuf[:0], p.buf.Bytes(), p.p.MaxHeaderBytes-p.headerBytes, p.p.MaxHeaders-p.headerCount)
 			p.advance(n)
 			p.headerBytes += n
 			p.headerCount += len(p.headerBuf)

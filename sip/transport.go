@@ -14,11 +14,14 @@ var (
 	// 1 	- keep connection idle after transaction termination
 	TransportIdleConnection int = 1
 
-	// TransportBufferReadSize sets this buffer size to use on reading SIP messages.
+	// TransportBufferReadSize sets the stream read buffer size.
 	TransportBufferReadSize uint16 = 32768
 )
 
 const (
+	// RFC 3261 §18.1.1 includes IP and UDP headers in the maximum datagram size.
+	udpReceiveBufferSize = 65535
+
 	DefaultProtocol = "UDP"
 
 	DefaultUdpPort int = 5060

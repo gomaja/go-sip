@@ -33,7 +33,7 @@ func (t *TransportSCTP) Listen(network, address string) (*sctp.Listener, error) 
 
 func (t *TransportSCTP) Serve(listener *sctp.Listener, handler MessageHandler) error {
 	for {
-		conn, err := listener.AcceptSCTP()
+		conn, err := acceptWithRetry(listener.AcceptSCTP, t.pool.done, t.log)
 		if err != nil {
 			return err
 		}

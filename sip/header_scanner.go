@@ -9,12 +9,28 @@ import (
 // name-addr list boundaries. A delimiter inside quotes is data, not syntax.
 func splitQuoted(s string, sep byte) ([]string, error) {
 	var out []string
-	start, angle := 0, false
+	for {
+		i, err := quotedBoundary(s, sep)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, s[:i])
+		if i == len(s) {
+			return out, nil
+		}
+		s = s[i+1:]
+	}
+}
+
+// quotedBoundary stops at the first syntactic separator, or len(s).
+// List parsers can consume one item without scanning the remaining suffix.
+func quotedBoundary(s string, sep byte) (int, error) {
+	angle := false
 	quoted, escaped := false, false
 	for i := 0; i < len(s); i++ {
 		c := s[i]
 		if c == '\r' || c == '\n' || c == 0 {
-			return nil, fmt.Errorf("control character in header value")
+			return 0, fmt.Errorf("control character in header value")
 		}
 		if escaped {
 			escaped = false
@@ -35,30 +51,44 @@ func splitQuoted(s string, sep byte) ([]string, error) {
 		case '<':
 			if sep == ',' {
 				if angle {
-					return nil, fmt.Errorf("nested name-addr bracket")
+					return 0, fmt.Errorf("nested name-addr bracket")
 				}
 				angle = true
 			}
 		case '>':
 			if sep == ',' {
 				if !angle {
-					return nil, fmt.Errorf("unmatched name-addr bracket")
+					return 0, fmt.Errorf("unmatched name-addr bracket")
 				}
 				angle = false
 			}
 		}
 		if c == sep && !angle {
-			out = append(out, s[start:i])
-			start = i + 1
+			return i, nil
 		}
 	}
 	if quoted || escaped {
-		return nil, fmt.Errorf("unterminated quoted string")
+		return 0, fmt.Errorf("unterminated quoted string")
 	}
 	if angle {
-		return nil, fmt.Errorf("unterminated name-addr")
+		return 0, fmt.Errorf("unterminated name-addr")
 	}
-	return append(out, s[start:]), nil
+	return len(s), nil
+}
+
+func firstListValue(s string) (string, int, error) {
+	i, err := quotedBoundary(s, ',')
+	if err != nil {
+		return "", -1, err
+	}
+	value := trimSWS(s[:i])
+	if value == "" {
+		return "", -1, fmt.Errorf("empty header list entry")
+	}
+	if i == len(s) {
+		i = -1
+	}
+	return value, i, nil
 }
 
 // unquoteString decodes RFC 3261 §25.1 quoted-pair escapes.

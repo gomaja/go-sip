@@ -16,11 +16,10 @@ func headerParserVia(_ []byte, text string) (Header, error) {
 // commas inside quoted parameters from becoming hop boundaries.
 func parseViaHeader(text string, h *ViaHeader) error {
 	*h = ViaHeader{}
-	values, err := splitQuoted(text, ',')
+	value, boundary, err := firstListValue(text)
 	if err != nil {
 		return err
 	}
-	value := trimSWS(values[0])
 
 	name, rest, ok := strings.Cut(value, "/")
 	if !ok {
@@ -91,8 +90,8 @@ func parseViaHeader(text string, h *ViaHeader) error {
 	if _, err := unmarshalHeaderParamsContext(params, ';', 0, &h.Params, 0, true); err != nil {
 		return err
 	}
-	if len(values) > 1 {
-		return errComaDetected(len(values[0]))
+	if boundary >= 0 {
+		return errComaDetected(boundary)
 	}
 	return nil
 }

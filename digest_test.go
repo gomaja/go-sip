@@ -158,8 +158,13 @@ func TestDigestNonceCountConcurrent(t *testing.T) {
 func TestDigestVerifierExpiryBoundsAndTampering(t *testing.T) {
 	now := time.Unix(1000, 0)
 	v, req, res := digestFixture(t, DigestVerifierConfig{Realm: "realm", NonceTTL: time.Second, MaxNonces: 2, Now: func() time.Time { return now }})
-	if _, err := v.Challenge(false); err == nil {
-		t.Fatal("nonce store over capacity")
+	for range 5000 {
+		if _, err := v.Challenge(false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(v.nonces) != 0 {
+		t.Fatal("unauthenticated challenges allocated replay entries")
 	}
 	d := &DigestClient{}
 	if _, err := d.Apply(req, res, DigestAuth{Username: "alice", Password: "secret"}); err != nil {
@@ -185,6 +190,9 @@ func TestDigestVerifierExpiryBoundsAndTampering(t *testing.T) {
 	}
 	if !errors.Is(v.Verify(req, func(string) (string, bool) { return "bad", true }), ErrAuthRejected) {
 		t.Fatal("bad password accepted")
+	}
+	if len(v.nonces) != 0 {
+		t.Fatal("failed verification allocated replay state")
 	}
 	if err := v.Verify(req, lookup); err != nil {
 		t.Fatal(err)
@@ -271,9 +279,11 @@ func FuzzDigestChallengeValidation(f *testing.F) {
 // The literal response was calculated independently with SHA-256 over the
 // RFC 7616 §3.4.1 colon-separated inputs, rather than the signing implementation.
 func TestDigestIndependentSHA256Vector(t *testing.T) {
-	v, req, _ := digestFixture(t, DigestVerifierConfig{Realm: "realm", Algorithms: []string{"SHA-256"}})
-	v.nonces["fixednonce"] = &digestNonce{algorithm: "SHA-256", expires: time.Now().Add(time.Hour), counts: make(map[string]int)}
-	req.AppendHeader(sip.NewHeader("Authorization", `Digest Username="alice", Realm="realm", Nonce="fixednonce", URI="sip:bob@example.com:5060;transport=tcp", Algorithm=SHA-256, QOP=auth, NC=00000001, CNonce="fixedcnonce", Response="bd4b7f6f924f65f25d629db4336593f505a6b5538d47dd53532b33aa78e64d5c"`))
+	v, req, _ := digestFixture(t, DigestVerifierConfig{Realm: "realm", Algorithms: []string{"SHA-256"}, Now: func() time.Time { return time.Unix(1000, 0) }})
+	// Independent HMAC vector with an all-zero test key, expiry 1001 and random bytes 00..0f.
+	v.nonceKey = [32]byte{}
+	const nonce = "000000e9103fda0002000102030405060708090a0b0c0d0e0f0a29857d615e57a8c9e9a08549054ba05ca5d1b54bb96168e95e1ead9f14ee3d"
+	req.AppendHeader(sip.NewHeader("Authorization", `Digest Username="alice", Realm="realm", Nonce="`+nonce+`", URI="sip:bob@example.com:5060;transport=tcp", Algorithm=SHA-256, QOP=auth, NC=00000001, CNonce="fixedcnonce", Response="3d07c923256eda4184de920ccf3de70d82c46ef2e7fe7ebdb2bea4e122b8466f"`))
 	if err := v.Verify(req, func(string) (string, bool) { return "secret", true }); err != nil {
 		t.Fatal(err)
 	}
@@ -340,5 +350,97 @@ func TestClientDigestRetryPolicy(t *testing.T) {
 				t.Fatalf("err=%v attempts=%d", err, attempts)
 			}
 		})
+	}
+}
+
+func TestDigestAuthenticatedReplayCapacity(t *testing.T) {
+	now := time.Unix(1000, 0)
+	config := DigestVerifierConfig{Realm: "realm", MaxNonces: 1, NonceTTL: time.Second, Now: func() time.Time { return now }}
+	v, req, res := digestFixture(t, config)
+	lookup := func(string) (string, bool) { return "secret", true }
+	auth := DigestAuth{Username: "alice", Password: "secret"}
+	client := &DigestClient{}
+	if _, err := client.Apply(req, res, auth); err != nil {
+		t.Fatal(err)
+	}
+	other, err := NewDigestVerifier(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := other.Verify(req, lookup); !errors.Is(err, ErrAuthStaleNonce) {
+		t.Fatalf("foreign nonce: %v", err)
+	}
+	creds, err := digest.ParseCredentials(req.GetHeader("Authorization").Value())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, offset := range []int{0, 16, 18, len(creds.Nonce) - 1} {
+		raw := []byte(creds.Nonce)
+		if raw[offset] == '0' {
+			raw[offset] = '1'
+		} else {
+			raw[offset] = '0'
+		}
+		if _, err := v.verifyNonce(string(raw), creds.Algorithm); !errors.Is(err, ErrAuthStaleNonce) {
+			t.Fatalf("accepted modified nonce at %d: %v", offset, err)
+		}
+	}
+	bad := req.Clone()
+	creds.Algorithm = "SHA-256"
+	bad.ReplaceHeader(sip.NewHeader("Authorization", creds.String()))
+	if err := v.Verify(bad, func(string) (string, bool) { t.Fatal("algorithm mismatch reached lookup"); return "", false }); !errors.Is(err, ErrAuthRejected) {
+		t.Fatalf("algorithm mismatch: %v", err)
+	}
+	if err := v.Verify(req, lookup); err != nil {
+		t.Fatal(err)
+	}
+	challenge := func(stale bool) *sip.Request {
+		headers, err := v.Challenge(stale)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res := sip.NewResponseFromRequest(req, 401, "Unauthorized", nil)
+		for _, h := range headers {
+			res.AppendHeader(h)
+		}
+		next := req.Clone()
+		got, err := client.Apply(next, res, auth)
+		if err != nil || got != stale {
+			t.Fatalf("stale=%v err=%v", got, err)
+		}
+		return next
+	}
+	now = now.Add(time.Millisecond)
+	err = v.Verify(challenge(false), lookup)
+	if !errors.Is(err, ErrAuthStaleNonce) {
+		t.Fatalf("full table: %v", err)
+	}
+	fresh := challenge(errors.Is(err, ErrAuthStaleNonce))
+	if err := v.Verify(req, lookup); !errors.Is(err, ErrAuthReplay) {
+		t.Fatalf("evicted live entry: %v", err)
+	}
+	if _, err := client.Apply(req, res, auth); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.Verify(req, lookup); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(time.Second - time.Millisecond)
+	if err := v.Verify(fresh, lookup); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDigestChallengeRejectsOverflowingExpiry(t *testing.T) {
+	v, err := NewDigestVerifier(DigestVerifierConfig{
+		Realm:    "realm",
+		NonceTTL: time.Hour,
+		Now:      func() time.Time { return time.Date(2263, 1, 1, 0, 0, 0, 0, time.UTC) },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.Challenge(false); !errors.Is(err, ErrAuthMalformedChallenge) {
+		t.Fatalf("overflowing expiry: got %v, want ErrAuthMalformedChallenge", err)
 	}
 }
