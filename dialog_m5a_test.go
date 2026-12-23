@@ -149,17 +149,20 @@ func TestM5AForkLegIsolation(t *testing.T) {
 }
 
 type dialogM5ATx struct {
-	mu         sync.Mutex
-	responses  chan *sip.Response
-	done       chan struct{}
-	once       sync.Once
-	hook       sip.FnTxResponse
-	terminated []sip.FnTxTerminate
+	mu          sync.Mutex
+	responses   chan *sip.Response
+	done        chan struct{}
+	once        sync.Once
+	hook        sip.FnTxResponse
+	terminated  []sip.FnTxTerminate
+	released    chan struct{}
+	releaseOnce sync.Once
 }
 
 func newDialogM5ATx() *dialogM5ATx {
-	return &dialogM5ATx{responses: make(chan *sip.Response, 64), done: make(chan struct{})}
+	return &dialogM5ATx{released: make(chan struct{}), responses: make(chan *sip.Response, 64), done: make(chan struct{})}
 }
+func (tx *dialogM5ATx) Release() { tx.releaseOnce.Do(func() { close(tx.released) }) }
 func (tx *dialogM5ATx) Terminate() {
 	tx.once.Do(func() {
 		close(tx.done)
@@ -254,9 +257,9 @@ func TestM5APreProvisionalCancelAndRacingSuccess(t *testing.T) {
 		}
 	}
 	select {
-	case <-tx.done:
+	case <-tx.released:
 	case <-time.After(time.Second):
-		t.Fatal("cleanup did not terminate")
+		t.Fatal("cleanup did not release the accepted INVITE")
 	}
 	require.Equal(t, sip.DialogStateEnded, s.LoadState())
 }

@@ -438,7 +438,7 @@ func (d *Dialog) doRequest(ctx context.Context, req *sip.Request, client *Client
 				return nil
 			}
 			if err := client.WriteRequest(ack, validate); err != nil {
-				tx.Terminate()
+				tx.Release()
 				d.finishLocalInvite(req)
 				return nil, err
 			}
@@ -462,9 +462,8 @@ func (d *Dialog) doRequest(ctx context.Context, req *sip.Request, client *Client
 					d.endWithCause(err)
 				}
 			})
-		} else {
-			tx.Terminate()
 		}
+		tx.Release()
 		d.finishLocalInvite(req)
 		if res.StatusCode == 401 || res.StatusCode == 407 {
 			if auth.Username == "" {

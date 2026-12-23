@@ -99,8 +99,6 @@ func (tx *ServerTx) Connection() Connection {
 }
 
 // Receive is endpoint for handling received server requests.
-// NOTE: it could block while passing request to client,
-// therefore running in separate goroutine is needed
 func (tx *ServerTx) Receive(req *Request) error {
 	var input fsmInput
 	switch {
@@ -116,6 +114,30 @@ func (tx *ServerTx) Receive(req *Request) error {
 
 	tx.spinFsmWithRequest(input, req)
 	return nil
+}
+
+// RFC 3261 §§9.2, 17.2.2 (Errata 1470). Publish the automatic final
+// before another CANCEL can arrive. The transaction's bounded I/O worker
+// runs response middleware and writes it, including on retransmission.
+func (tx *ServerTx) respondCancel(res *Response) error {
+	if err := res.Validate(); err != nil {
+		return err
+	}
+	tx.mu.Lock()
+	if tx.closed {
+		tx.mu.Unlock()
+		return ErrTransactionTerminated
+	}
+	stopTxTimer(&tx.timer_1xx)
+	tx.awaitWrite = false
+	tx.controlWrite = true
+	tx.fsmResp = res
+	input := server_input_user_300_plus
+	if res.IsSuccess() {
+		input = server_input_user_2xx
+	}
+	tx.spinFsmUnsafe(input)
+	return tx.finishEffects()
 }
 
 func (tx *ServerTx) Respond(res *Response) error {

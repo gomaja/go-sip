@@ -298,10 +298,7 @@ func (tx *ClientTx) actFinal() fsmInput {
 func (tx *ClientTx) actAckResend() fsmInput { tx.ack(); return FsmInputNone }
 
 func (tx *ClientTx) actTransErr() fsmInput {
-	select {
-	case tx.hookChanged <- struct{}{}:
-	default:
-	}
+	tx.wakeDelivery()
 	tx.stopTimerA()
 	return client_input_delete
 }
@@ -312,10 +309,7 @@ func (tx *ClientTx) actTranErrNoDelete() fsmInput {
 }
 
 func (tx *ClientTx) actTimeout() fsmInput {
-	select {
-	case tx.hookChanged <- struct{}{}:
-	default:
-	}
+	tx.wakeDelivery()
 	tx.fsmErr = ErrTransactionTimeout
 	tx.stopTimerA()
 	return client_input_delete
@@ -375,7 +369,7 @@ func (tx *ClientTx) fsmPassUp() {
 	if tx.fsmResp == nil {
 		return
 	}
-	// Receive reserves capacity before taking mu. Publishing is nonblocking.
+	// Receive reserved capacity under mu before running the FSM.
 	if tx.deliveryReserved {
 		select {
 		case tx.delivery <- responseDelivery{response: tx.fsmResp}:

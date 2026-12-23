@@ -357,7 +357,7 @@ func (txl *TransactionLayer) serverTxRequest(req *Request, key ServerTxKey) erro
 		if to := response.To(); to != nil && tag != "" {
 			to.Params.Add("tag", tag)
 		}
-		err := tx.Respond(response)
+		err := tx.respondCancel(response)
 		if err != nil {
 			// No request handler owns this CANCEL to clean up a failed response.
 			tx.TerminateGracefully()

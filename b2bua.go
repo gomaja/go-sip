@@ -375,34 +375,25 @@ func (c *B2BUACall) respondClientInvite(ctx context.Context, req *sip.Request, t
 // (RFC 3261 §§13.2.1,14). Each transaction still owns its own sequence and routes.
 func (c *B2BUACall) forwardInvite(ctx context.Context, incoming *sip.Request, upstream sip.ServerTransaction, outgoing *sip.Request, fromA bool) error {
 	var peer *Dialog
-	var client *Client
 	var send func(context.Context, *sip.Request, *sip.Response) (sip.ClientTransaction, error)
-	var makeACK func(*sip.Request, *sip.Response) *sip.Request
-	var writeACK func(*sip.Request) error
 	var auth DigestAuth
 	var owner bool
 	var scale float64
 	if fromA {
 		peer = &c.LegB.Dialog
-		client = c.LegB.UA.Client
 		auth = c.LegB.auth
 		owner = true
 		scale = c.LegB.UA.GlareRetryScale
 		send = func(ctx context.Context, r *sip.Request, challenge *sip.Response) (sip.ClientTransaction, error) {
 			return c.LegB.transactionRequest(ctx, r, challenge)
 		}
-		makeACK = c.LegB.buildDialogACK
-		writeACK = func(r *sip.Request) error { return c.LegB.WriteRequest(r) }
 	} else {
 		peer = &c.LegA.Dialog
-		client = c.LegA.ua.Client
 		auth = c.LegA.ua.DigestAuth
 		scale = c.LegA.ua.GlareRetryScale
 		send = func(ctx context.Context, r *sip.Request, challenge *sip.Response) (sip.ClientTransaction, error) {
 			return c.LegA.transactionRequest(ctx, r, challenge)
 		}
-		makeACK = c.LegA.buildDialogACK
-		writeACK = func(r *sip.Request) error { return c.LegA.WriteRequest(r) }
 	}
 	waitCtx, cancelWait := context.WithCancel(ctx)
 	defer cancelWait()
@@ -415,10 +406,14 @@ func (c *B2BUACall) forwardInvite(ctx context.Context, incoming *sip.Request, up
 		if err != nil {
 			return errors.Join(err, upstream.Respond(sip.NewResponseFromRequest(incoming, 502, "Bad Gateway", nil)))
 		}
-		final, err := c.waitInviteResponse(ctx, incoming, outgoing, upstream, downstream, fromA)
+		final, finalSeen, err := c.waitInviteResponse(ctx, incoming, outgoing, upstream, downstream, fromA)
 		peer.finishLocalInvite(outgoing)
 		if err != nil {
-			downstream.Terminate()
+			if finalSeen {
+				downstream.Release()
+			} else {
+				downstream.Terminate()
+			}
 			if ctx.Err() != nil || errors.Is(err, context.Canceled) {
 				return err
 			}
@@ -434,8 +429,10 @@ func (c *B2BUACall) forwardInvite(ctx context.Context, incoming *sip.Request, up
 			failure := sip.NewResponseFromRequest(incoming, code, reason, nil)
 			return errors.Join(err, c.respondInviteFinal(ctx, incoming, upstream, failure, fromA))
 		}
+		// Release keeps Timer D alive to ACK repeated non-2xx finals, even
+		// across retries (RFC 3261 §17.1.1.2, RFC 6026 §8.4, Errata 2539).
 		if final.StatusCode == 401 || final.StatusCode == 407 {
-			downstream.Terminate()
+			downstream.Release()
 			if auth.Username == "" || authAttempts >= maxAuthAttempts {
 				return c.respondInviteFinal(ctx, incoming, upstream, final, fromA)
 			}
@@ -445,7 +442,7 @@ func (c *B2BUACall) forwardInvite(ctx context.Context, incoming *sip.Request, up
 			continue
 		}
 		if final.StatusCode == 491 && glareAttempts < 2 {
-			downstream.Terminate()
+			downstream.Release()
 			glareAttempts++
 			timer := time.NewTimer(GlareRetryDelay(owner, scale))
 			select {
@@ -458,7 +455,7 @@ func (c *B2BUACall) forwardInvite(ctx context.Context, incoming *sip.Request, up
 			continue
 		}
 		if !final.IsSuccess() {
-			downstream.Terminate()
+			downstream.Release()
 			return c.respondInviteFinal(ctx, incoming, upstream, final, fromA)
 		}
 		peer.targetMu.Lock()
@@ -471,40 +468,8 @@ func (c *B2BUACall) forwardInvite(ctx context.Context, incoming *sip.Request, up
 		peer.targetMu.Unlock()
 		peer.ReadRecvInfo(final.GetHeaders("Recv-Info"))
 		peer.observeSessionTimerWithContext(ctx, outgoing, final, false)
-		var ackMu sync.Mutex
-		var template *sip.Request
-		downstream.OnRetransmission(func(res *sip.Response) {
-			if !res.IsSuccess() {
-				return
-			}
-			ackMu.Lock()
-			var replay *sip.Request
-			if template != nil {
-				replay = template.Clone()
-			}
-			ackMu.Unlock()
-			if replay != nil {
-				_ = client.WriteRequest(replay, func(_ *Client, _ *sip.Request) error { return nil })
-			}
-		})
+		pending := c.inviteACKSender(downstream, outgoing, final, fromA)
 		key := bridgeACKKey{fromA: fromA, sequence: incoming.CSeq().SeqNo}
-		pending := func(_ context.Context, originACK *sip.Request) error {
-			ackMu.Lock()
-			defer ackMu.Unlock()
-			if template != nil {
-				return nil
-			}
-			ack := makeACK(outgoing, final)
-			if len(outgoing.Body()) == 0 && len(final.Body()) > 0 {
-				ack.SetBody(append([]byte(nil), originACK.Body()...))
-				copyBridgeHeaders(originACK, ack)
-			}
-			if err := writeACK(ack); err != nil {
-				return err
-			}
-			template = ack.Clone()
-			return nil
-		}
 		c.mu.Lock()
 		if c.pendingACKs == nil {
 			c.pendingACKs = make(map[bridgeACKKey]func(context.Context, *sip.Request) error)
@@ -519,6 +484,7 @@ func (c *B2BUACall) forwardInvite(ctx context.Context, incoming *sip.Request, up
 			// Even a peer that never ACKs cannot leave the opposite accepted INVITE
 			// unacknowledged. Complete its exchange before synchronized teardown.
 			_ = pending(context.WithoutCancel(ctx), sip.NewRequest(sip.ACK, sip.Uri{}))
+			downstream.Release()
 			cleanupCtx, cancel := context.WithTimeout(context.Background(), 64*c.bridge.Client.Timers().T1)
 			defer cancel()
 			left := c.LegA.Bye(cleanupCtx)
@@ -526,15 +492,70 @@ func (c *B2BUACall) forwardInvite(ctx context.Context, incoming *sip.Request, up
 			c.close()
 			return errors.Join(err, left, right)
 		}
+		downstream.Release()
 		return nil
 	}
 }
 
-func (c *B2BUACall) waitInviteResponse(ctx context.Context, req, outgoing *sip.Request, upstream sip.ServerTransaction, downstream sip.ClientTransaction, fromA bool) (*sip.Response, error) {
+// inviteACKSender installs replay before the first write, including when a
+// 2xx crosses CANCEL (RFC 6141 §3.8). Keep the fully prepared ACK through
+// Timer M (RFC 3261 §13.2.2.4, RFC 6026 §8.4, Errata 2539).
+func (c *B2BUACall) inviteACKSender(downstream sip.ClientTransaction, outgoing *sip.Request, final *sip.Response, fromA bool) func(context.Context, *sip.Request) error {
+	var client *Client
+	var makeACK func(*sip.Request, *sip.Response) *sip.Request
+	var writeACK func(*sip.Request, ...DialogRequestOption) error
+	if fromA {
+		client = c.LegB.UA.Client
+		makeACK = c.LegB.buildDialogACK
+		writeACK = c.LegB.WriteRequest
+	} else {
+		client = c.LegA.ua.Client
+		makeACK = c.LegA.buildDialogACK
+		writeACK = c.LegA.WriteRequest
+	}
+	var ackMu sync.Mutex
+	var template *sip.Request
+	downstream.OnRetransmission(func(res *sip.Response) {
+		if !res.IsSuccess() {
+			return
+		}
+		ackMu.Lock()
+		var replay *sip.Request
+		if template != nil {
+			replay = template.Clone()
+		}
+		ackMu.Unlock()
+		if replay != nil {
+			_ = client.WriteRequest(replay, func(_ *Client, _ *sip.Request) error { return nil })
+		}
+	})
+	return func(_ context.Context, originACK *sip.Request) error {
+		ackMu.Lock()
+		defer ackMu.Unlock()
+		if template != nil {
+			return nil
+		}
+		ack := makeACK(outgoing, final)
+		if originACK != nil && len(outgoing.Body()) == 0 && len(final.Body()) > 0 {
+			ack.SetBody(append([]byte(nil), originACK.Body()...))
+			copyBridgeHeaders(originACK, ack)
+		}
+		if err := writeACK(ack); err != nil {
+			return err
+		}
+		template = ack.Clone()
+		return nil
+	}
+}
+
+// A canceled exchange can have a final response even when there is no
+// response to relay. The caller must retain that transaction for replay.
+func (c *B2BUACall) waitInviteResponse(ctx context.Context, req, outgoing *sip.Request, upstream sip.ServerTransaction, downstream sip.ClientTransaction, fromA bool) (final *sip.Response, finalSeen bool, err error) {
 	provisional := false
 	for {
 		if ctx.Err() != nil {
-			return nil, c.cancelInviteBranch(ctx, outgoing, downstream, fromA, provisional)
+			finalSeen, err = c.cancelInviteBranch(ctx, outgoing, downstream, fromA, provisional)
+			return nil, finalSeen, err
 		}
 		var res *sip.Response
 		var ok bool
@@ -543,21 +564,21 @@ func (c *B2BUACall) waitInviteResponse(ctx context.Context, req, outgoing *sip.R
 		default:
 			select {
 			case <-ctx.Done():
-				return nil, c.cancelInviteBranch(ctx, outgoing, downstream, fromA, provisional)
+				continue
 			case <-downstream.Done():
 				select {
 				case res, ok = <-downstream.Responses():
 				default:
-					return nil, errors.Join(errors.New("B2BUA INVITE transaction terminated"), downstream.Err())
+					return nil, false, errors.Join(errors.New("B2BUA INVITE transaction terminated"), downstream.Err())
 				}
 			case res, ok = <-downstream.Responses():
 			}
 		}
 		if !ok || res == nil {
-			return nil, errors.New("B2BUA INVITE response stream closed")
+			return nil, false, errors.New("B2BUA INVITE response stream closed")
 		}
 		if !res.IsProvisional() {
-			return res, nil
+			return res, true, nil
 		}
 		provisional = true
 		if res.StatusCode == 100 {
@@ -567,7 +588,6 @@ func (c *B2BUACall) waitInviteResponse(ctx context.Context, req, outgoing *sip.R
 		for _, h := range bridgeResponseHeaders(res) {
 			relayed.AppendHeader(h)
 		}
-		var err error
 		if fromA {
 			err = c.LegA.WriteResponse(relayed)
 		} else {
@@ -576,10 +596,12 @@ func (c *B2BUACall) waitInviteResponse(ctx context.Context, req, outgoing *sip.R
 		if err != nil {
 			cancelCtx, cancel := context.WithCancel(ctx)
 			cancel()
-			return nil, errors.Join(err, c.cancelInviteBranch(cancelCtx, outgoing, downstream, fromA, provisional))
+			finalSeen, cancelErr := c.cancelInviteBranch(cancelCtx, outgoing, downstream, fromA, provisional)
+			return nil, finalSeen, errors.Join(err, cancelErr)
 		}
 	}
 }
+
 func (c *B2BUACall) respondInviteFinal(ctx context.Context, req *sip.Request, tx sip.ServerTransaction, res *sip.Response, fromA bool) error {
 	relayed := sip.NewResponseFromRequest(req, res.StatusCode, res.Reason, res.Body())
 	for _, h := range bridgeResponseHeaders(res) {
@@ -598,14 +620,14 @@ func (c *B2BUACall) respondInviteFinal(ctx context.Context, req *sip.Request, tx
 // RFC 3261 §9.1: an INVITE's CANCEL waits for a provisional response and
 // reuses that INVITE's branch, sequence and routes. Cleanup survives cancellation
 // of the server handler and is bounded by one absolute 64*T1 deadline.
-func (c *B2BUACall) cancelInviteBranch(ctx context.Context, outgoing *sip.Request, downstream sip.ClientTransaction, fromA, provisional bool) error {
+func (c *B2BUACall) cancelInviteBranch(ctx context.Context, outgoing *sip.Request, downstream sip.ClientTransaction, fromA, provisional bool) (finalSeen bool, err error) {
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 64*c.bridge.Client.Timers().T1)
 	defer cancel()
 	client := c.bridge.Client
 	var cancelTx sip.ClientTransaction
 	defer func() {
 		if cancelTx != nil {
-			cancelTx.Terminate()
+			cancelTx.Release() // Keep Timer K for CANCEL (RFC 3261 §17.1.2.2).
 		}
 	}()
 	sendCancel := func() error {
@@ -618,7 +640,7 @@ func (c *B2BUACall) cancelInviteBranch(ctx context.Context, outgoing *sip.Reques
 	}
 	if provisional {
 		if err := sendCancel(); err != nil {
-			return errors.Join(ctx.Err(), err)
+			return false, errors.Join(ctx.Err(), err)
 		}
 	}
 	for {
@@ -629,41 +651,35 @@ func (c *B2BUACall) cancelInviteBranch(ctx context.Context, outgoing *sip.Reques
 		default:
 			select {
 			case <-cleanupCtx.Done():
-				return errors.Join(ctx.Err(), cleanupCtx.Err())
+				return false, errors.Join(ctx.Err(), cleanupCtx.Err())
 			case <-downstream.Done():
 				select {
 				case res, ok = <-downstream.Responses():
 				default:
-					return errors.Join(ctx.Err(), downstream.Err())
+					return false, errors.Join(ctx.Err(), downstream.Err())
 				}
 			case res, ok = <-downstream.Responses():
 			}
 		}
 		if !ok || res == nil {
-			return errors.Join(ctx.Err(), errors.New("canceled INVITE response stream closed"))
+			return false, errors.Join(ctx.Err(), errors.New("canceled INVITE response stream closed"))
 		}
 		if res.IsProvisional() {
 			if err := sendCancel(); err != nil {
-				return errors.Join(ctx.Err(), err)
+				return false, errors.Join(ctx.Err(), err)
 			}
 			continue
 		}
 		if !res.IsSuccess() {
-			return ctx.Err()
+			return true, ctx.Err()
 		}
 		// A crossed 2xx must be ACKed even after CANCEL. Complete both dialogs
 		// with BYE because the originating transaction already canceled its offer.
-		var ackErr error
-		if fromA {
-			ack := c.LegB.buildDialogACK(outgoing, res)
-			ackErr = c.LegB.WriteRequest(ack)
-		} else {
-			ack := c.LegA.buildDialogACK(outgoing, res)
-			ackErr = c.LegA.WriteRequest(ack)
-		}
+		sendACK := c.inviteACKSender(downstream, outgoing, res, fromA)
+		ackErr := sendACK(cleanupCtx, nil)
 		left := c.LegA.Bye(cleanupCtx)
 		right := c.LegB.Bye(cleanupCtx)
 		c.close()
-		return errors.Join(ctx.Err(), ackErr, left, right)
+		return true, errors.Join(ctx.Err(), ackErr, left, right)
 	}
 }

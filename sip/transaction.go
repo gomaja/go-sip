@@ -101,7 +101,11 @@ func ServerTransactionContext(tx ServerTransaction) context.Context {
 
 type ClientTransaction interface {
 	Transaction
-	// Responses returns channel with all responses for transaction
+	// Release ends application delivery after a final response. Protocol
+	// timers and retransmission hooks remain active. Use Terminate to abort.
+	Release()
+
+	// Responses delivers responses until Release. Excess provisionals may be dropped.
 	Responses() <-chan *Response
 
 	// Register response retransmission hook.
@@ -245,7 +249,7 @@ func (tx *baseTx) spinFsm(in fsmInput) {
 }
 
 func (tx *baseTx) spinFsmWithRequest(in fsmInput, req *Request) {
-	if !tx.reserveIO() {
+	if !tx.tryReserveIO() {
 		return
 	}
 	tx.mu.Lock()
@@ -456,6 +460,17 @@ func (tx *baseTx) initIO() {
 	go tx.runIO()
 }
 
+// A peer cannot wait for the writer on the shared transport reader.
+// Local operations and timers still use reserveIO so they cannot be lost.
+func (tx *baseTx) tryReserveIO() bool {
+	select {
+	case tx.ioSlots <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
 func (tx *baseTx) reserveIO() bool {
 	select {
 	case tx.ioSlots <- struct{}{}:
@@ -505,8 +520,13 @@ func (tx *baseTx) runIO() {
 			_, err = job.message.Marshal()
 		}
 		if err == nil {
-			if cause := tx.conn.WriteMsg(job.message); cause != nil {
-				err = wrapTransportError(cause)
+			if failure := callHandler(tx.log, "transaction write", func() {
+				err = tx.conn.WriteMsg(job.message)
+			}); failure != nil {
+				err = failure
+			}
+			if err != nil {
+				err = wrapTransportError(err)
 			}
 		}
 		if job.usesSlot {

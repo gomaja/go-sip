@@ -426,8 +426,14 @@ func (l *TransportLayer) WriteMsgTo(msg Message, addr string, network string) er
 	//    one indicated in the top Via, the value in the top Via MUST be
 	//    changed.
 	case *Request:
-		var ctx = context.Background()
-		//Every new request must be handled in separate connection
+		ctx := context.Background()
+		if m.IsAck() {
+			// Stateless ACKs have no transaction deadline. Share one budget
+			// across DNS, candidate selection and connection establishment.
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, 10*time.Second)
+			defer cancel()
+		}
 		conn, err = l.ClientRequestConnection(ctx, m)
 		if err != nil {
 			return err
