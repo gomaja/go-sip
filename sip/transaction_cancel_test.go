@@ -2,10 +2,54 @@ package sip
 
 import (
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
 )
+
+func TestUnmatchedCancelResponseHook(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tp := NewTransportLayer(nil, nil, nil)
+		defer func() { _ = tp.Close() }()
+		unhandled := make(chan *Response, 4)
+		layer := NewTransactionLayer(tp, WithTransactionLayerUnhandledResponseHandler(func(r *Response) { unhandled <- r }))
+		defer layer.Close()
+		stateless := make(chan *Response, 4)
+		layer.OnUnmatchedCancelResponse(func(r *Response) { stateless <- r })
+
+		tx, _ := m4Client(t, "CANCEL", "UDP")
+		key, err := ClientTxKeyMake(tx.Origin())
+		require.NoError(t, err)
+		layer.clientTransactions.items[key] = tx
+		matched := m4Response(tx, 200)
+		layer.handleMessage(matched)
+		synctest.Wait()
+		require.Empty(t, stateless)
+		require.Same(t, matched, <-tx.Responses())
+
+		res := NewResponseFromRequest(testCreateNonInvite(t, "CANCEL", "UDP", "other"), 481, "No match", nil)
+		missing := res.Clone()
+		missing.RemoveHeader("CSeq")
+		layer.handleMessage(missing)
+		stray := res.Clone()
+		stray.CSeq().MethodName = INVITE
+		stray.StatusCode = 200
+		layer.handleMessage(stray)
+		layer.handleMessage(res)
+		synctest.Wait()
+		require.Empty(t, unhandled)
+		require.Len(t, stateless, 1)
+		require.Same(t, res, <-stateless)
+
+		layer.OnUnmatchedCancelResponse(nil)
+		layer.handleMessage(res)
+		synctest.Wait()
+		require.Empty(t, stateless)
+		require.Len(t, unhandled, 1)
+		require.Same(t, res, <-unhandled)
+	})
+}
 
 func TestServerTxDelegateCancel(t *testing.T) {
 	tx, conn := m4Server(t, "INVITE", "TCP")

@@ -19,6 +19,7 @@ import (
 // transaction layer, server middleware and transaction writers.
 type proxyWire struct {
 	net.PacketConn
+	proxy          *StatefulProxy
 	in             chan sip.Message
 	caller, callee chan []byte
 	invite         *sip.Request
@@ -27,7 +28,8 @@ type proxyWire struct {
 	holdProgress   <-chan struct{}
 }
 
-func (*proxyWire) Close() error { return nil }
+func (*proxyWire) Close() error                     { return nil }
+func (*proxyWire) SetWriteDeadline(time.Time) error { return nil }
 func (w *proxyWire) LocalAddr() net.Addr {
 	return &net.UDPAddr{IP: net.IPv4(127, 0, 0, 2), Port: 5060}
 }
@@ -75,7 +77,7 @@ func newProxyWire(t *testing.T, proxy bool) *proxyWire {
 func startProxyWire(t *testing.T, timers sip.TimerConfig, proxy bool, opts ...UserAgentOption) *proxyWire {
 	t.Helper()
 	p, invite := proxyTestSetup(t, append(opts, WithUserAgentTimers(timers))...)
-	w := &proxyWire{in: make(chan sip.Message), caller: make(chan []byte, 16), callee: make(chan []byte, 16), invite: invite, timers: timers}
+	w := &proxyWire{proxy: p, in: make(chan sip.Message), caller: make(chan []byte, 16), callee: make(chan []byte, 16), invite: invite, timers: timers}
 	if proxy {
 		p.Register()
 		p.Server.UseRequest(func(_ context.Context, req *sip.Request) error {

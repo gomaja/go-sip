@@ -7,8 +7,12 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net"
 	"sync"
+	"time"
+
+	"golang.org/x/sync/semaphore"
 )
 
 // TransportUDP implements the UDP transport.
@@ -256,6 +260,8 @@ type UDPConnection struct {
 	closed      bool
 
 	mu        sync.RWMutex
+	writeOnce sync.Once
+	writers   *semaphore.Weighted
 	refcount  int
 	closeOnce sync.Once
 	closeErr  error
@@ -324,15 +330,49 @@ func (c *UDPConnection) ReadFrom(b []byte) (n int, addr net.Addr, err error) {
 }
 
 func (c *UDPConnection) WriteTo(b []byte, addr net.Addr) (n int, err error) {
-	// Some debug hook. TODO move to proper way
-	n, err = c.PacketConn.WriteTo(b, addr)
+	return c.writeTo(b, addr, 0)
+}
+
+func (c *UDPConnection) writeTo(b []byte, addr net.Addr, timeout time.Duration) (int, error) {
+	n, err := c.writePacket(b, addr, timeout)
 	if tracingEnabled(c.tracer) && err == nil {
 		traceSIPWrite(c.tracer, "UDP", c.PacketConn.LocalAddr().String(), addr.String(), b[:n])
 	}
 	return n, err
 }
 
+// A PacketConn deadline applies to every writer on the socket. Ordinary
+// writes share the socket. A timed write needs exclusive access, and its
+// budget must include waiting for writers already using the listener.
+func (c *UDPConnection) writePacket(b []byte, addr net.Addr, timeout time.Duration) (int, error) {
+	const exclusive = math.MaxInt64
+	c.writeOnce.Do(func() { c.writers = semaphore.NewWeighted(exclusive) })
+	if timeout == 0 {
+		if err := c.writers.Acquire(context.Background(), 1); err != nil {
+			return 0, err
+		}
+		defer c.writers.Release(1)
+	} else {
+		deadline := time.Now().Add(timeout)
+		ctx, cancel := context.WithDeadline(context.Background(), deadline)
+		defer cancel()
+		if err := c.writers.Acquire(ctx, exclusive); err != nil {
+			return 0, err
+		}
+		defer c.writers.Release(exclusive)
+		if err := c.PacketConn.SetWriteDeadline(deadline); err != nil {
+			return 0, err
+		}
+		defer func() { _ = c.PacketConn.SetWriteDeadline(time.Time{}) }()
+	}
+	return c.PacketConn.WriteTo(b, addr)
+}
+
 func (c *UDPConnection) WriteMsg(msg Message) error {
+	return c.writeMsg(msg, 0)
+}
+
+func (c *UDPConnection) writeMsg(msg Message, timeout time.Duration) error {
 	data, err := msg.Marshal()
 	if err != nil {
 		return err
@@ -369,7 +409,7 @@ func (c *UDPConnection) WriteMsg(msg Message) error {
 		c.writePolicy.observe(info, original, err)
 		return err
 	}
-	n, err = c.WriteTo(data, &raddr)
+	n, err = c.writeTo(data, &raddr, timeout)
 	if err == nil && n != len(data) {
 		err = io.ErrShortWrite
 	}

@@ -15,8 +15,8 @@ import (
 // (RFC 3261 §16.6 step 6). The callback must not modify the request.
 type ProxyRoute func(context.Context, *sip.Request) (sip.Uri, error)
 
-// StatefulProxy forwards one stateful branch per request. The shared transaction
-// layer discards unmatched responses, including stray INVITE 2xx (RFC 6026 §7.3).
+// StatefulProxy forwards one stateful branch per request except for stateless
+// CANCELs. Stray INVITE responses are discarded (RFC 6026 §7.3).
 // Configure Client with WithClientAddr using a stable listening host and port so
 // its Via identity remains usable for loop detection. Configure before serving
 // requests. Route must be safe for concurrent calls and select a stable
@@ -43,6 +43,36 @@ func NewStatefulProxy(server *Server, client *Client, route ProxyRoute) (*Statef
 func (p *StatefulProxy) Register() {
 	p.Server.OnNoRoute(p.HandleRequest)
 	p.Server.OnUnmatchedCancel(p.HandleRequest)
+	p.Client.OnUnmatchedCancelResponse(p.handleUnmatchedCancelResponse)
+}
+
+// RFC 3261 §§16.10–16.11. Only the stateless leg can return a response
+// without a client transaction. Trying is hop-by-hop (§21.1.1) and RFC 4320
+// §4.1 disallows other provisional responses to non-INVITE requests.
+func (p *StatefulProxy) handleUnmatchedCancelResponse(res *sip.Response) {
+	if !res.IsCancel() || res.IsProvisional() {
+		return
+	}
+	// ServerTxKeyMake checks the case-sensitive branch cookie and resolves
+	// an omitted sent-by port using the Via transport (§§17.2.3, 18.1.1).
+	key, err := sip.ServerTxKeyMake(res)
+	if err != nil || !strings.EqualFold(key.Host, p.Client.host) || key.Port != p.Client.port {
+		return
+	}
+	out := res.Clone()
+	if !out.RemoveHeader("Via") || out.Via() == nil {
+		return
+	}
+	if !p.Server.admit() {
+		return
+	}
+	defer p.Server.release()
+	out.SetDestination("")
+	out.SetTransport("")
+	out.SetSource("")
+	if err := p.Server.tp.WriteStatelessResponse(out, res.Via()); err != nil {
+		p.Client.log.Debug("Proxy CANCEL response write failed")
+	}
 }
 
 // prepare implements RFC 3261 §16.6 and RFC 5393 §§4.2.1–4.2.4.
@@ -145,6 +175,12 @@ func (p *StatefulProxy) prepareForward(req *sip.Request, target sip.Uri) (*sip.R
 	via.Transport = forwarded.Transport()
 	forwarded.TransportDiscovery = !hop.UriParams.Has("transport")
 	via.Params.Add("branch", branch)
+	if req.IsCancel() {
+		// RFC 3581 §3. The client's UDP socket may be distinct from the
+		// advertised server listener, especially with separate UAs.
+		via.Params.Add("rport", "")
+		p.Server.tp.AddStatelessReturnPath(req, via)
+	}
 	if p.RecordRoute != nil && req.IsInvite() {
 		uri := p.RecordRoute.Clone()
 		uri.UriParams.Add("lr", "")
@@ -170,8 +206,7 @@ func (p *StatefulProxy) reject(ctx context.Context, req *sip.Request, tx sip.Ser
 	return errors.Join(cause, p.Server.tp.WriteMsg(res))
 }
 
-// HandleRequest relays responses only while their downstream transaction exists.
-// Only unmatched CANCELs reach this handler directly (RFC 3261 §16.10).
+// HandleRequest forwards unmatched CANCELs without a transaction (RFC 3261 §16.10).
 func (p *StatefulProxy) HandleRequest(ctx context.Context, req *sip.Request, tx sip.ServerTransaction) error {
 	if tx == nil && req.IsCancel() {
 		// RFC 3261 §16.3 item 3: a routing failure must not mask a 483.
@@ -277,7 +312,10 @@ func (p *StatefulProxy) HandleRequest(ctx context.Context, req *sip.Request, tx 
 			cancelCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), 64*p.Client.Timers().T1)
 			defer stop()
 			if _, err := p.Client.Do(cancelCtx, cancel, preserve); err != nil {
-				p.Client.log.Debug("Proxy CANCEL failed", "error", err)
+				p.Client.log.Debug("Proxy CANCEL failed",
+					"timeout", errors.Is(err, context.DeadlineExceeded),
+					"canceled", errors.Is(err, context.Canceled),
+					"transport", errors.Is(err, sip.ErrTransactionTransport))
 			}
 		}()
 	}

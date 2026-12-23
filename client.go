@@ -185,6 +185,12 @@ func (c *Client) Hostname() string {
 	return c.host
 }
 
+// OnUnmatchedCancelResponse installs the stateless proxy response handler on
+// this client's transaction layer. Pass nil to restore normal UA handling.
+func (c *Client) OnUnmatchedCancelResponse(h func(*sip.Response)) {
+	c.tx.OnUnmatchedCancelResponse(h)
+}
+
 // TransactionRequest starts a client transaction. The context bounds setup
 // and further failover attempts. After a successful return, the caller owns
 // the active transaction and must Release or Terminate it.

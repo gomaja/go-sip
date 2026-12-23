@@ -388,6 +388,10 @@ func (srv *Server) dispatchRequest(req *sip.Request, tx *sip.ServerTx, handler R
 	srv.configMu.RUnlock()
 	for _, mid := range middlewares {
 		if err := mid(ctx, req); err != nil {
+			if req.IsCancel() {
+				srv.log.Error("CANCEL middleware failed")
+				return
+			}
 			srv.log.Error("Request middleware failed", "error", err)
 			return
 		}
@@ -396,6 +400,11 @@ func (srv *Server) dispatchRequest(req *sip.Request, tx *sip.ServerTx, handler R
 		handler = srv.getHandler(req.Method)
 	}
 	if err := handler(ctx, req, serverTx); err != nil {
+		// Stateless CANCEL routing errors may include the complete Request-URI.
+		if req.IsCancel() {
+			srv.log.Error("CANCEL handler failed", "transport", errors.Is(err, sip.ErrTransactionTransport))
+			return
+		}
 		srv.log.Error("Request handler failed", "error", err)
 	}
 }

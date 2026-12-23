@@ -30,9 +30,10 @@ type TransactionLayer struct {
 	reqHandler          TransactionRequestHandler
 	unRespHandler       UnhandledResponseHandler
 
-	clientTransactions *transactionStore[ClientTxKey, *ClientTx]
-	serverTransactions *transactionStore[ServerTxKey, *ServerTx]
-	unmatchedCancel    func(*Request) // protected by serverTransactions.mu
+	clientTransactions      *transactionStore[ClientTxKey, *ClientTx]
+	serverTransactions      *transactionStore[ServerTxKey, *ServerTx]
+	unmatchedCancel         func(*Request)  // protected by serverTransactions.mu
+	unmatchedCancelResponse func(*Response) // protected by clientTransactions.mu
 
 	terminateOnConnClose       bool
 	timers                     TimerConfig
@@ -134,6 +135,15 @@ func (txl *TransactionLayer) OnUnmatchedCancel(h func(*Request)) {
 	txl.serverTransactions.lock()
 	txl.unmatchedCancel = h
 	txl.serverTransactions.unlock()
+}
+
+// OnUnmatchedCancelResponse opts into proxy mode. The hook runs asynchronously
+// even when unhandled responses are suppressed. Other unmatched responses are
+// discarded. A nil hook restores normal UA handling.
+func (txl *TransactionLayer) OnUnmatchedCancelResponse(h func(*Response)) {
+	txl.clientTransactions.lock()
+	txl.unmatchedCancelResponse = h
+	txl.clientTransactions.unlock()
 }
 
 func (txl *TransactionLayer) dispatchUnmatchedCancel(req *Request, h func(*Request)) {
@@ -418,8 +428,21 @@ func (txl *TransactionLayer) handleResponse(res *Response) error {
 
 	tx, exists := txl.getClientTx(key)
 	if !exists {
-		// RFC 3261 - 17.1.1.2.
-		// Not matched responses should be passed directly to the UA
+		// RFC 3261 §§16.10–16.11 and RFC 6026 §§7.3, 8.9. Only a
+		// stateless CANCEL can bypass the stateful proxy's discard rule.
+		txl.clientTransactions.mu.RLock()
+		h := txl.unmatchedCancelResponse
+		txl.clientTransactions.mu.RUnlock()
+		if h != nil {
+			if res.IsCancel() {
+				go func() {
+					if !txl.stopping.Load() {
+						_ = callHandler(txl.log, "unmatched CANCEL response", func() { h(res) })
+					}
+				}()
+			}
+			return nil
+		}
 		if !txl.suppressUnhandledResponses {
 			return callHandler(txl.log, "unhandled response", func() { txl.unRespHandler(res) })
 		}
