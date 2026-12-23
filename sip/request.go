@@ -14,7 +14,12 @@ import (
 
 // Request RFC 3261 - 7.1.
 type Request struct {
-	localTag *requestLocalTag
+	localTag  *requestLocalTag
+	nextHop   *Uri
+	route     *resolvedRoute
+	routeConn Connection
+	attempts  *failoverTransaction
+	keepRoute bool
 	MessageData
 	Method    RequestMethod
 	Recipient Uri
@@ -31,7 +36,7 @@ type Request struct {
 	// TransportDiscovery permits DNS transport discovery when a client generated
 	// the provisional Via transport. Explicit SetTransport and URI parameters win.
 	TransportDiscovery bool
-	// raddr is address set after resolving Via
+	// raddr is the wire address for datagrams and response routing.
 	raddr Addr
 }
 
@@ -121,6 +126,9 @@ func (req *Request) IsCancel() bool {
 }
 
 func (req *Request) Transport() string {
+	if route := req.selectedRoute(); route != nil {
+		return route.network
+	}
 	if tp := req.MessageData.Transport(); tp != "" {
 		return tp
 	}
@@ -132,18 +140,14 @@ func (req *Request) Transport() string {
 		tp = DefaultProtocol
 	}
 
-	uri := req.Recipient
-	if hdr := req.Route(); hdr != nil {
-		uri = hdr.Address
-	}
-
+	uri := req.NextHop()
 	if uri.UriParams != nil {
 		if val, ok := uri.UriParams.Get("transport"); ok && val != "" {
 			tp = strings.ToUpper(val)
 		}
 	}
 
-	if uri.IsEncrypted() {
+	if uri.IsEncrypted() || req.Recipient.IsEncrypted() {
 		switch tp {
 		case "UDP", "TCP":
 			tp = "TLS"
@@ -210,20 +214,18 @@ func (req *Request) sourceViaHostPort() (string, int) {
 
 // Destination returns the destination address for the request.
 func (req *Request) Destination() string {
+	if route := req.selectedRoute(); route != nil && route.remote.IP != nil {
+		return route.remote.String()
+	}
 	if dest := req.MessageData.Destination(); dest != "" {
 		return dest
 	}
 
-	var uri *Uri
-	if hdr := req.Route(); hdr != nil {
-		// RFC 3261 §12.2.1.1: the first Route URI identifies the next hop.
-		uri = &hdr.Address
-	}
-	if uri == nil {
-		uri = &req.Recipient
-	}
-
+	uri := req.NextHop()
 	host := uri.Host
+	if maddr, ok := uri.UriParams.Get("maddr"); ok && maddr != "" {
+		host = maddr
+	}
 	if uri.Port > 0 {
 		return net.JoinHostPort(strings.Trim(host, "[]"), strconv.Itoa(uri.Port))
 	}
@@ -281,6 +283,7 @@ func newAckRequestNon2xx(inviteRequest *Request, inviteResponse *Response, body 
 	ackRequest.Laddr = inviteRequest.Laddr
 	ackRequest.SetDestination(inviteRequest.Destination())
 	ackRequest.raddr = inviteRequest.raddr
+	ackRequest.nextHop, ackRequest.route = inviteRequest.nextHop, inviteRequest.route
 	return ackRequest
 }
 
@@ -294,6 +297,10 @@ func cloneRequest(req *Request) *Request {
 		*req.Recipient.Clone(),
 	)
 	newReq.localTag = req.localTagState()
+	newReq.nextHop = req.nextHop
+	if req.IsCancel() {
+		newReq.route, newReq.routeConn = req.route, req.routeConn
+	}
 	newReq.SipVersion = req.SipVersion
 
 	for _, h := range req.CloneHeaders() {
@@ -301,6 +308,9 @@ func cloneRequest(req *Request) *Request {
 	}
 	newReq.SetBody(slices.Clone(req.Body()))
 	newReq.SetTransport(req.MessageData.Transport())
+	if req.attempts != nil {
+		newReq.SetTransport(req.Transport())
+	}
 	newReq.SetSource(req.Source())
 	newReq.SetDestination(req.MessageData.Destination())
 	newReq.raddr = req.raddr

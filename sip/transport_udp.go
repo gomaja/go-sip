@@ -89,14 +89,18 @@ func (t *TransportUDP) CreateConnection(ctx context.Context, laddr Addr, raddr A
 }
 
 func (t *TransportUDP) createConnection(ctx context.Context, laddr Addr, raddr Addr, handler MessageHandler) (Connection, error) {
-	laddrStr := laddr.String()
 	lc := &net.ListenConfig{}
 
 	protocol := "udp"
-	if laddr.IP == nil && raddr.IP.To4() != nil {
-		// Use IPV4 if remote is same
-		protocol = "udp4"
+	if (laddr.IP == nil || laddr.IP.IsUnspecified()) && raddr.IP != nil {
+		// Bind a new wildcard in the destination family so it can also
+		// be safely reused on the next request (RFC 7984 §§3–4).
+		protocol, laddr.IP = "udp6", net.IPv6zero
+		if raddr.IP.To4() != nil {
+			protocol, laddr.IP = "udp4", net.IPv4zero
+		}
 	}
+	laddrStr := laddr.String()
 	addr := raddr.String()
 
 	conn, err := t.pool.addSingleflightContext(ctx, raddr, laddr, t.connectionReuse, true, func() (Connection, error) {

@@ -397,13 +397,22 @@ func (c *B2BUACall) forwardInvite(ctx context.Context, incoming *sip.Request, up
 	}
 	waitCtx, cancelWait := context.WithCancel(ctx)
 	defer cancelWait()
-	upstream.OnCancel(func(_ *sip.Request) { cancelWait() })
+	// RFC 3261 §9.2: an earlier CANCEL may already have ended this exchange.
+	if !upstream.OnCancel(func(_ *sip.Request) { cancelWait() }) {
+		return errors.Join(sip.ErrTransactionCanceled, upstream.Err())
+	}
 	ctx = waitCtx
 	var challenge *sip.Response
 	authAttempts, glareAttempts := 0, 0
 	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		downstream, err := send(ctx, outgoing, challenge)
 		if err != nil {
+			if ctx.Err() != nil {
+				return errors.Join(ctx.Err(), err)
+			}
 			return errors.Join(err, upstream.Respond(sip.NewResponseFromRequest(incoming, 502, "Bad Gateway", nil)))
 		}
 		final, finalSeen, err := c.waitInviteResponse(ctx, incoming, outgoing, upstream, downstream, fromA)
@@ -621,6 +630,7 @@ func (c *B2BUACall) respondInviteFinal(ctx context.Context, req *sip.Request, tx
 // reuses that INVITE's branch, sequence and routes. Cleanup survives cancellation
 // of the server handler and is bounded by one absolute 64*T1 deadline.
 func (c *B2BUACall) cancelInviteBranch(ctx context.Context, outgoing *sip.Request, downstream sip.ClientTransaction, fromA, provisional bool) (finalSeen bool, err error) {
+	outgoing.StopFailover()
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 64*c.bridge.Client.Timers().T1)
 	defer cancel()
 	client := c.bridge.Client
@@ -631,17 +641,15 @@ func (c *B2BUACall) cancelInviteBranch(ctx context.Context, outgoing *sip.Reques
 		}
 	}()
 	sendCancel := func() error {
-		if cancelTx != nil {
+		if cancelTx != nil || !outgoing.CanCancel(provisional) {
 			return nil
 		}
 		var err error
-		cancelTx, err = client.TransactionRequest(cleanupCtx, newCancelRequest(outgoing), func(_ *Client, _ *sip.Request) error { return nil })
+		cancelTx, err = client.TransactionRequest(cleanupCtx, sip.NewCancelRequest(outgoing), func(_ *Client, _ *sip.Request) error { return nil })
 		return err
 	}
-	if provisional {
-		if err := sendCancel(); err != nil {
-			return false, errors.Join(ctx.Err(), err)
-		}
+	if err := sendCancel(); err != nil {
+		return false, errors.Join(ctx.Err(), err)
 	}
 	for {
 		var res *sip.Response
@@ -665,6 +673,7 @@ func (c *B2BUACall) cancelInviteBranch(ctx context.Context, outgoing *sip.Reques
 			return false, errors.Join(ctx.Err(), errors.New("canceled INVITE response stream closed"))
 		}
 		if res.IsProvisional() {
+			provisional = true
 			if err := sendCancel(); err != nil {
 				return false, errors.Join(ctx.Err(), err)
 			}

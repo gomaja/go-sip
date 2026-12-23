@@ -60,7 +60,7 @@ func TestM5BCancelCarriesMandatoryHeadersAndOwnsURI(t *testing.T) {
 	inv.Flow = "flow-id"
 	maxf := sip.MaxForwardsHeader(25)
 	inv.AppendHeader(&maxf)
-	cancel := newCancelRequest(inv)
+	cancel := sip.NewCancelRequest(inv)
 	require.NotNil(t, cancel.MaxForwards())
 	require.EqualValues(t, 25, cancel.MaxForwards().Val())
 	require.NotNil(t, cancel.ContentLength())

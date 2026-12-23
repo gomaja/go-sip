@@ -25,7 +25,7 @@ func TestM5ADialogRoutePlanner(t *testing.T) {
 		{"strict", []sip.Uri{{Host: "strict", UriParams: sip.HeaderParams{{K: "method", V: "INVITE"}}, Headers: sip.HeaderParams{{K: "Subject", V: "x"}}}, {Host: "next"}}, "sip:strict", []string{"sip:next", "sip:peer@target;transport=tcp"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			uri, routes := planDialogRoute(target, tc.set)
+			uri, routes, _ := sip.PlanRoute(target, tc.set)
 			require.Equal(t, tc.uri, uri.String())
 			require.Len(t, routes, len(tc.routes))
 			for i := range routes {
@@ -86,7 +86,7 @@ func TestM5AAtomicCSeqAndReferencedACK(t *testing.T) {
 	ack := newAckRequestUAC(inv, res, nil)
 	s.buildReq(ack)
 	require.Equal(t, inv.CSeq().SeqNo, ack.CSeq().SeqNo)
-	cancel := newCancelRequest(inv)
+	cancel := sip.NewCancelRequest(inv)
 	s.buildReq(cancel)
 	require.Equal(t, inv.CSeq().SeqNo, cancel.CSeq().SeqNo)
 	require.Equal(t, sip.CANCEL, cancel.CSeq().MethodName)

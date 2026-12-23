@@ -104,9 +104,14 @@ func numericAddress(host string, port int) string {
 	return net.JoinHostPort(strings.Trim(host, "[]"), strconv.Itoa(port))
 }
 
-// requestSizeBytes measures the wire representation before sent-by is filled.
-// Header validation remains the responsibility of the actual WriteMsg operation.
-func requestSizeBytes(req *Request) ([]byte, error) { return []byte(req.String()), nil }
+// RFC 3261 §§9.1, 18.1.1: measure the serialized request, including
+// credentials. A pinned CANCEL must use its INVITE's transport.
+func (l *TransportLayer) needsUDPFallback(req *Request, network string) bool {
+	if network != "UDP" || l.allowLargeUDP || req.IsCancel() && req.route != nil {
+		return false
+	}
+	return len(req.marshal(req.StartLine())) > l.udpMTU
+}
 
 func optionalTCPAddr(addr *net.TCPAddr) net.Addr {
 	if addr == nil {

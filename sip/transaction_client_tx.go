@@ -3,15 +3,17 @@ package sip
 import (
 	"errors"
 	"log/slog"
+	"slices"
 	"time"
 )
 
 type ClientTx struct {
 	baseTx
+	branch              *failoverBranch
 	responses           chan *Response
 	delivery            chan responseDelivery
 	deliverySlots       chan struct{}
-	deliveryReserved    bool
+	forks               []*Response
 	deliveryAbort       chan struct{}
 	deliveryAborted     bool
 	released            bool
@@ -19,7 +21,6 @@ type ClientTx struct {
 	pendingTerminate    FnTxTerminate
 	cleanupComplete     bool
 	deliveryChanged     chan struct{}
-	ready               bool
 	earlyResponses      []*Response
 	provisionalReceived bool
 	finalReceived       bool
@@ -35,13 +36,22 @@ type ClientTx struct {
 }
 
 func NewClientTx(key string, origin *Request, conn Connection, logger *slog.Logger, timers ...TimerConfig) *ClientTx {
-	tx := &ClientTx{}
+	return newClientTx(key, origin, conn, logger, nil, timers...)
+}
+
+func newClientTx(key string, origin *Request, conn Connection, logger *slog.Logger, branch *failoverBranch, timers ...TimerConfig) *ClientTx {
+	tx := &ClientTx{branch: branch}
 	tx.key = key
 	tx.conn = conn
-	// Reserve one additional delivery for the first final, then one terminal marker.
-	tx.responses = make(chan *Response)
-	tx.deliverySlots = make(chan struct{}, 64+1)
-	tx.delivery = make(chan responseDelivery, cap(tx.deliverySlots)+1)
+	if branch != nil {
+		tx.responses = branch.responses
+	} else {
+		tx.responses = make(chan *Response)
+	}
+	// Reserve one entry each for the first final, the pending Accepted
+	// responses and the terminal marker, even with a full provisional queue.
+	tx.deliverySlots = make(chan struct{}, 64)
+	tx.delivery = make(chan responseDelivery, cap(tx.deliverySlots)+3)
 	tx.deliveryAbort = make(chan struct{})
 	tx.timers = DefaultTimers()
 	if len(timers) > 0 {
@@ -108,23 +118,32 @@ func (tx *ClientTx) Init() error {
 		}
 		tx.timer_b = time.AfterFunc(timeout, func() { tx.spinFsmWithError(client_input_timer_b, ErrTransactionTimeout) })
 	}
-	tx.deferWrite(tx.origin, func(err error) { tx.spinFsmWithError(client_input_transport_err, err) })
-	err := tx.finishEffects()
-	if err != nil {
-		return err
+	if !tx.finalReceived {
+		tx.deferWrite(tx.origin, func(err error) { tx.spinFsmWithError(client_input_transport_err, err) })
 	}
-	// Drain staged responses only after the initial request has been transmitted.
-	for {
-		tx.mu.Lock()
-		if len(tx.earlyResponses) == 0 || tx.closed {
-			tx.ready = true
-			tx.mu.Unlock()
+	// Once the request is queued, any non-2xx ACK will follow it on the
+	// same writer. Process responses now, even while WriteMsg is running:
+	// a subsequent connection close must see the final state (RFC 6026 §8.4,
+	// verified erratum 2539).
+	for _, res := range tx.earlyResponses {
+		if tx.closed {
 			break
 		}
-		res := tx.earlyResponses[0]
-		tx.earlyResponses[0] = nil
-		tx.earlyResponses = tx.earlyResponses[1:]
-		tx.receiveReady(res)
+		tx.receiveUnsafe(res)
+	}
+	tx.earlyResponses = nil
+	if len(tx.forks) > 0 {
+		tx.delivery <- responseDelivery{retransmission: true}
+	}
+	if err := tx.finishEffects(); err != nil {
+		tx.mu.Lock()
+		final := tx.finalReceived
+		tx.mu.Unlock()
+		// A final proves the request reached the peer even if the local
+		// writer subsequently reports a transport error.
+		if !final {
+			return err
+		}
 	}
 	return nil
 }
@@ -205,32 +224,57 @@ func (tx *ClientTx) Terminate() {
 	_ = tx.finishEffects()
 }
 
-// Receive never waits for the application or the writer. Serialize admission
-// with the FSM so even concurrent provisionals cannot take the last slot.
+// Receive never waits for the application or the writer.
 func (tx *ClientTx) Receive(res *Response) {
 	tx.mu.Lock()
-	if tx.closed || (res.IsProvisional() && len(tx.deliverySlots) >= cap(tx.deliverySlots)-1) {
+	if tx.closed {
 		tx.mu.Unlock()
 		return
 	}
-	select {
-	case tx.deliverySlots <- struct{}{}:
-	default:
+	tx.observeFailover(res)
+	if !tx.initialized {
+		// Registration precedes Init. Preserve ordering until the request
+		// has a place in the write queue. After the first success, only
+		// further INVITE successes are relevant (RFC 6026 §8.4).
+		if !tx.finalReceived {
+			if !res.IsProvisional() || len(tx.earlyResponses) < cap(tx.deliverySlots) {
+				tx.finalReceived = !res.IsProvisional()
+				tx.earlyResponses = append(tx.earlyResponses, res)
+			}
+		} else if tx.origin.IsInvite() && !res.IsProvisional() {
+			last := tx.earlyResponses[len(tx.earlyResponses)-1]
+			switch {
+			case last.IsSuccess() && res.IsSuccess():
+				tx.queueFork(res)
+			case !last.IsSuccess() && !res.IsSuccess():
+				// Each repeated non-2xx needs another transaction ACK.
+				tx.earlyResponses = append(tx.earlyResponses, res)
+			}
+		}
 		tx.mu.Unlock()
 		return
 	}
-	if !tx.ready {
-		tx.earlyResponses = append(tx.earlyResponses, res)
-		tx.mu.Unlock()
-		return
+	if !res.IsProvisional() {
+		tx.finalReceived = true
 	}
-	tx.receiveReady(res)
+	tx.receiveUnsafe(res)
+	_ = tx.finishEffects()
 }
 
-// receiveReady consumes a delivery reservation and releases mu.
-func (tx *ClientTx) receiveReady(res *Response) {
+// A final admitted between registration and Init already owns the branch.
+// Let Init process it without sending the request again (RFC 3263 §4.3).
+func (tx *ClientTx) connectionClosed(err error) {
+	tx.mu.Lock()
+	if !tx.closed && (tx.initialized || !tx.finalReceived) {
+		tx.fsmErr = err
+		tx.spinFsmUnsafe(client_input_transport_err)
+	}
+	_ = tx.finishEffects()
+}
+
+// receiveUnsafe runs under mu after initial write ordering has been settled.
+func (tx *ClientTx) receiveUnsafe(res *Response) {
 	tx.awaitWrite = false
-	tx.deliveryReserved = true
 	var input fsmInput
 	switch {
 	case res.IsProvisional():
@@ -238,21 +282,14 @@ func (tx *ClientTx) receiveReady(res *Response) {
 		tx.provisionalReceived = true
 	case res.IsSuccess():
 		input = client_input_2xx
-		tx.finalReceived = true
 	default:
 		input = client_input_300_plus
-		tx.finalReceived = true
 	}
 	if tx.proxyTimerC != nil {
 		tx.proxyTimerC.observeUnsafe(res)
 	}
 	tx.fsmResp = res
 	tx.spinFsmUnsafe(input)
-	if tx.deliveryReserved {
-		<-tx.deliverySlots
-		tx.deliveryReserved = false
-	}
-	_ = tx.finishEffects()
 }
 
 func (tx *ClientTx) Connection() Connection {
@@ -342,6 +379,13 @@ type responseDelivery struct {
 }
 
 func (tx *ClientTx) deliverResponses() {
+	if tx.branch != nil {
+		select {
+		case <-tx.branch.started:
+		case <-tx.deliveryAbort:
+			return
+		}
+	}
 	for {
 		select {
 		case item := <-tx.delivery:
@@ -358,34 +402,61 @@ func (tx *ClientTx) deliverResponses() {
 				}
 				return
 			}
-			delivered := false
-			for !delivered {
-				tx.mu.Lock()
-				hook := tx.onRetransmission
-				released := tx.released
-				skip := tx.closed && tx.fsmErr != nil && !errors.Is(tx.fsmErr, ErrTransactionTerminated) && item.response.IsProvisional()
-				tx.mu.Unlock()
-				if skip {
-					break
+			if item.retransmission {
+				// Leave unread entries in the bounded queue while a hook or
+				// the application is blocked. Only one response is in flight.
+				for more := true; more; {
+					tx.mu.Lock()
+					response := tx.forks[0]
+					tx.forks = slices.Delete(tx.forks, 0, 1)
+					more = len(tx.forks) > 0
+					tx.mu.Unlock()
+					if !tx.deliverResponse(response, true) {
+						return
+					}
 				}
-				if item.retransmission && hook != nil {
-					hook(item.response)
-					break
-				}
-				if released {
-					break
-				}
-				select {
-				case tx.responses <- item.response:
-					delivered = true
-				case <-tx.deliveryChanged:
-				case <-tx.deliveryAbort:
-					return
-				}
+				continue
 			}
-			<-tx.deliverySlots
+			provisional := item.response.IsProvisional()
+			if !tx.deliverResponse(item.response, false) {
+				return
+			}
+			if provisional {
+				<-tx.deliverySlots
+			}
 		case <-tx.deliveryAbort:
 			return
+		}
+	}
+}
+
+// A late hook or Release can take over a blocked application delivery.
+func (tx *ClientTx) deliverResponse(res *Response, retransmission bool) bool {
+	for {
+		tx.mu.Lock()
+		hook := tx.onRetransmission
+		released, aborted := tx.released, tx.deliveryAborted
+		skip := tx.closed && tx.fsmErr != nil && !errors.Is(tx.fsmErr, ErrTransactionTerminated) && res.IsProvisional()
+		tx.mu.Unlock()
+		if aborted {
+			return false
+		}
+		if skip {
+			return true
+		}
+		if retransmission && hook != nil {
+			hook(res)
+			return true
+		}
+		if released {
+			return true
+		}
+		select {
+		case tx.responses <- res:
+			return true
+		case <-tx.deliveryChanged:
+		case <-tx.deliveryAbort:
+			return false
 		}
 	}
 }

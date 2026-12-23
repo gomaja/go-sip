@@ -16,19 +16,20 @@ import (
 // and its ACK must survive independently of the bridge's response reader.
 func TestB2BUAReinviteFinalReplayUDP(t *testing.T) {
 	for _, tc := range []struct {
-		code   int
-		reason string
-		cancel bool
+		code     int
+		reason   string
+		cancelAt string
 	}{
-		{401, "Unauthorized", false},
-		{407, "Proxy Authentication Required", false},
-		{491, "Request Pending", false},
-		{488, "Not Acceptable Here", false},
-		{487, "Request Terminated", true},
-		{200, "OK", true},
-		{200, "OK", false},
+		{401, "Unauthorized", ""},
+		{407, "Proxy Authentication Required", ""},
+		{491, "Request Pending", ""},
+		{488, "Not Acceptable Here", ""},
+		{487, "Request Terminated", "ringing"},
+		{200, "OK", "ringing"},
+		{200, "OK", "write"},
+		{200, "OK", ""},
 	} {
-		t.Run(fmt.Sprintf("%d/cancel=%t", tc.code, tc.cancel), func(t *testing.T) {
+		t.Run(fmt.Sprintf("%d/cancel=%s", tc.code, tc.cancelAt), func(t *testing.T) {
 			peer, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 			require.NoError(t, err)
 			defer testClose(t, peer)
@@ -62,13 +63,24 @@ func TestB2BUAReinviteFinalReplayUDP(t *testing.T) {
 			require.NoError(t, err)
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
+			// A 2xx can cross a CANCEL even before any provisional response
+			// (RFC 6141 §3.8). Cancel upstream inside the re-INVITE write.
+			resume := make(chan struct{})
+			if tc.cancelAt == "write" {
+				onInviteWrite(proxy.Client, 2, func() {
+					select {
+					case <-resume:
+					case <-ctx.Done():
+					}
+				})
+			}
 			start := func(inv *sip.Request) (*bridgeTestTx, <-chan error) {
 				tx := newBridgeTestTx()
 				t.Cleanup(tx.Terminate)
 				tx.onResponse = func(res *sip.Response) {
 					switch {
-					case res.StatusCode == 180 && tc.cancel:
-						tx.cancel(newCancelRequest(inv))
+					case res.StatusCode == 180 && tc.cancelAt == "ringing":
+						tx.cancel(sip.NewCancelRequest(inv))
 					case res.IsSuccess():
 						ack := bridgeRequest(inv, res, sip.ACK, inv.CSeq().SeqNo, true)
 						if err := bridge.HandleRequest(ctx, ack, nil); err != nil {
@@ -112,7 +124,11 @@ func TestB2BUAReinviteFinalReplayUDP(t *testing.T) {
 
 			upstream, done := start(mid)
 			invite, addr := read(sip.INVITE)
-			if tc.cancel {
+			switch tc.cancelAt {
+			case "write":
+				upstream.cancel(sip.NewCancelRequest(mid))
+				close(resume)
+			case "ringing":
 				send(sip.NewResponseFromRequest(invite, 180, "Ringing", nil), addr)
 				cancelReq, from := read(sip.CANCEL)
 				require.Equal(t, invite.CSeq().SeqNo, cancelReq.CSeq().SeqNo)
@@ -135,14 +151,14 @@ func TestB2BUAReinviteFinalReplayUDP(t *testing.T) {
 				send(sip.NewResponseFromRequest(retry, want, "Not Acceptable Here", nil), from)
 				read(sip.ACK)
 			}
-			if tc.cancel && final.IsSuccess() {
+			if tc.cancelAt != "" && final.IsSuccess() {
 				// Both dialogs use the same test socket for BYE.
 				for range 2 {
 					bye, from := read(sip.BYE)
 					send(sip.NewResponseFromRequest(bye, 200, "OK", nil), from)
 				}
 			}
-			if tc.cancel {
+			if tc.cancelAt != "" {
 				require.ErrorIs(t, wait(done), context.Canceled)
 			} else {
 				require.NoError(t, wait(done))

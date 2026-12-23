@@ -172,7 +172,7 @@ func TestStatefulProxyCancelBranch(t *testing.T) {
 	}}
 	upstream.onResponse = func(r *sip.Response) {
 		if r.StatusCode == 180 {
-			upstream.cancel(newCancelRequest(req))
+			upstream.cancel(sip.NewCancelRequest(req))
 		}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)

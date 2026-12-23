@@ -41,7 +41,6 @@ func (t *TransportTLS) CreateConnection(ctx context.Context, laddr Addr, raddr A
 		defer cancel()
 	}
 	raddr.poolDomain = raddr.Hostname
-	isNew := false
 	conn, err := t.pool.addSingleflightContext(ctx, raddr, laddr, t.connectionReuse, false, func() (Connection, error) {
 		release, ok := t.reserve()
 		if !ok {
@@ -93,15 +92,10 @@ func (t *TransportTLS) CreateConnection(ctx context.Context, laddr Addr, raddr A
 		t.log.Debug("New connection", "raddr", raddr)
 		owned = true
 		c := t.newConnection(&admittedConn{Conn: wrapSIPTLS(tlsConn, hostname, t.authenticated), release: release}, 2+TransportIdleConnection)
-		isNew = true
+		// The dialing caller can leave singleflight as soon as its context
+		// expires. Give the reader ownership before publishing the connection.
+		go t.readConnection(c, c.LocalAddr().String(), c.RemoteAddr().String(), handler)
 		return c, nil
 	})
-	if err != nil {
-		return nil, err
-	}
-	c := conn.(*TCPConnection)
-	if isNew {
-		go t.readConnection(c, c.LocalAddr().String(), c.RemoteAddr().String(), handler)
-	}
-	return c, nil
+	return conn, err
 }

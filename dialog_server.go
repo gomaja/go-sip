@@ -96,9 +96,7 @@ func (s *DialogServerSession) transactionRequest(ctx context.Context, req *sip.R
 	}
 	s.buildReq(req)
 	sequence := s.ownLocalInvite(req)
-	for _, option := range options {
-		option(req)
-	}
+	s.applyRequestOptions(req, options)
 	if challenge != nil {
 		if _, err := s.ua.Client.Digest.Apply(req, challenge, s.ua.DigestAuth); err != nil {
 			s.finishLocalInvite(req)
@@ -132,13 +130,16 @@ func (s *DialogServerSession) WriteRequest(req *sip.Request, options ...DialogRe
 	s.sendMu.Lock()
 	defer s.sendMu.Unlock()
 	s.buildReq(req)
-	for _, option := range options {
-		option(req)
-	}
+	s.applyRequestOptions(req, options)
 	return s.ua.Client.WriteRequest(req)
 }
 
 func (s *DialogServerSession) buildReq(req *sip.Request) {
+	// RFC 3261 §9.1: CANCEL already carries its INVITE's complete routing
+	// and sequence, even if a target refresh has since changed the dialog.
+	if req.IsCancel() && req.Via() != nil && req.CSeq() != nil {
+		return
+	}
 	if (req.IsInvite() || req.Method == sip.UPDATE || req.Method == sip.PRACK || req.Method == sip.INFO) && req.GetHeader("Recv-Info") == nil {
 		req.AppendHeader(s.RecvInfo())
 	}
@@ -183,6 +184,9 @@ func (s *DialogServerSession) buildReq(req *sip.Request) {
 		cseq.SeqNo = s.InviteRequest.CSeq().SeqNo
 	}
 	cseq.MethodName = req.Method
+	if req.Flow == "" {
+		req.Flow = s.InviteRequest.Flow
+	}
 	rrs := s.InviteRequest.GetHeaders("Record-Route")
 	target := req.Recipient
 	if h := s.InviteRequest.Contact(); h != nil {
@@ -209,13 +213,8 @@ func (s *DialogServerSession) buildReq(req *sip.Request) {
 		req.SetDestination(s.InviteRequest.Source())
 	}
 
-	// TODO check is contact header routable
-	// If not then we should force destination as source address
 	if req.MessageData.Transport() == "" {
-		req.SetTransport(s.InviteRequest.Transport())
-	}
-	if req.Flow == "" {
-		req.Flow = s.InviteRequest.Flow
+		inheritDialogTransport(req, s.InviteRequest)
 	}
 }
 
@@ -479,10 +478,8 @@ func (s *DialogServerSession) ReadInvite(req *sip.Request, tx sip.ServerTransact
 }
 
 func (s *DialogServerSession) Bye(ctx context.Context, options ...DialogRequestOption) error {
-	req := s.InviteRequest
 	cont := s.InviteRequest.Contact()
 	bye := sip.NewRequest(sip.BYE, cont.Address)
-	bye.SetTransport(req.Transport())
 
 	return s.WriteBye(ctx, bye, options...)
 }
@@ -639,8 +636,7 @@ func (s *DialogServerSession) buildDialogACK(inv *sip.Request, res *sip.Response
 	}
 	s.targetMu.Unlock()
 	applyDialogRoute(ack, target, dialogRouteSet(s.InviteRequest.GetHeaders("Record-Route"), false))
-	ack.Flow = inv.Flow
-	ack.SetTransport(inv.Transport())
+	inheritDialogTransport(ack, inv)
 	return ack
 }
 

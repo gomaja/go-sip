@@ -322,7 +322,7 @@ func (tx *ClientTx) actPassup() fsmInput {
 }
 
 func (tx *ClientTx) actPassupRetransmission() fsmInput {
-	tx.passUpRetransmission()
+	tx.queueFork(tx.fsmResp)
 	return FsmInputNone
 }
 
@@ -369,26 +369,42 @@ func (tx *ClientTx) fsmPassUp() {
 	if tx.fsmResp == nil {
 		return
 	}
-	// Receive reserved capacity under mu before running the FSM.
-	if tx.deliveryReserved {
+	if tx.fsmResp.IsProvisional() {
 		select {
-		case tx.delivery <- responseDelivery{response: tx.fsmResp}:
+		case tx.deliverySlots <- struct{}{}:
 		default:
-			panic("transaction delivery capacity invariant")
+			return
 		}
-		tx.deliveryReserved = false
 	}
+	tx.delivery <- responseDelivery{response: tx.fsmResp}
 }
 
-// RFC 6026 §7.2: every Accepted 2xx, including forks, reaches the TU.
-func (tx *ClientTx) passUpRetransmission() {
-	if tx.fsmResp == nil || !tx.deliveryReserved {
+// RFC 6026 §8.4 (verified erratum 2539) requires delivery of every matching
+// 2xx. This is a local overload limit. Dropping a new arrival acts like loss:
+// the UAS repeats unacknowledged 2xx responses (RFC 3261 §13.3.1.4).
+const maxPendingForks = 64
+
+func toTag(res *Response) string {
+	if to := res.To(); to != nil {
+		return to.Params.GetOr("tag", "")
+	}
+	return ""
+}
+
+// Keep the first final in its own delivery slot. Only coalesce copies still
+// waiting behind it, so a later retransmission can trigger another ACK.
+func (tx *ClientTx) queueFork(res *Response) {
+	if len(tx.forks) >= maxPendingForks {
 		return
 	}
-	select {
-	case tx.delivery <- responseDelivery{response: tx.fsmResp, retransmission: true}:
-	default:
-		panic("transaction delivery capacity invariant")
+	tag := toTag(res)
+	for _, pending := range tx.forks {
+		if pending.StatusCode == res.StatusCode && toTag(pending) == tag {
+			return
+		}
 	}
-	tx.deliveryReserved = false
+	tx.forks = append(tx.forks, res)
+	if tx.initialized && len(tx.forks) == 1 {
+		tx.delivery <- responseDelivery{retransmission: true}
+	}
 }

@@ -67,6 +67,7 @@ func (t *TransportSCTP) Serve(listener *sctp.Listener, handler MessageHandler) e
 }
 
 func (t *TransportSCTP) CreateConnection(ctx context.Context, laddr Addr, raddr Addr, handler MessageHandler) (Connection, error) {
+	laddr = t.localBind(laddr, raddr.IP)
 	local, err := sctpTransportAddr(laddr, t.Config.LocalAddr)
 	if err != nil {
 		return nil, err

@@ -232,10 +232,15 @@ func (r *DNSResolver) naptr(ctx context.Context, dns DNSClient, target ResolveTa
 			tp = "TCP"
 		case "SIP+D2S":
 			tp = "SCTP"
+		// RFC 7118 §5.5. Use the record's exact SRV replacement.
+		case "SIP+D2W":
+			tp = "WS"
+		case "SIPS+D2W":
+			tp = "WSS"
 		case "SIPS+D2T":
 			tp = "TLS"
 		}
-		if tp == "" || !r.supports(tp) || target.Secure && tp != "TLS" {
+		if tp == "" || !r.supports(tp) || target.Secure && tp != "TLS" && tp != "WSS" {
 			continue
 		}
 		matched = true
