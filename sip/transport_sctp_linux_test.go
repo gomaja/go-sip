@@ -280,7 +280,7 @@ func TestRoutingSCTPRemoteOverride(t *testing.T) {
 	defer cancel()
 	var wg sync.WaitGroup
 	var conns [2]Connection
-	for i, remote := range []Addr{{}, {IP: net.IPv4(127, 0, 0, 1), Port: int(client.Config.RemoteAddr.Port)}} {
+	for i, remote := range []Addr{{}, {IP: net.IPv6loopback, Port: int(client.Config.RemoteAddr.Port)}} {
 		wg.Go(func() {
 			c, err := client.CreateConnection(ctx, Addr{}, remote, layer.handleMessage)
 			if err != nil {
