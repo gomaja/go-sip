@@ -15,9 +15,10 @@ type ServerTx struct {
 	responseTemplate     *Response
 	lastResponseTemplate *Response
 	baseTx
-	acks chan *Request
-	// cancels chan *Request
+	acks                      chan *Request
 	onCancel                  func(r *Request)
+	cancelDelegated           bool
+	cancelProcessed           bool
 	timer_g                   *time.Timer
 	timer_g_time              time.Duration
 	timer_h                   *time.Timer
@@ -54,7 +55,6 @@ func NewServerTx(key string, origin *Request, conn Connection, logger *slog.Logg
 		tx.timers = timers[0]
 	}
 	tx.created = time.Now()
-	// tx.cancels = make(chan *Request)
 	tx.done = make(chan struct{})
 	tx.initIO()
 	tx.log = logger
@@ -196,6 +196,11 @@ func (tx *ServerTx) Respond(res *Response) error {
 	tx.spinFsmUnsafe(input)
 	tx.responsePrepared = false
 	tx.responseTemplate = nil
+	// passResp records this exact prepared clone only when the FSM accepted
+	// the write. Accepted can still send further 2xx (RFC 6026 §7.1).
+	if !res.IsProvisional() && tx.lastResponse != res {
+		return errors.Join(fmt.Errorf("transaction ignored final response %d", res.StatusCode), tx.finishEffects())
+	}
 	return tx.finishEffects()
 }
 
@@ -227,10 +232,27 @@ func (tx *ServerTx) TerminateGracefully() {
 	_ = tx.finishEffects()
 }
 
+// DelegateCancel gives the TU responsibility for the INVITE final response.
+// The layer still answers the matching CANCEL with 200 (RFC 3261 §§9.2, 16.10).
+// Register once before forwarding. The callback runs outside transaction locks.
+func (tx *ServerTx) DelegateCancel(fn func(*Request)) error {
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	if tx.closed || tx.cancelProcessed || tx.finalResponse {
+		return ErrTransactionCanceled
+	}
+	if !tx.origin.IsInvite() || fn == nil || tx.cancelDelegated {
+		return errors.New("CANCEL delegation requires an INVITE and a single handler")
+	}
+	tx.cancelDelegated = true
+	tx.registerOnCancel(fn)
+	return nil
+}
+
 func (tx *ServerTx) OnCancel(f FnTxCancel) bool {
 	tx.mu.Lock()
 	defer tx.mu.Unlock()
-	if tx.closed || errors.Is(tx.fsmErr, ErrTransactionCanceled) {
+	if tx.closed || tx.cancelProcessed {
 		return false
 	}
 	tx.registerOnCancel(f)
@@ -353,6 +375,10 @@ func (tx *ServerTx) claimCancel(req *Request) (func() error, bool, string) {
 	tag := ""
 	if tx.lastResponse != nil && tx.lastResponse.To() != nil {
 		tag, _ = tx.lastResponse.To().Params.Get("tag")
+	}
+	if tag == "" && tx.cancelDelegated {
+		// RFC 3261 §9.2: share the local tag with a later fallback 487.
+		tag = tx.origin.LocalToTag()
 	}
 	for i, callback := range tx.callbacks {
 		tx.callbacks[i] = func() error { go func() { _ = callback() }(); return nil }

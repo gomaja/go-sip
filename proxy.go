@@ -15,11 +15,12 @@ import (
 // (RFC 3261 §16.6 step 6). The callback must not modify the request.
 type ProxyRoute func(context.Context, *sip.Request) (sip.Uri, error)
 
-// StatefulProxy forwards one stateful branch per request. The shared transaction
-// layer discards unmatched responses, including stray INVITE 2xx (RFC 6026 §7.3).
+// StatefulProxy forwards one stateful branch per request except for stateless
+// CANCELs. Stray INVITE responses are discarded (RFC 6026 §7.3).
 // Configure Client with WithClientAddr using a stable listening host and port so
 // its Via identity remains usable for loop detection. Configure before serving
-// requests; Route must be safe for concurrent calls.
+// requests. Route must be safe for concurrent calls and select a stable
+// target for retransmitted stateless CANCELs (RFC 3261 §16.11).
 type StatefulProxy struct {
 	Server      *Server
 	Client      *Client
@@ -37,8 +38,42 @@ func NewStatefulProxy(server *Server, client *Client, route ProxyRoute) (*Statef
 	return &StatefulProxy{Server: server, Client: client, Route: route}, nil
 }
 
-// Register installs the proxy as the fallback handler for unhandled methods.
-func (p *StatefulProxy) Register() { p.Server.OnNoRoute(p.HandleRequest) }
+// Register installs the fallback handler and opts into stateless forwarding
+// of unmatched CANCELs (RFC 3261 §16.10).
+func (p *StatefulProxy) Register() {
+	p.Server.OnNoRoute(p.HandleRequest)
+	p.Server.OnUnmatchedCancel(p.HandleRequest)
+	p.Client.OnUnmatchedCancelResponse(p.handleUnmatchedCancelResponse)
+}
+
+// RFC 3261 §§16.10–16.11. Only the stateless leg can return a response
+// without a client transaction. Trying is hop-by-hop (§21.1.1) and RFC 4320
+// §4.1 disallows other provisional responses to non-INVITE requests.
+func (p *StatefulProxy) handleUnmatchedCancelResponse(res *sip.Response) {
+	if !res.IsCancel() || res.IsProvisional() {
+		return
+	}
+	// ServerTxKeyMake checks the case-sensitive branch cookie and resolves
+	// an omitted sent-by port using the Via transport (§§17.2.3, 18.1.1).
+	key, err := sip.ServerTxKeyMake(res)
+	if err != nil || !strings.EqualFold(key.Host, p.Client.host) || key.Port != p.Client.port {
+		return
+	}
+	out := res.Clone()
+	if !out.RemoveHeader("Via") || out.Via() == nil {
+		return
+	}
+	if !p.Server.admit() {
+		return
+	}
+	defer p.Server.release()
+	out.SetDestination("")
+	out.SetTransport("")
+	out.SetSource("")
+	if err := p.Server.tp.WriteStatelessResponse(out, res.Via()); err != nil {
+		p.Client.log.Debug("Proxy CANCEL response write failed")
+	}
+}
 
 // prepare implements RFC 3261 §16.6 and RFC 5393 §§4.2.1–4.2.4.
 func (p *StatefulProxy) prepare(req *sip.Request, target sip.Uri) (*sip.Request, int, error) {
@@ -140,6 +175,12 @@ func (p *StatefulProxy) prepareForward(req *sip.Request, target sip.Uri) (*sip.R
 	via.Transport = forwarded.Transport()
 	forwarded.TransportDiscovery = !hop.UriParams.Has("transport")
 	via.Params.Add("branch", branch)
+	if req.IsCancel() {
+		// RFC 3581 §3. The client's UDP socket may be distinct from the
+		// advertised server listener, especially with separate UAs.
+		via.Params.Add("rport", "")
+		p.Server.tp.AddStatelessReturnPath(req, via)
+	}
 	if p.RecordRoute != nil && req.IsInvite() {
 		uri := p.RecordRoute.Clone()
 		uri.UriParams.Add("lr", "")
@@ -148,60 +189,63 @@ func (p *StatefulProxy) prepareForward(req *sip.Request, target sip.Uri) (*sip.R
 	return forwarded, 0, nil
 }
 
-// HandleRequest relays responses only while their downstream transaction exists.
-// CANCEL is matched by the transaction layer and forwarded on its INVITE branch.
+// RFC 3261 §§16.3, 16.11 and RFC 5393 §4.2.2: a stateless CANCEL
+// still needs an error response when validation or routing fails.
+func (p *StatefulProxy) reject(ctx context.Context, req *sip.Request, tx sip.ServerTransaction, code int, cause error) error {
+	if tx == nil && !req.IsCancel() {
+		return cause
+	}
+	res := sip.NewResponseFromRequest(req, code, proxyReason(code), nil)
+	if tx != nil {
+		return tx.Respond(res)
+	}
+	// Keep the receiving UDP socket attached to the original response.
+	if err := p.Server.applyResponseMiddleware(ctx, req, res); err != nil {
+		return errors.Join(cause, err)
+	}
+	return errors.Join(cause, p.Server.tp.WriteMsg(res))
+}
+
+// HandleRequest forwards unmatched CANCELs without a transaction (RFC 3261 §16.10).
 func (p *StatefulProxy) HandleRequest(ctx context.Context, req *sip.Request, tx sip.ServerTransaction) error {
-	if req.IsCancel() {
-		if tx != nil {
-			return tx.Respond(sip.NewResponseFromRequest(req, 481, "Call/Transaction Does Not Exist", nil))
+	if tx == nil && req.IsCancel() {
+		// RFC 3261 §16.3 item 3: a routing failure must not mask a 483.
+		if hops := req.MaxForwards(); hops != nil && hops.Val() == 0 {
+			return p.reject(ctx, req, nil, 483, sip.ErrTooManyHops)
 		}
-		return nil
 	}
 	normalized := p.preprocess(req)
 	target, err := p.Route(ctx, normalized)
 	if err != nil {
-		if tx != nil {
-			return tx.Respond(sip.NewResponseFromRequest(req, 502, "Bad Gateway", nil))
-		}
-		return err
+		return p.reject(ctx, req, tx, 502, err)
 	}
 	forwarded, code, err := p.prepareForward(normalized, target)
 	if err != nil {
-		if tx != nil {
-			return tx.Respond(sip.NewResponseFromRequest(req, code, proxyReason(code), nil))
-		}
-		return err
+		return p.reject(ctx, req, tx, code, err)
 	}
 	preserve := func(_ *Client, _ *sip.Request) error { return nil }
-	if req.IsAck() {
+	if req.IsAck() || req.IsCancel() {
 		return p.Client.WriteRequest(forwarded, preserve)
 	}
 	if tx == nil {
 		return errors.New("stateful proxy requires server transaction")
 	}
 	branchCtx := ctx
-	canceled := make(chan struct{}, 1)
 	if req.IsInvite() {
-		// Register before DNS and dialing. The context can stop setup without
-		// racing publication of the active request. Once sent, the INVITE
-		// must stay alive for a provisional and CANCEL (RFC 3261 §9.1).
+		// Delegate before DNS or dialing. Cancellation stops setup and further
+		// failover attempts, but a successful write commits the active INVITE.
 		var stop context.CancelFunc
 		branchCtx, stop = context.WithCancel(ctx)
 		defer stop()
-		if !tx.OnCancel(func(_ *sip.Request) {
-			stop()
-			select {
-			case canceled <- struct{}{}:
-			default:
-			}
-		}) {
-			return errors.Join(sip.ErrTransactionCanceled, tx.Err())
+		if err := delegateCancel(tx, func(*sip.Request) { stop() }); err != nil {
+			return err
 		}
 	}
 	downstream, err := p.Client.TransactionRequest(branchCtx, forwarded, preserve)
 	if err != nil {
 		if req.IsInvite() && branchCtx.Err() != nil {
-			return errors.Join(sip.ErrTransactionCanceled, err)
+			// No branch was committed, so there is no final to wait for.
+			return errors.Join(sip.ErrTransactionCanceled, err, tx.Respond(sip.NewResponseFromRequest(req, 487, "Request Terminated", nil)))
 		}
 		if errors.Is(err, sip.ErrTransactionTransport) {
 			return proxyUnavailable(req, tx)
@@ -216,7 +260,7 @@ func (p *StatefulProxy) HandleRequest(ctx context.Context, req *sip.Request, tx 
 			downstream.Terminate()
 		}
 	}()
-	expired := make(chan sip.ProxyTimerCAction, 1)
+	var timerC <-chan sip.ProxyTimerCAction
 	if req.IsInvite() {
 		concrete, ok := downstream.(interface {
 			StartProxyTimerC(func(sip.ProxyTimerCAction)) (*sip.ProxyTimerC, error)
@@ -224,6 +268,8 @@ func (p *StatefulProxy) HandleRequest(ctx context.Context, req *sip.Request, tx 
 		if !ok {
 			return errors.New("proxy INVITE requires Timer C capable client transaction")
 		}
+		expired := make(chan sip.ProxyTimerCAction, 1)
+		timerC = expired
 		timer, timerErr := concrete.StartProxyTimerC(func(action sip.ProxyTimerCAction) {
 			select {
 			case expired <- action:
@@ -237,97 +283,95 @@ func (p *StatefulProxy) HandleRequest(ctx context.Context, req *sip.Request, tx 
 			defer timer.Stop()
 		}
 	}
-	provisional, cancelPending, cancelSent := false, false, false
-	ctxDone, serverDone := ctx.Done(), tx.Done()
-	sendCancel := func() error {
-		forwarded.StopFailover()
-		if cancelSent || !forwarded.CanCancel(provisional) {
-			return nil
+
+	// RFC 3261 §§9.1, 16.7, 16.8, 16.10. The first cancellation starts
+	// one grace period. Further provisionals can permit CANCEL, but cannot
+	// extend the deadline or change the fallback response.
+	ctxDone := branchCtx.Done()
+	var deadline <-chan time.Time
+	var fallback int
+	var earlyTag string
+	var provisional, cancelSent bool
+	respondFallback := func(status int) error {
+		local := sip.NewResponseFromRequest(req, status, proxyReason(status), nil)
+		if earlyTag != "" {
+			// RFC 3261 §§8.2.6.2, 9.2: keep the early dialog's To tag.
+			local.To().Params.Add("tag", earlyTag)
+		}
+		return tx.Respond(local)
+	}
+	sendCancel := func() {
+		if fallback == 0 || cancelSent || !forwarded.CanCancel(provisional) {
+			return
 		}
 		cancelSent = true
 		cancel := sip.NewCancelRequest(forwarded)
-		cancelTx, e := p.Client.TransactionRequest(context.WithoutCancel(ctx), cancel, preserve)
-		if e != nil {
-			return e
-		}
-		// Bound cancellation by the client transaction's own Timer F.
+		// CANCEL has its own transaction. A slow write or failure must not
+		// stall delivery of the INVITE final.
 		go func() {
-			for {
-				select {
-				case r, ok := <-cancelTx.Responses():
-					if !ok || r == nil {
-						cancelTx.Terminate()
-						return
-					}
-					if !r.IsProvisional() {
-						cancelTx.Release()
-						return
-					}
-				case <-cancelTx.Done():
-					return
-				}
+			cancelCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), 64*p.Client.Timers().T1)
+			defer stop()
+			if _, err := p.Client.Do(cancelCtx, cancel, preserve); err != nil {
+				p.Client.log.Debug("Proxy CANCEL failed",
+					"timeout", errors.Is(err, context.DeadlineExceeded),
+					"canceled", errors.Is(err, context.Canceled),
+					"transport", errors.Is(err, sip.ErrTransactionTransport))
 			}
 		}()
-		return nil
+	}
+	beginCancel := func(status int) {
+		ctxDone, timerC = nil, nil
+		fallback = status
+		deadline = time.After(64 * p.Client.Timers().T1)
+		forwarded.StopFailover()
+		sendCancel()
 	}
 	for {
 		var res *sip.Response
 		var ok bool
 		select {
 		case res, ok = <-downstream.Responses():
-		default:
-			select {
-			case <-canceled:
-				cancelPending = true
-				if err := sendCancel(); err != nil {
-					return err
-				}
-				continue
-			case action := <-expired:
-				if action == sip.ProxyTimerCCancel {
-					provisional = true
-					if err := sendCancel(); err != nil {
-						return err
-					}
-				}
-				return tx.Respond(sip.NewResponseFromRequest(req, 408, "Request Timeout", nil))
-			case <-ctxDone:
-				if !req.IsInvite() {
-					return ctx.Err()
-				}
-				ctxDone = nil
-				cancelPending = true
-				if err := sendCancel(); err != nil {
-					return err
-				}
-				continue
-			case <-serverDone:
-				if !req.IsInvite() || !errors.Is(tx.Err(), sip.ErrTransactionCanceled) {
-					return tx.Err()
-				}
-				serverDone = nil
-				cancelPending = true
-				if err := sendCancel(); err != nil {
-					return err
-				}
-				continue
-			case <-downstream.Done():
-				// Delivery precedes termination; prefer a queued final response.
-				select {
-				case res, ok = <-downstream.Responses():
-				default:
-					err := downstream.Err()
-					if errors.Is(err, sip.ErrTransactionTransport) {
-						return proxyUnavailable(req, tx)
-					}
-					// RFC 4320 §4.2 forbids a 408 for non-INVITE timeouts.
-					if !req.IsInvite() {
-						return err
-					}
-					return errors.Join(err, tx.Respond(sip.NewResponseFromRequest(req, 408, "Request Timeout", nil)))
-				}
-			case res, ok = <-downstream.Responses():
+		case <-ctxDone:
+			if !req.IsInvite() {
+				return ctx.Err()
 			}
+			beginCancel(487)
+			continue
+		case action := <-timerC:
+			if action == sip.ProxyTimerCTimeout {
+				return respondFallback(408)
+			}
+			provisional = true
+			beginCancel(408)
+			continue
+		case <-tx.Done():
+			return tx.Err()
+		case <-deadline:
+			// A final may still be behind provisionals in the delivery queue.
+			if branch, ok := downstream.(interface{ FinalReceived() bool }); ok && branch.FinalReceived() {
+				deadline = nil
+				continue
+			}
+			return respondFallback(fallback)
+		case <-downstream.Done():
+			// Delivery precedes termination. Timer B or a canceled failover
+			// dial leaves no branch to wait for, even if Done wins the
+			// select against the upstream CANCEL (RFC 3261 §§9.1, 17.1.1.2).
+			if req.IsInvite() && branchCtx.Err() != nil {
+				return respondFallback(487)
+			}
+			if fallback != 0 {
+				return respondFallback(fallback)
+			}
+			err := downstream.Err()
+			if errors.Is(err, sip.ErrTransactionTransport) {
+				return proxyUnavailable(req, tx)
+			}
+			// RFC 4320 §4.2 forbids a 408 for non-INVITE timeouts.
+			if !req.IsInvite() {
+				return err
+			}
+			return errors.Join(err, respondFallback(408))
 		}
 		if !ok || res == nil {
 			return errors.New("proxy response stream closed")
@@ -335,13 +379,12 @@ func (p *StatefulProxy) HandleRequest(ctx context.Context, req *sip.Request, tx 
 
 		if res.IsProvisional() {
 			provisional = true
-			if cancelPending {
-				if err := sendCancel(); err != nil {
-					return err
-				}
-			}
+			sendCancel()
 			if res.StatusCode == 100 {
 				continue
+			}
+			if to := res.To(); to != nil {
+				earlyTag = to.Params.GetOr("tag", earlyTag)
 			}
 		}
 		finalReceived = !res.IsProvisional()
@@ -370,7 +413,7 @@ func (p *StatefulProxy) HandleRequest(ctx context.Context, req *sip.Request, tx 
 	}
 }
 
-// RFC 3261 §§16.7 step 6, 16.9: a transport failure counts as another
+// RFC 3261 §§16.7 step 6, 16.9, 21.5.4: a transport failure counts as another
 // 503. Exhausting this target alone warrants a fresh 500 without Retry-After.
 func proxyUnavailable(req *sip.Request, tx sip.ServerTransaction) error {
 	return tx.Respond(sip.NewResponseFromRequest(req, 500, "Server Internal Error", nil))
@@ -378,6 +421,10 @@ func proxyUnavailable(req *sip.Request, tx sip.ServerTransaction) error {
 
 func proxyReason(code int) string {
 	switch code {
+	case 408:
+		return "Request Timeout"
+	case 487:
+		return "Request Terminated"
 	case 502:
 		return "Bad Gateway"
 	case 483:

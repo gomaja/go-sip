@@ -160,12 +160,24 @@ func ProxyLoopToken(req *Request, routingInputs ...string) (string, error) {
 	return hex.EncodeToString(hash.Sum(nil)), nil
 }
 
-// NewProxyBranch adds a fresh transaction component to the loop token
-// (RFC 5393 §§4.2.1,4.2.4); retain the returned branch for CANCEL and non-2xx ACK.
+// NewProxyBranch adds a transaction component to the loop token
+// (RFC 5393 §§4.2.1,4.2.4). Matched CANCEL and non-2xx ACK reuse the
+// INVITE branch. Only a stateless CANCEL needs a new branch here.
 func NewProxyBranch(req *Request, routingInputs ...string) (string, error) {
 	token, err := ProxyLoopToken(req, routingInputs...)
 	if err != nil {
 		return "", err
+	}
+	if req.IsCancel() {
+		// RFC 3261 §16.11: retransmissions must get the same Via. Hash
+		// the inbound branch and sent-by independently of the method.
+		key, err := ServerTxKeyMake(req)
+		if err != nil {
+			return "", err
+		}
+		key.Method = ""
+		id := sha256.Sum256([]byte(key.String()))
+		return RFC3261BranchMagicCookie + "." + hex.EncodeToString(id[:]) + "." + token, nil
 	}
 	return GenerateBranch() + "." + token, nil
 }

@@ -56,6 +56,10 @@ func (t *bridgeTestTx) Respond(r *sip.Response) error {
 	return nil
 }
 func (t *bridgeTestTx) Acks() <-chan *sip.Request { return t.acks }
+func (t *bridgeTestTx) DelegateCancel(fn func(*sip.Request)) error {
+	t.OnCancel(fn)
+	return nil
+}
 func (t *bridgeTestTx) OnCancel(fn sip.FnTxCancel) bool {
 	t.mu.Lock()
 	t.onCancel = fn
@@ -76,9 +80,9 @@ func (t *bridgeTestTx) cancel(r *sip.Request) {
 	}
 }
 
-func proxyTestSetup(t *testing.T) (*StatefulProxy, *sip.Request) {
+func proxyTestSetup(t *testing.T, opts ...UserAgentOption) (*StatefulProxy, *sip.Request) {
 	t.Helper()
-	ua, err := NewUA()
+	ua, err := NewUA(opts...)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = ua.Close() })
 	client, err := NewClient(ua, WithClientAddr("127.0.0.2:5060"))

@@ -2,6 +2,7 @@ package sip
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/tls"
 	"errors"
 	"fmt"
@@ -41,6 +42,7 @@ type TransportLayer struct {
 	allowLargeUDP bool
 	udpFallback   string
 	natSourcePort bool
+	statelessKey  [32]byte
 
 	listenPorts   map[string][]int
 	listenPortsMu sync.RWMutex
@@ -131,6 +133,7 @@ func NewTransportLayer(
 		udpMTU:          1300,
 		udpFallback:     "TCP",
 	}
+	rand.Read(l.statelessKey[:])
 
 	for _, o := range option {
 		o(l)
@@ -277,13 +280,6 @@ func (l *TransportLayer) handleMessage(msg Message) {
 	if req, ok := msg.(*Request); ok {
 		l.normalizeRequestVia(req)
 	}
-	// We have to consider
-	// https://datatracker.ietf.org/doc/html/rfc3261#section-18.2.1 for some message editing
-	// Proxy further to other
-
-	// 18.1.2 Receiving Responses
-	// States that transport should find transaction and if not, it should still forward message to core
-	// l.handler(msg)
 	for _, h := range l.handlers {
 		h(msg)
 	}
@@ -428,9 +424,9 @@ func (l *TransportLayer) WriteMsgTo(msg Message, addr string, network string) er
 	//    changed.
 	case *Request:
 		ctx := context.Background()
-		if m.IsAck() {
-			// Stateless ACKs have no transaction deadline. Share one budget
-			// across DNS, candidate selection and connection establishment.
+		if m.IsAck() || m.IsCancel() {
+			// Stateless ACKs and CANCELs have no transaction deadline.
+			// Share one budget across DNS, candidate selection and dialing.
 			var cancel context.CancelFunc
 			ctx, cancel = context.WithTimeout(ctx, 10*time.Second)
 			defer cancel()
@@ -448,7 +444,6 @@ func (l *TransportLayer) WriteMsgTo(msg Message, addr string, network string) er
 		}()
 
 	case *Response:
-
 		if m.receivedConnection != nil && !connectionClosed(m.receivedConnection) && m.receivedConnection.Ref(1) > 0 {
 			conn = m.receivedConnection
 		} else {
@@ -463,6 +458,11 @@ func (l *TransportLayer) WriteMsgTo(msg Message, addr string, network string) er
 				l.log.Debug("release connection failed", "error", err)
 			}
 		}()
+		// GetConnection only checks the pool. Streams set their own
+		// write deadlines. A detached UDP reply needs one here.
+		if udp, ok := conn.(*UDPConnection); ok && m.receivedConnection == nil {
+			return udp.writeMsg(m, 10*time.Second)
+		}
 	}
 
 	if err := conn.WriteMsg(msg); err != nil {
