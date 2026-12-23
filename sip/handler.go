@@ -13,6 +13,9 @@ func callHandler(log *slog.Logger, name string, fn func()) (err error) {
 	defer func() {
 		if p := recover(); p != nil {
 			err = fmt.Errorf("%s handler panicked (%T)", name, p)
+			if log == nil {
+				log = DefaultLogger()
+			}
 			log.Error("SIP handler panic", "error", err, "stack", string(debug.Stack()))
 		}
 	}()

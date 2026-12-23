@@ -4,7 +4,7 @@ Register example gives low level on how to achieve registering with authorizatio
 
 ## Running server:
 
-```sh 
+```sh
 go run ./server -u "alice:alice,bob:bob" -ip 127.0.0.10:5060
 ```
 Configure list of username:password with `-u` parameter.

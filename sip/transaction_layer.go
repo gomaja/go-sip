@@ -208,7 +208,8 @@ func (hs *headers) hasTransactionHeaders() bool {
 // selects the transport default. A lower Via cannot replace a bad first hop.
 func (hs *headers) hasReplyVia() bool {
 	via := hs.Via()
-	return via != nil && via.Host != "" && via.Transport != "" && via.Port >= 0 && via.Port <= 65535
+	return via != nil && strings.EqualFold(via.ProtocolName, "SIP") && via.ProtocolVersion == "2.0" &&
+		via.Host != "" && via.Transport != "" && via.Port >= 0 && via.Port <= 65535
 }
 
 func (txl *TransactionLayer) dispatchRequest(req *Request, tx *ServerTx) {

@@ -357,3 +357,39 @@ func TestPanickingCallbacksDoNotSkipCleanup(t *testing.T) {
 		t.Fatal("termination cleanup skipped")
 	}
 }
+
+func TestCallHandlerNilLoggerRecoversPanic(t *testing.T) {
+	err := callHandler(nil, "test", func() { panic("nil logger") })
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "test handler panicked")
+}
+
+func TestInvalidViaProtocolRejected(t *testing.T) {
+	raw := "OPTIONS sip:bob@127.0.0.1:5060 SIP/2.0\r\n" +
+		"Via: FOO/1.0/UDP 127.0.0.1:5060;branch=z9hG4bKbadvia\r\n" +
+		"From: <sip:alice@127.0.0.1>;tag=1\r\n" +
+		"To: <sip:bob@127.0.0.1>\r\n" +
+		"Call-ID: bad-via-proto@127.0.0.1\r\n" +
+		"CSeq: 1 OPTIONS\r\n" +
+		"Content-Length: 0\r\n\r\n"
+	msg, err := NewParser().ParseSIP([]byte(raw))
+	require.NoError(t, err)
+	req, ok := msg.(*Request)
+	require.True(t, ok)
+	require.False(t, req.hasReplyVia())
+	require.False(t, req.hasTransactionHeaders())
+
+	rawLower := "OPTIONS sip:bob@127.0.0.1:5060 SIP/2.0\r\n" +
+		"Via: sip/2.0/UDP 127.0.0.1:5060;branch=z9hG4bKlowervia\r\n" +
+		"From: <sip:alice@127.0.0.1>;tag=1\r\n" +
+		"To: <sip:bob@127.0.0.1>\r\n" +
+		"Call-ID: lower-via-proto@127.0.0.1\r\n" +
+		"CSeq: 1 OPTIONS\r\n" +
+		"Content-Length: 0\r\n\r\n"
+	msgLower, err := NewParser().ParseSIP([]byte(rawLower))
+	require.NoError(t, err)
+	reqLower, ok := msgLower.(*Request)
+	require.True(t, ok)
+	require.True(t, reqLower.hasReplyVia())
+	require.True(t, reqLower.hasTransactionHeaders())
+}

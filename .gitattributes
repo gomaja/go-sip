@@ -1,2 +1,2 @@
-sip/testdata/torture/invalid/*.dat -text
-sip/testdata/torture/valid/*.dat -text
+sip/testdata/torture/invalid/*.dat -text -whitespace
+sip/testdata/torture/valid/*.dat -text -whitespace
