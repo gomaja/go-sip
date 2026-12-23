@@ -382,6 +382,7 @@ type bridgeFailedTx struct {
 	err       error
 }
 
+func (t *bridgeFailedTx) Release()                               {}
 func (t *bridgeFailedTx) Terminate()                             {}
 func (t *bridgeFailedTx) OnTerminate(sip.FnTxTerminate) bool     { return false }
 func (t *bridgeFailedTx) Done() <-chan struct{}                  { return t.done }

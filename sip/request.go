@@ -232,8 +232,8 @@ func (req *Request) Destination() string {
 	return net.JoinHostPort(strings.Trim(host, "[]"), strconv.Itoa(port))
 }
 
-// newAckRequestNon2xx follows rules as here. This is not dialog ACK instead it is transaction ACK.
-// https://datatracker.ietf.org/doc/html/rfc3261#section-17.1.1.3
+// RFC 3261 §17.1.1.3: a transaction ACK uses only the top Via,
+// the full Route set and the original INVITE's transport destination.
 func newAckRequestNon2xx(inviteRequest *Request, inviteResponse *Response, body []byte) *Request {
 	recipient := &inviteRequest.Recipient
 	ackRequest := NewRequest(
@@ -242,16 +242,10 @@ func newAckRequestNon2xx(inviteRequest *Request, inviteResponse *Response, body 
 	)
 	ackRequest.SipVersion = inviteRequest.SipVersion
 
-	// 	The ACK MUST contain a single Via header field, and
-	//  this MUST be equal to the top Via header field of the original
-	//  request.
-	CopyHeaders("Via", inviteRequest, ackRequest)
-
-	// If the INVITE request whose response is being acknowledged had Route
-	// header fields, those header fields MUST appear in the ACK to non-2xx response.
-	if len(inviteRequest.GetHeaders("Route")) > 0 {
-		CopyHeaders("Route", inviteRequest, ackRequest)
+	if via := inviteRequest.Via(); via != nil {
+		ackRequest.AppendHeader(via.Clone())
 	}
+	CopyHeaders("Route", inviteRequest, ackRequest)
 
 	maxForwardsHeader := MaxForwardsHeader(70)
 	ackRequest.AppendHeader(&maxForwardsHeader)
@@ -285,11 +279,8 @@ func newAckRequestNon2xx(inviteRequest *Request, inviteResponse *Response, body 
 	ackRequest.SetTransport(inviteRequest.Transport())
 	ackRequest.SetSource(inviteRequest.Source())
 	ackRequest.Laddr = inviteRequest.Laddr
-	// if inviteResponse.IsSuccess() {
-	// 	// update branch, 2xx ACK is separate Tx
-	// 	viaHop := ackRequest.Via()
-	// 	viaHop.Params.Add("branch", GenerateBranch())
-	// }
+	ackRequest.SetDestination(inviteRequest.Destination())
+	ackRequest.raddr = inviteRequest.raddr
 	return ackRequest
 }
 

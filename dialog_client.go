@@ -12,9 +12,11 @@ import (
 
 type DialogClientSession struct {
 	Dialog
-	// dc       *DialogClient
-	inviteTx sip.ClientTransaction
-	UA       *DialogUA
+	// prepareMu protects the current INVITE across digest retries and Close.
+	inviteTx    sip.ClientTransaction
+	inviteFinal bool
+	closed      bool
+	UA          *DialogUA
 
 	// onClose triggers when user calls Close
 	onClose        func()
@@ -38,7 +40,6 @@ func (s *DialogClientSession) ReadBye(req *sip.Request, tx sip.ServerTransaction
 		return err
 	}
 	defer func() { _ = s.Close() }() // Delete our dialog always
-	defer s.inviteTx.Terminate()     // Terminates Invite transaction
 
 	// select {
 	// case <-tx.Done():
@@ -215,16 +216,37 @@ func (s *DialogClientSession) buildReq(req *sip.Request) {
 	}
 }
 
-// Close must be always called in order to cleanup some internal resources
-// Consider that this will not send BYE or CANCEL or change dialog state
+// Close frees dialog resources and aborts a pending INVITE. After a final
+// response the protocol timers continue. Close sends neither BYE nor CANCEL.
 func (s *DialogClientSession) Close() error {
 	s.stopSessionTimer()
+	s.prepareMu.Lock()
+	tx, final := s.inviteTx, s.inviteFinal
+	s.closed = true
+	s.prepareMu.Unlock()
+	// When WaitAnswer was canceled, its bounded cleanup owns the INVITE.
+	if tx != nil && !s.canceled.Load() {
+		if final {
+			tx.Release()
+		} else {
+			tx.Terminate()
+		}
+	}
 	if s.onClose != nil {
 		s.onClose()
 	}
-	// s.ua.dialogs.Delete(s.ID)
-	// s.setState(sip.DialogStateEnded)
-	// return s.Bye(ctx)
+	return nil
+}
+
+func (s *DialogClientSession) setInviteTx(tx sip.ClientTransaction) error {
+	s.prepareMu.Lock()
+	if s.closed {
+		s.prepareMu.Unlock()
+		tx.Terminate()
+		return sip.ErrTransactionTerminated
+	}
+	s.inviteTx, s.inviteFinal = tx, false
+	s.prepareMu.Unlock()
 	return nil
 }
 
@@ -233,8 +255,7 @@ func (s *DialogClientSession) Invite(ctx context.Context, options ...ClientReque
 	cli := s.UA.Client
 	inviteReq := s.InviteRequest
 
-	var err error
-	s.inviteTx, err = func() (sip.ClientTransaction, error) {
+	tx, err := func() (sip.ClientTransaction, error) {
 		// Try overriding contact header with via or local connection host port
 		if cont := inviteReq.Contact(); cont.Address.Port == 0 {
 			return cli.newTransaction(ctx, inviteReq, func(conn sip.Connection) error {
@@ -260,6 +281,7 @@ func (s *DialogClientSession) Invite(ctx context.Context, options ...ClientReque
 
 	if err == nil {
 		s.lastCSeqNo.Store(inviteReq.CSeq().SeqNo)
+		return s.setInviteTx(tx)
 	}
 
 	return err
@@ -290,7 +312,9 @@ const maxAuthAttempts = 2
 // - ErrDialogResponse in case non 2xx response
 // - any internal in case waiting answer failed for different reasons
 func (s *DialogClientSession) WaitAnswer(ctx context.Context, opts AnswerOptions) error {
+	s.prepareMu.Lock()
 	tx, invite := s.inviteTx, s.InviteRequest
+	s.prepareMu.Unlock()
 	s.auth = DigestAuth{Username: opts.Username, Password: opts.Password, AllowMD5: opts.AllowMD5}
 	if s.auth.Username == "" {
 		s.auth = s.UA.DigestAuth
@@ -320,7 +344,14 @@ func (s *DialogClientSession) WaitAnswer(ctx context.Context, opts AnswerOptions
 			return errors.Join(errors.New("transaction terminated"), tx.Err())
 		case r, ok := <-tx.Responses():
 			if !ok || r == nil {
+				tx.Terminate()
 				return errors.New("transaction response stream closed")
+			}
+			if !r.IsProvisional() {
+				s.prepareMu.Lock()
+				s.inviteFinal = true
+				s.prepareMu.Unlock()
+				tx.Release()
 			}
 			// RFC 3261 §§12.1.2,13.2.2.1: a tagged provisional response
 			// establishes its early dialog before the application can send UPDATE
@@ -335,6 +366,9 @@ func (s *DialogClientSession) WaitAnswer(ctx context.Context, opts AnswerOptions
 			}
 			if opts.OnResponse != nil {
 				if err := opts.OnResponse(r); err != nil {
+					if r.IsProvisional() {
+						tx.Terminate()
+					}
 					return err
 				}
 			}
@@ -342,6 +376,7 @@ func (s *DialogClientSession) WaitAnswer(ctx context.Context, opts AnswerOptions
 				if r.StatusCode > 100 {
 					if opts.AutoPrack && headerHasToken(r.GetHeaders("Require"), "100rel") {
 						if _, err := s.Prack(ctx, r, nil); err != nil {
+							tx.Terminate()
 							return err
 						}
 					}
@@ -370,13 +405,14 @@ func (s *DialogClientSession) WaitAnswer(ctx context.Context, opts AnswerOptions
 					}
 					attempts++
 				}
-				tx.Terminate()
 				invite.RemoveHeader("Via")
 				tx, err = s.TransactionRequest(ctx, invite)
 				if err != nil {
 					return err
 				}
-				s.inviteTx = tx
+				if err := s.setInviteTx(tx); err != nil {
+					return err
+				}
 				s.installForkHandler(tx)
 				continue
 			}
@@ -391,7 +427,6 @@ func (s *DialogClientSession) WaitAnswer(ctx context.Context, opts AnswerOptions
 			s.InviteResponse = r
 			s.ID = leg.ID
 			s.prepareMu.Unlock()
-			s.inviteTx = tx
 			s.setState(sip.DialogStateEstablished)
 			return nil
 		}
@@ -403,7 +438,14 @@ func (s *DialogClientSession) WaitAnswer(ctx context.Context, opts AnswerOptions
 func (s *DialogClientSession) cleanupCanceledInvite(parent context.Context, tx sip.ClientTransaction) {
 	ctx, cancel := context.WithTimeout(parent, 64*s.UA.Client.Timers().T1)
 	defer cancel()
-	defer tx.Terminate()
+	finalReceived := false
+	defer func() {
+		if finalReceived {
+			tx.Release()
+		} else {
+			tx.Terminate()
+		}
+	}()
 	provisional := false
 	s.prepareMu.Lock()
 	if s.InviteResponse != nil {
@@ -448,6 +490,7 @@ func (s *DialogClientSession) cleanupCanceledInvite(parent context.Context, tx s
 				sendCancel()
 				continue
 			}
+			finalReceived = true
 			if r.IsSuccess() {
 				s.cleanupLeg(ctx, r)
 				// Other forked final responses remain eligible until the absolute deadline.
@@ -690,9 +733,6 @@ func (s *DialogClientSession) WriteBye(ctx context.Context, bye *sip.Request, op
 	}
 
 	res, err := s.Do(ctx, bye, options...)
-	if s.inviteTx != nil {
-		s.inviteTx.Terminate()
-	}
 	if err != nil {
 		return err
 	}

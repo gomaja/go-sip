@@ -162,10 +162,11 @@ func (p *StatefulProxy) HandleRequest(ctx context.Context, req *sip.Request, tx 
 	if err != nil {
 		return errors.Join(err, tx.Respond(sip.NewResponseFromRequest(req, 502, "Bad Gateway", nil)))
 	}
-	// A successful INVITE transaction must survive to absorb retransmitted 2xx.
-	retain := false
+	finalReceived := false
 	defer func() {
-		if !retain {
+		if finalReceived {
+			downstream.Release()
+		} else {
 			downstream.Terminate()
 		}
 	}()
@@ -212,8 +213,12 @@ func (p *StatefulProxy) HandleRequest(ctx context.Context, req *sip.Request, tx 
 			for {
 				select {
 				case r, ok := <-cancelTx.Responses():
-					if !ok || !r.IsProvisional() {
+					if !ok || r == nil {
 						cancelTx.Terminate()
+						return
+					}
+					if !r.IsProvisional() {
+						cancelTx.Release()
 						return
 					}
 				case <-cancelTx.Done():
@@ -294,6 +299,7 @@ func (p *StatefulProxy) HandleRequest(ctx context.Context, req *sip.Request, tx 
 				continue
 			}
 		}
+		finalReceived = !res.IsProvisional()
 		response := res.Clone()
 		response.RemoveHeader("Via")
 		response.SetDestination(req.Source())
@@ -302,7 +308,6 @@ func (p *StatefulProxy) HandleRequest(ctx context.Context, req *sip.Request, tx 
 		}
 		if !res.IsProvisional() {
 			if req.IsInvite() && res.IsSuccess() {
-				retain = true
 				downstream.OnRetransmission(func(r *sip.Response) {
 					if r.IsSuccess() {
 						replay := r.Clone()

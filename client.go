@@ -267,20 +267,20 @@ func (c *Client) Do(ctx context.Context, req *sip.Request, opts ...ClientRequest
 		return nil, err
 	}
 
-	defer tx.Terminate()
-
 	for {
 		select {
 		case res := <-tx.Responses():
 			if res.IsProvisional() {
 				continue
 			}
+			tx.Release()
 			return res, nil
 
 		case <-tx.Done():
 			return nil, tx.Err()
 
 		case <-ctx.Done():
+			tx.Terminate()
 			return nil, ctx.Err()
 		}
 	}
@@ -317,10 +317,11 @@ func (c *Client) DoDigestAuth(ctx context.Context, req *sip.Request, res *sip.Re
 			return nil, err
 		}
 		res, err = waitDigestResponse(ctx, tx)
-		tx.Terminate()
 		if err != nil {
+			tx.Terminate()
 			return nil, err
 		}
+		tx.Release()
 		if res.StatusCode != sip.StatusUnauthorized && res.StatusCode != sip.StatusProxyAuthRequired {
 			return res, nil
 		}

@@ -14,10 +14,11 @@ type ClientTx struct {
 	deliveryReserved    bool
 	deliveryAbort       chan struct{}
 	deliveryAborted     bool
+	released            bool
 	doneClosed          bool
 	pendingTerminate    FnTxTerminate
 	cleanupComplete     bool
-	hookChanged         chan struct{}
+	deliveryChanged     chan struct{}
 	ready               bool
 	earlyResponses      []*Response
 	provisionalReceived bool
@@ -36,23 +37,22 @@ type ClientTx struct {
 func NewClientTx(key string, origin *Request, conn Connection, logger *slog.Logger, timers ...TimerConfig) *ClientTx {
 	tx := &ClientTx{}
 	tx.key = key
-	// tx.conn = tpl
 	tx.conn = conn
-	// buffer chan - about ~10 retransmit responses
+	// Reserve one additional delivery for the first final, then one terminal marker.
 	tx.responses = make(chan *Response)
-	tx.delivery = make(chan responseDelivery, 65)
-	tx.deliverySlots = make(chan struct{}, 64)
+	tx.deliverySlots = make(chan struct{}, 64+1)
+	tx.delivery = make(chan responseDelivery, cap(tx.deliverySlots)+1)
 	tx.deliveryAbort = make(chan struct{})
 	tx.timers = DefaultTimers()
 	if len(timers) > 0 {
 		tx.timers = timers[0]
 	}
 	tx.done = make(chan struct{})
-	tx.hookChanged = make(chan struct{}, 1)
+	tx.deliveryChanged = make(chan struct{}, 1)
 	tx.initIO()
 	tx.log = logger
 
-	tx.origin = origin // TODO:Due to subsequent request like ack we need to use clone to avoid races
+	tx.origin = origin
 	if !IsReliable(origin.Transport()) {
 		tx.timer_d_time = tx.timers.TimerK
 		if origin.IsInvite() {
@@ -122,8 +122,8 @@ func (tx *ClientTx) Init() error {
 			break
 		}
 		res := tx.earlyResponses[0]
+		tx.earlyResponses[0] = nil
 		tx.earlyResponses = tx.earlyResponses[1:]
-		tx.mu.Unlock()
 		tx.receiveReady(res)
 	}
 	return nil
@@ -149,12 +149,16 @@ func (tx *ClientTx) OnRetransmission(f FnTxResponse) bool {
 		return false
 	}
 	tx.registerOnResponse(f)
-	select {
-	case tx.hookChanged <- struct{}{}:
-	default:
-	}
+	tx.wakeDelivery()
 	tx.mu.Unlock()
 	return true
+}
+
+func (tx *ClientTx) wakeDelivery() {
+	select {
+	case tx.deliveryChanged <- struct{}{}:
+	default:
+	}
 }
 
 func (tx *ClientTx) registerOnResponse(f FnTxResponse) {
@@ -167,12 +171,20 @@ func (tx *ClientTx) registerOnResponse(f FnTxResponse) {
 	}
 }
 
-// Cancel cancels client transaction by sending CANCEL request
-// func (tx *ClientTx) Cancel() error {
-// 	tx.spinFsm(client_input_cancel)
-// 	return nil
-// }
+// Release ends application delivery without stopping retransmission handling
+// or timers D, K and M (RFC 3261 §§17.1.1.2, 17.1.2.2, RFC 6026 §8.4,
+// Errata 2539). It is safe to call repeatedly, including from a hook.
+func (tx *ClientTx) Release() {
+	tx.mu.Lock()
+	if !tx.released {
+		tx.released = true
+		// Wake delivery even if it is waiting on an unread response.
+		tx.wakeDelivery()
+	}
+	tx.mu.Unlock()
+}
 
+// Terminate aborts both application delivery and the protocol transaction.
 func (tx *ClientTx) Terminate() {
 	tx.mu.Lock()
 	if !tx.deliveryAborted {
@@ -193,20 +205,18 @@ func (tx *ClientTx) Terminate() {
 	_ = tx.finishEffects()
 }
 
-// Receive applies events in the transport's arrival order. The bounded queue
-// exerts backpressure outside the state mutex; one worker delivers all responses.
+// Receive never waits for the application or the writer. Serialize admission
+// with the FSM so even concurrent provisionals cannot take the last slot.
 func (tx *ClientTx) Receive(res *Response) {
-	select {
-	case tx.deliverySlots <- struct{}{}:
-	case <-tx.protocolDone:
-		return
-	case <-tx.deliveryAbort:
+	tx.mu.Lock()
+	if tx.closed || (res.IsProvisional() && len(tx.deliverySlots) >= cap(tx.deliverySlots)-1) {
+		tx.mu.Unlock()
 		return
 	}
-	tx.mu.Lock()
-	if tx.closed {
+	select {
+	case tx.deliverySlots <- struct{}{}:
+	default:
 		tx.mu.Unlock()
-		<-tx.deliverySlots
 		return
 	}
 	if !tx.ready {
@@ -214,23 +224,12 @@ func (tx *ClientTx) Receive(res *Response) {
 		tx.mu.Unlock()
 		return
 	}
-	tx.mu.Unlock()
 	tx.receiveReady(res)
 }
 
+// receiveReady consumes a delivery reservation and releases mu.
 func (tx *ClientTx) receiveReady(res *Response) {
-	if !tx.reserveIO() {
-		<-tx.deliverySlots
-		return
-	}
-	tx.mu.Lock()
-	tx.ioReserved = true
 	tx.awaitWrite = false
-	if tx.closed {
-		<-tx.deliverySlots
-		_ = tx.finishEffects()
-		return
-	}
 	tx.deliveryReserved = true
 	var input fsmInput
 	switch {
@@ -264,14 +263,24 @@ func (tx *ClientTx) ack() {
 	if tx.fsmResp == nil {
 		return
 	}
-	ack := newAckRequestNon2xx(tx.origin, tx.fsmResp, nil)
-	ack.raddr = tx.origin.raddr
-	tx.fsmAck = ack
-	tx.deferWrite(ack, func(err error) { tx.spinFsmWithError(client_input_transport_err, err) })
+	// RFC 3261 §17.1.1.2: resend the original ACK. The application may
+	// already have reused the INVITE for an authentication retry.
+	if tx.fsmAck == nil {
+		tx.fsmAck = newAckRequestNon2xx(tx.origin, tx.fsmResp, nil)
+		// The first ACK has dedicated capacity even if prior writes stalled.
+		tx.controlWrite = true
+	} else if !tx.ioReserved {
+		if !tx.tryReserveIO() {
+			return
+		}
+		tx.ioReserved = true
+	}
+	tx.deferWrite(tx.fsmAck.Clone(), func(err error) { tx.spinFsmWithError(client_input_transport_err, err) })
 }
 
 func (tx *ClientTx) resend() {
-	tx.deferWrite(tx.origin, func(err error) { tx.spinFsmWithError(client_input_transport_err, err) })
+	// A queued retry can outlive delivery of the final response.
+	tx.deferWrite(tx.origin.Clone(), func(err error) { tx.spinFsmWithError(client_input_transport_err, err) })
 }
 
 // delete is called only by the state owner. Protocol termination publishes
@@ -353,6 +362,7 @@ func (tx *ClientTx) deliverResponses() {
 			for !delivered {
 				tx.mu.Lock()
 				hook := tx.onRetransmission
+				released := tx.released
 				skip := tx.closed && tx.fsmErr != nil && !errors.Is(tx.fsmErr, ErrTransactionTerminated) && item.response.IsProvisional()
 				tx.mu.Unlock()
 				if skip {
@@ -362,10 +372,13 @@ func (tx *ClientTx) deliverResponses() {
 					hook(item.response)
 					break
 				}
+				if released {
+					break
+				}
 				select {
 				case tx.responses <- item.response:
 					delivered = true
-				case <-tx.hookChanged:
+				case <-tx.deliveryChanged:
 				case <-tx.deliveryAbort:
 					return
 				}
