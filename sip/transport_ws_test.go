@@ -3,6 +3,7 @@ package sip
 import (
 	"bytes"
 	"errors"
+	"io"
 	"net"
 	"testing"
 
@@ -85,8 +86,7 @@ func TestWSConnectionReadControlFrames(t *testing.T) {
 					require.NoError(t, err)
 					require.Equal(t, message, buf[:n])
 				}
-				pong, err := ws.ReadFrame(&output)
-				require.NoError(t, err)
+				pong := readTestWSFrame(t, &output)
 				require.Equal(t, ws.OpPong, pong.Header.OpCode)
 				require.True(t, pong.Header.Fin)
 				require.Equal(t, mode.clientSide, pong.Header.Masked)
@@ -96,4 +96,16 @@ func TestWSConnectionReadControlFrames(t *testing.T) {
 			})
 		}
 	}
+}
+
+func readTestWSFrame(t *testing.T, r io.Reader) ws.Frame {
+	t.Helper()
+	h, err := ws.ReadHeader(r)
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, h.Length, int64(0))
+	require.LessOrEqual(t, h.Length, int64(TransportBufferReadSize))
+	payload := make([]byte, h.Length)
+	_, err = io.ReadFull(r, payload)
+	require.NoError(t, err)
+	return ws.Frame{Header: h, Payload: payload}
 }

@@ -43,4 +43,3 @@ pjsua \
   --id="sip:${SIP_USERNAME}@${SIP_SERVER_HOST}:${SIP_SERVER_PORT};transport=${SIP_TRANSPORT}" \
   --username="${SIP_USERNAME}" \
   --password="${SIP_PASSWORD}"
-

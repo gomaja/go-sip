@@ -88,7 +88,8 @@ func TestTransactionLayerResponseHookInstalledBeforeInitAndStateless400(t *testi
 	messages := conn.snapshot()
 	require.Equal(t, 100, messages[0].(*Response).StatusCode)
 	require.Equal(t, "applied", messages[0].(*Response).GetHeader("X-Hook").Value())
-	malformed := NewRequest(OPTIONS, Uri{Host: "example.com"})
+	malformed := testCreateNonInvite(t, "OPTIONS", "UDP", "malformed")
+	require.True(t, malformed.RemoveHeader("CSeq"))
 	malformed.receivedConnection = conn
 	require.Error(t, layer.handleRequest(malformed))
 	messages = conn.snapshot()

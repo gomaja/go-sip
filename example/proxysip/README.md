@@ -6,15 +6,15 @@ Is simple stateful proxy for handling SIP calls.
 ```
 proxysip:
   -debug
-    	
+
   -dst string
-    	Destination pbx, sip server (default "127.0.0.2:5060")
+        Destination pbx, sip server (default "127.0.0.2:5060")
   -ip string
-    	My exernal ip (default "127.0.0.1:5060")
+        My exernal ip (default "127.0.0.1:5060")
   -pprof
-    	Full profile
+        Full profile
   -t string
-    	Transport, default will be determined by request (default "udp")
+        Transport, default will be determined by request (default "udp")
 ```
 
 
@@ -35,7 +35,7 @@ In stress testing we are looking:
 ## Setup
 
 `docker-compose` is used for quickly running proxy and sipp. You can check more in docker-compose.yml about configuration.
-`sipp` is used with `uac` and `uas` scenario. All traffic is proxied from uac to uas. 
+`sipp` is used with `uac` and `uas` scenario. All traffic is proxied from uac to uas.
 
 Running with docker-compose:
 
@@ -48,13 +48,13 @@ docker-compose run uac
 
 ## Results
 We pushed that rate of calls until proxy starts constantly faling calls.
-For some i7 2.60 GHZ (limited to 4 core) it can handle 
+For some i7 2.60 GHZ (limited to 4 core) it can handle
 - *more than 2000 calls/s rate*
 - *peak more than 12000 calls*
 
 ## Tradeoffs
 Library will cache a lot to remove GO GC pressure, and therefore you should expect
-`HIGH` memory usage. 
+`HIGH` memory usage.
 Performance can be improved with increasing GOGC (ex GOGC=200) to remove GC pressure,
 but higher memory usage shoud be expected.
 

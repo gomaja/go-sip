@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -99,8 +100,8 @@ func NewTransactionLayer(tpl *TransportLayer, options ...TransactionLayerOption)
 		o(txl)
 	}
 
-	//Send all transport messages to our transaction layer
-	tpl.OnMessage(txl.handleMessage)
+	// Internal dispatch must not mask transaction invariant failures.
+	tpl.handlers = append(tpl.handlers, txl.handleMessage)
 
 	notify := func(conn Connection) { txl.OnConnectionClose(conn) }
 	if tpl.tcp != nil {
@@ -159,17 +160,61 @@ func (txl *TransactionLayer) terminateServerTransactions(conn Connection) {
 
 // handleMessage is entry for handling requests and responses from transport
 func (txl *TransactionLayer) handleMessage(msg Message) {
-	// Having concurency here we increased throghput but also solving deadlock
-	// Current client transactions are blocking on passUp and this may block when calling tx.Receive
-	// forking here can remove this
-
 	switch msg := msg.(type) {
 	case *Request:
+		if !msg.hasTransactionHeaders() {
+			if !msg.IsAck() {
+				txl.rejectMalformedRequest(msg, fmt.Errorf("invalid mandatory SIP headers"))
+			}
+			return
+		}
 		txl.handleRequestBackground(msg)
 	case *Response:
+		if !msg.hasTransactionHeaders() {
+			return
+		}
 		txl.handleResponseBackground(msg)
 	default:
 		txl.log.Error("unsupported message, skip it")
+	}
+}
+
+// RFC 3261 §§7.3.1, 7.3.3, 8.1.1 and 8.2.6.2. The accessors return
+// only the first occurrence, so count the wire rows including compact aliases.
+func (hs *headers) hasTransactionHeaders() bool {
+	var from, to, callID, cseq int
+	for _, h := range hs.headerOrder {
+		switch CanonicalHeaderName(h.Name()) {
+		case "from":
+			from++
+		case "to":
+			to++
+		case "call-id":
+			// RFC 3261 §25.1: neither word in callid = word [ "@" word ] permits a comma.
+			if strings.ContainsRune(h.Value(), ',') {
+				return false
+			}
+			callID++
+		case "cseq":
+			cseq++
+		}
+	}
+	return from == 1 && to == 1 && callID == 1 && cseq == 1 &&
+		hs.From() != nil && hs.To() != nil && hs.CallID() != nil && hs.CSeq() != nil &&
+		hs.hasReplyVia()
+}
+
+// RFC 3261 §18.2.2 routes responses using the top Via. A missing port
+// selects the transport default. A lower Via cannot replace a bad first hop.
+func (hs *headers) hasReplyVia() bool {
+	via := hs.Via()
+	return via != nil && strings.EqualFold(via.ProtocolName, "SIP") && via.ProtocolVersion == "2.0" &&
+		via.Host != "" && via.Transport != "" && via.Port >= 0 && via.Port <= 65535
+}
+
+func (txl *TransactionLayer) dispatchRequest(req *Request, tx *ServerTx) {
+	if err := callHandler(txl.log, "request", func() { txl.reqHandler(req, tx) }); err != nil && tx != nil {
+		tx.TerminateGracefully()
 	}
 }
 
@@ -191,48 +236,29 @@ func (txl *TransactionLayer) handleRequest(req *Request) error {
 	if req.IsAck() {
 		if tx, ok := txl.getServerTx(key); ok {
 			if !tx.receiveAck(req) {
-				go txl.reqHandler(req, nil)
+				go txl.dispatchRequest(req, nil)
 			}
 		} else if txl.matchesAcceptedAck(req) {
-			go txl.reqHandler(req, nil)
+			go txl.dispatchRequest(req, nil)
 		}
 		return nil
 	}
 	return txl.serverTxRequest(req, key)
 }
 
-// rejectMalformedRequest sends a stateless 400 Bad Request response when a
-// request is too malformed to create a transaction (e.g. missing CSeq or Via).
-//
-// Per RFC 3261 Section 8.2:
-//
-//	If a UAS does not understand a header field in a request (that is,
-//	the header field is not defined in this specification or in any
-//	installed extensions), the server MUST ignore that header field and
-//	continue processing the message.
-//
-// And Section 16.3 (Request Validation):
-//
-//	If the request contains a malformed header field that the proxy
-//	requires, the proxy SHOULD return a 400 (Bad Request) response.
-//
-// Without this, the sender retransmits indefinitely because it never
-// receives any response.
+// RFC 3261 §§8.2.7, 16.3, 21.4.1. As with framing errors (§18.3),
+// reject malformed requests statelessly and discard malformed responses.
 func (txl *TransactionLayer) rejectMalformedRequest(req *Request, reason error) {
+	if !req.hasReplyVia() {
+		return
+	}
 	// Build a minimal 400 response from whatever headers the request has.
 	// NewResponseFromRequest safely skips nil CSeq, From, To, Call-ID.
 	res := NewResponseFromRequest(req, StatusBadRequest, "Bad Request", nil)
 
-	var err error
-	txl.responseHookMu.RLock()
-	factory := txl.responseHookFactory
-	txl.responseHookMu.RUnlock()
-	if factory != nil {
-		var hook func(*Response) error
-		hook, err = factory(req, nil)
-		if err == nil && hook != nil {
-			err = hook(res)
-		}
+	hook, err := txl.newResponseHook(req, nil)
+	if err == nil && hook != nil {
+		err = callResponseHook(txl.log, hook, res)
 	}
 	if err != nil {
 		txl.log.Error("Stateless response middleware failed", "error", err)
@@ -253,16 +279,9 @@ func (txl *TransactionLayer) rejectMalformedRequest(req *Request, reason error) 
 }
 
 func (txl *TransactionLayer) serverTxRequest(req *Request, key ServerTxKey) error {
-	txl.serverTransactions.lock()
-	tx, exists := txl.serverTransactions.items[key]
-	if exists {
-		txl.serverTransactions.unlock()
-		if err := tx.Receive(req); err != nil {
-			return fmt.Errorf("failed to receive req: %w", err)
-		}
-		return nil
+	if tx, exists := txl.getServerTx(key); exists {
+		return tx.Receive(req)
 	}
-	txl.serverTransactions.unlock()
 
 	// Connections are singleflight operations
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -275,38 +294,32 @@ func (txl *TransactionLayer) serverTxRequest(req *Request, key ServerTxKey) erro
 		return fmt.Errorf("transport returned nil connection")
 	}
 
-	txl.serverTransactions.lock()
-	tx, exists = txl.serverTransactions.items[key]
-	if exists {
-		txl.serverTransactions.unlock()
-		if _, closeErr := conn.TryClose(); closeErr != nil {
-			txl.log.Debug("Failed to release connection", "error", closeErr)
-		}
-
-		if err := tx.Receive(req); err != nil {
-			return fmt.Errorf("failed to receive req: %w", err)
-		}
-		return nil
-	}
-
 	if txl.stopping.Load() {
-		txl.serverTransactions.unlock()
 		_, _ = conn.TryClose()
 		return ErrTransactionTerminated
 	}
-	tx = NewServerTx(key.String(), req, conn, txl.log, txl.timers)
+
+	// Application middleware may re-enter the layer. Prepare it without
+	// owning the store, then check for a concurrent winner before publishing.
+	tx := NewServerTx(key.String(), req, conn, txl.log, txl.timers)
 	tx.allowNonInviteProvisional = txl.allowNonInviteProvisional
-	txl.responseHookMu.RLock()
-	factory := txl.responseHookFactory
-	txl.responseHookMu.RUnlock()
-	if factory != nil {
-		hook, hookErr := factory(req, tx)
-		if hookErr != nil {
-			txl.serverTransactions.unlock()
-			tx.Terminate()
-			return hookErr
-		}
-		tx.SetResponseHook(hook)
+	hook, err := txl.newResponseHook(req, tx)
+	if err != nil {
+		tx.Terminate()
+		return err
+	}
+	tx.SetResponseHook(hook)
+
+	txl.serverTransactions.lock()
+	if existing, exists := txl.serverTransactions.items[key]; exists {
+		txl.serverTransactions.unlock()
+		tx.Terminate()
+		return existing.Receive(req)
+	}
+	if txl.stopping.Load() {
+		txl.serverTransactions.unlock()
+		tx.Terminate()
+		return ErrTransactionTerminated
 	}
 	tx.onClosed = func() { txl.serverTransactions.drop(key) }
 	if err := tx.Init(); err != nil {
@@ -341,17 +354,21 @@ func (txl *TransactionLayer) serverTxRequest(req *Request, key ServerTxKey) erro
 			status, reason = 200, "OK"
 		}
 		response := NewResponseFromRequest(req, status, reason, nil)
-		if tag != "" {
-			response.To().Params.Add("tag", tag)
+		if to := response.To(); to != nil && tag != "" {
+			to.Params.Add("tag", tag)
 		}
 		err := tx.Respond(response)
+		if err != nil {
+			// No request handler owns this CANCEL to clean up a failed response.
+			tx.TerminateGracefully()
+		}
 		if cancelTarget != nil {
 			_ = cancelTarget()
 		}
 		return err
 	}
 	// Request handlers execute outside transaction and store ownership.
-	go txl.reqHandler(req, tx)
+	go txl.dispatchRequest(req, tx)
 	return nil
 }
 
@@ -372,7 +389,7 @@ func (txl *TransactionLayer) handleResponse(res *Response) error {
 		// RFC 3261 - 17.1.1.2.
 		// Not matched responses should be passed directly to the UA
 		if !txl.suppressUnhandledResponses {
-			txl.unRespHandler(res)
+			return callHandler(txl.log, "unhandled response", func() { txl.unRespHandler(res) })
 		}
 		return nil
 	}
@@ -546,4 +563,19 @@ func (txl *TransactionLayer) SetServerResponseHook(factory func(*Request, *Serve
 	txl.responseHookMu.Lock()
 	txl.responseHookFactory = factory
 	txl.responseHookMu.Unlock()
+}
+
+func (txl *TransactionLayer) newResponseHook(req *Request, tx *ServerTx) (func(*Response) error, error) {
+	txl.responseHookMu.RLock()
+	factory := txl.responseHookFactory
+	txl.responseHookMu.RUnlock()
+	if factory == nil {
+		return nil, nil
+	}
+	var hook func(*Response) error
+	var err error
+	if failure := callHandler(txl.log, "response hook factory", func() { hook, err = factory(req, tx) }); failure != nil {
+		return nil, failure
+	}
+	return hook, err
 }

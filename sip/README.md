@@ -1,6 +1,6 @@
 # SIP stack in GO
 
-This SIP stack for RFC: 
+This SIP stack for RFC:
 
 https://datatracker.ietf.org/doc/html/rfc3261
 
@@ -16,5 +16,5 @@ Stack:
 Parser by default parses set of headers that are mostly present in messages. From,To,Via,Cseq,Content-Type,Content-Length...
 This headers are accessible via fast reference `msg.Via()`, `msg.From()`...
 
-This can be configured using `WithHeadersParsers` and reducing this to increase performance. 
+This can be configured using `WithHeadersParsers` and reducing this to increase performance.
 SIP stack in case needed will use fast reference and lazy parsing.

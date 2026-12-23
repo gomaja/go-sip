@@ -263,22 +263,12 @@ func (l *TransportLayer) withTransports(conf TransportsConfig) {
 	}
 }
 
-// OnMessage is main function which will be called on any new message by transport layer
-// Consider there is no concurency and you need to make sure that you do not block too long
-// This is intentional as higher concurency can slow things
+// OnMessage registers a synchronous reader callback. Keep it short so the
+// reader can continue processing messages on the connection.
 func (l *TransportLayer) OnMessage(h MessageHandler) {
-	// if l.handler != nil {
-	// 	// Make sure appending
-	// 	next := l.handler
-	// 	l.handler = func(m Message) {
-	// 		h(m)
-	// 		next(m)
-	// 	}
-	// 	return
-	// }
-
-	// l.handler = h
-	l.handlers = append(l.handlers, h)
+	l.handlers = append(l.handlers, func(msg Message) {
+		_ = callHandler(l.log, "transport message", func() { h(msg) })
+	})
 }
 
 // handleMessage is transport layer for handling messages

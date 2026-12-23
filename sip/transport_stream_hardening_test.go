@@ -94,8 +94,7 @@ func TestWSBinaryOpcode(t *testing.T) {
 	c := &WSConnection{Conn: raw}
 	_, err := c.Write([]byte{0xff, 0x00})
 	require.NoError(t, err)
-	f, err := ws.ReadFrame(&raw.output)
-	require.NoError(t, err)
+	f := readTestWSFrame(t, &raw.output)
 	require.Equal(t, ws.OpBinary, f.Header.OpCode)
 }
 
@@ -253,8 +252,7 @@ func TestWSOutboundPingPongDeadline(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { _, err := c.Read(make([]byte, 64)); done <- err; _ = c.Close() }()
 	require.NoError(t, remote.SetReadDeadline(time.Now().Add(time.Second)))
-	ping, err := ws.ReadFrame(remote)
-	require.NoError(t, err)
+	ping := readTestWSFrame(t, remote)
 	require.Equal(t, ws.OpPing, ping.Header.OpCode)
 	require.NotEmpty(t, ping.Payload)
 	select {

@@ -173,10 +173,12 @@ func (tx *baseTx) OnTerminate(f FnTxTerminate) bool {
 	if tx.closed {
 		return false
 	}
-	if prev := tx.onTerminate; prev != nil {
-		tx.onTerminate = func(key string, err error) { prev(key, err); f(key, err) }
-	} else {
-		tx.onTerminate = f
+	prev := tx.onTerminate
+	tx.onTerminate = func(key string, err error) {
+		if prev != nil {
+			prev(key, err)
+		}
+		_ = callHandler(tx.log, "termination", func() { f(key, err) })
 	}
 	return true
 }

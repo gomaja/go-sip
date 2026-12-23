@@ -376,6 +376,10 @@ func TestM5AReInviteGlareAndStrictACK(t *testing.T) {
 	hook := accepted.hook
 	accepted.mu.Unlock()
 	require.NotNil(t, hook)
+	malformed := acceptedResponse.Clone()
+	require.True(t, malformed.RemoveHeader("To"))
+	require.NotPanics(t, func() { hook(malformed) })
+	require.Empty(t, sent, "malformed 200 must not trigger an ACK")
 	hook(acceptedResponse)
 	replay := <-sent
 	require.Equal(t, ack.String(), replay.String())
