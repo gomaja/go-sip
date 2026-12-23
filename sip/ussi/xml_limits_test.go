@@ -1,6 +1,7 @@
 package ussi
 
 import (
+	"encoding/xml"
 	"fmt"
 	"strings"
 	"testing"
@@ -81,4 +82,37 @@ func TestExtensionActiveNamespaceScopeAccounting(t *testing.T) {
 	d2, err := Decode([]byte(siblings))
 	require.NoError(t, err)
 	require.Len(t, d2.AnyExt, maxNamespaces+1)
+}
+
+func TestEncodePreservesInheritedUssiExtPrefix(t *testing.T) {
+	d, err := Decode([]byte(`<ussd-data xmlns:ussi_ext="urn:old"><ussd-string/><ussi_ext:a/><ussi_ext:b/></ussd-data>`))
+	require.NoError(t, err)
+	d.AnyExt[0].Attr = append(d.AnyExt[0].Attr, xml.Attr{Name: xml.Name{Space: "urn:new", Local: "k"}, Value: "v"})
+	encoded, err := Encode(d)
+	require.NoError(t, err)
+	round, err := Decode(encoded)
+	require.NoError(t, err)
+	require.Equal(t, "urn:old", round.AnyExt[0].XMLName.Space)
+	require.Equal(t, "urn:old", round.AnyExt[1].XMLName.Space)
+	require.Equal(t, "urn:new", round.AnyExt[0].Attr[0].Name.Space)
+}
+
+func TestEncodeHoistsCommonBindingsWithLocalExtensionBinding(t *testing.T) {
+	var b strings.Builder
+	b.WriteString("<ussd-data")
+	for i := range maxNamespaces - 1 {
+		fmt.Fprintf(&b, ` xmlns:x%d="urn:%d"`, i, i)
+	}
+	b.WriteString("><ussd-string/>")
+	b.WriteString(strings.Repeat("<x0:a/>", maxExtensionElements-1))
+	b.WriteString(`<y:b xmlns:y="urn:local"/></ussd-data>`)
+	d, err := Decode([]byte(b.String()))
+	require.NoError(t, err)
+	encoded, err := Encode(d)
+	require.NoError(t, err)
+	require.LessOrEqual(t, len(encoded), DefaultMaxXMLBytes)
+	round, err := Decode(encoded)
+	require.NoError(t, err)
+	require.Len(t, round.AnyExt, maxExtensionElements)
+	require.Equal(t, "urn:local", round.AnyExt[len(round.AnyExt)-1].XMLName.Space)
 }

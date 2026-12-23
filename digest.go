@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"slices"
 	"strings"
 	"sync"
@@ -362,6 +363,9 @@ func (v *DigestVerifier) verifyNonce(nonce, algorithm string) (time.Time, error)
 // on ErrAuthStaleNonce, including when replay state cannot be reserved.
 func (v *DigestVerifier) Challenge(stale bool) ([]sip.Header, error) {
 	expires := v.config.Now().Add(v.config.NonceTTL)
+	if !expires.After(time.Unix(0, 0)) || expires.After(time.Unix(0, math.MaxInt64)) {
+		return nil, ErrAuthMalformedChallenge
+	}
 	headers := make([]sip.Header, 0, len(v.config.Algorithms))
 	name := "WWW-Authenticate"
 	if v.config.Proxy {

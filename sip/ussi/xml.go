@@ -76,6 +76,13 @@ func Encode(d USSDData) ([]byte, error) {
 		return nil, errors.New("USSI extension element limit exceeded")
 	}
 	shared := sharedNamespaces(d.AnyExt)
+	var sharedMap map[string]string
+	if len(shared) > 0 {
+		sharedMap = make(map[string]string, len(shared))
+		for _, a := range shared {
+			sharedMap[a.Name.Local] = a.Value
+		}
+	}
 	for _, x := range d.AnyExt {
 		if !validXMLString(x.XMLName.Local) || !validXMLString(x.XMLName.Space) || !validXMLString(x.InnerXML) {
 			return nil, errors.New("USSI extension must be UTF-8")
@@ -120,8 +127,17 @@ func Encode(d USSDData) ([]byte, error) {
 			return nil, errors.New("USSI extension requires a namespace and name")
 		}
 		attrs := x.Attr
-		if len(shared) == 0 {
-			attrs = append(append([]xml.Attr{}, x.Namespaces...), attrs...)
+		if len(x.Namespaces) > 0 {
+			var localNS []xml.Attr
+			for _, a := range x.Namespaces {
+				if a.Name.Space == "xmlns" && sharedMap[a.Name.Local] == a.Value {
+					continue
+				}
+				localNS = append(localNS, a)
+			}
+			if len(localNS) > 0 {
+				attrs = append(localNS, attrs...)
+			}
 		}
 		start := canonicalStartWithBindings(xml.StartElement{Name: x.XMLName, Attr: attrs}, shared)
 		if err := e.EncodeToken(start); err != nil {
@@ -408,27 +424,70 @@ func isNamespace(a xml.Attr) bool {
 	return a.Name.Space == "xmlns" || a.Name.Space == "" && (a.Name.Local == "xmlns" || strings.HasPrefix(a.Name.Local, "xmlns:"))
 }
 
-// Emit a common set of inherited bindings once on the root. Never lift a
-// default namespace, which would change the expanded name of ussd-data.
+// Emit common prefixed bindings once on the root so extensions with local
+// bindings do not force shared declarations to be repeated on every element.
+// Never lift a default namespace, which would change the expanded name of ussd-data.
 func sharedNamespaces(ext []ExtensionElement) []xml.Attr {
 	if len(ext) < 2 {
 		return nil
 	}
-	ns := ext[0].Namespaces
-	if len(ns) == 0 {
+	first := ext[0].Namespaces
+	if len(first) == 0 {
 		return nil
 	}
-	for _, a := range ns {
-		if a.Name.Space != "xmlns" {
-			return nil
+	if len(first) > 0 {
+		allIdentical := true
+		for _, a := range first {
+			if a.Name.Space != "xmlns" {
+				allIdentical = false
+				break
+			}
 		}
+		if allIdentical {
+			for _, x := range ext[1:] {
+				if len(x.Namespaces) != len(first) || &x.Namespaces[0] != &first[0] {
+					allIdentical = false
+					break
+				}
+			}
+			if allIdentical {
+				return first
+			}
+		}
+	}
+	candidates := make([]xml.Attr, 0, len(first))
+	seen := make(map[string]bool, len(first))
+	for _, a := range first {
+		if a.Name.Space == "xmlns" && !seen[a.Name.Local] {
+			seen[a.Name.Local] = true
+			candidates = append(candidates, a)
+		}
+	}
+	if len(candidates) == 0 {
+		return nil
 	}
 	for _, x := range ext[1:] {
-		if len(x.Namespaces) != len(ns) || &x.Namespaces[0] != &ns[0] {
+		if len(x.Namespaces) == 0 {
+			return nil
+		}
+		present := make(map[string]string, len(x.Namespaces))
+		for _, a := range x.Namespaces {
+			if a.Name.Space == "xmlns" {
+				present[a.Name.Local] = a.Value
+			}
+		}
+		kept := candidates[:0]
+		for _, a := range candidates {
+			if uri, ok := present[a.Name.Local]; ok && uri == a.Value {
+				kept = append(kept, a)
+			}
+		}
+		candidates = kept
+		if len(candidates) == 0 {
 			return nil
 		}
 	}
-	return ns
+	return candidates
 }
 
 // Literal namespace declarations retain bindings used inside opaque QName values.
@@ -437,13 +496,20 @@ func canonicalStart(t xml.StartElement) xml.StartElement {
 }
 func canonicalStartWithBindings(t xml.StartElement, inherited []xml.Attr) xml.StartElement {
 	attrs := make([]xml.Attr, 0, len(t.Attr)+1)
-	used := make(map[string]bool)
+	localUsed := make(map[string]bool, len(t.Attr))
+	used := make(map[string]bool, len(t.Attr)+len(inherited))
 	for _, a := range t.Attr {
 		if a.Name.Space == "xmlns" {
 			a.Name = xml.Name{Local: "xmlns:" + a.Name.Local}
 		}
+		localUsed[a.Name.Local] = true
 		used[a.Name.Local] = true
 		attrs = append(attrs, a)
+	}
+	for _, a := range inherited {
+		if a.Name.Space == "xmlns" {
+			used["xmlns:"+a.Name.Local] = true
+		}
 	}
 	prefixFor := func(uri string) string {
 		if uri == "http://www.w3.org/XML/1998/namespace" {
@@ -455,7 +521,7 @@ func canonicalStartWithBindings(t xml.StartElement, inherited []xml.Attr) xml.St
 			}
 		}
 		for _, a := range inherited {
-			if a.Value == uri {
+			if a.Name.Space == "xmlns" && a.Value == uri && !localUsed["xmlns:"+a.Name.Local] {
 				return a.Name.Local
 			}
 		}
@@ -463,6 +529,7 @@ func canonicalStartWithBindings(t xml.StartElement, inherited []xml.Attr) xml.St
 		for used["xmlns:"+prefix] {
 			prefix += "_"
 		}
+		localUsed["xmlns:"+prefix] = true
 		used["xmlns:"+prefix] = true
 		attrs = append(attrs, xml.Attr{Name: xml.Name{Local: "xmlns:" + prefix}, Value: uri})
 		return prefix

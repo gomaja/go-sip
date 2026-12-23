@@ -430,3 +430,17 @@ func TestDigestAuthenticatedReplayCapacity(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestDigestChallengeRejectsOverflowingExpiry(t *testing.T) {
+	v, err := NewDigestVerifier(DigestVerifierConfig{
+		Realm:    "realm",
+		NonceTTL: time.Hour,
+		Now:      func() time.Time { return time.Date(2263, 1, 1, 0, 0, 0, 0, time.UTC) },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.Challenge(false); !errors.Is(err, ErrAuthMalformedChallenge) {
+		t.Fatalf("overflowing expiry: got %v, want ErrAuthMalformedChallenge", err)
+	}
+}

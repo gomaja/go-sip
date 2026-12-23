@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/url"
+	"os"
 	"syscall"
 	"testing"
 	"testing/synctest"
@@ -202,4 +203,33 @@ func TestRetryDelayAndClose(t *testing.T) {
 		require.False(t, <-done)
 		require.Zero(t, time.Since(start))
 	})
+}
+
+func TestTransportTerminalErrorsDoNotRetry(t *testing.T) {
+	raw, err := net.Listen("tcp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer closeTestTransport(t, raw)
+	termErr := errors.New("permanent listener failure")
+	l := &retryListener{raw, []error{termErr}}
+	tcp := &TransportTCP{}
+	tcp.init(NewParser())
+	defer closeTestTransport(t, tcp)
+	err = tcp.Serve(l, func(Message) {})
+	require.ErrorIs(t, err, termErr)
+
+	pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer closeTestTransport(t, pc)
+	udpServer := &retryPacketConn{pc, []error{os.ErrDeadlineExceeded}}
+	udp := &TransportUDP{}
+	udp.init(NewParser())
+	defer closeTestTransport(t, udp)
+	done := make(chan error, 1)
+	go func() { done <- udp.Serve(udpServer, func(Message) {}) }()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(time.Second):
+		t.Fatal("UDP loop retried terminal deadline error")
+	}
 }

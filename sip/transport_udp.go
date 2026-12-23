@@ -150,6 +150,10 @@ func (t *TransportUDP) readListenerConnection(conn *UDPConnection, laddr string,
 			if isRecvMsgSizeErr(err) {
 				continue
 			}
+			if !isTransientTransportError(err) {
+				t.log.Error("Read connection error", "laddr", laddr, "error", err)
+				return
+			}
 			t.log.Warn("UDP read failed, retrying", "laddr", laddr, "error", err)
 			if !delay.wait(t.pool.done) {
 				return
