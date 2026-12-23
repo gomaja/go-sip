@@ -22,8 +22,8 @@ github.com/golang/protobuf v1.5.3 h1:KhyjKVUg7Usr/dYsdSqoFveMYd5ko72D+zANwlG1mmg
 github.com/golang/protobuf v1.5.3/go.mod h1:XVQd3VNwM+JqD3oG2Ue2ip4fOMUkwXdXDdiuN0vRsmY=
 github.com/gomaja/go-ctxsync v0.0.0-20261015170731-23c9cb67b19b h1:uZUS8FpD0aJfzLwz4sVXuZy7QeBkNr2S0w6yMfNJGa0=
 github.com/gomaja/go-ctxsync v0.0.0-20261015170731-23c9cb67b19b/go.mod h1:DHmXkdnCX0SXFMVg+lQy+VX3T+8wOl9pyHL59VMzcPw=
-github.com/gomaja/go-sctp v0.0.0-20261112061005-2d7d4d9cb936 h1:LA0fBCRdV84z2Dw2gMFwdF74AF4WiplrCW/APXP0H80=
-github.com/gomaja/go-sctp v0.0.0-20261112061005-2d7d4d9cb936/go.mod h1:jPq4cFMuSmF6x0UB4yExAJqEDOkfxLYwWzyFSRLQfR8=
+github.com/gomaja/go-sctp v0.0.0-20261223001921-d2fae01e1388 h1:JYjmsOqK6C5eICEQbmnc3OTxSkFRmDYAxo4QXsdnW/I=
+github.com/gomaja/go-sctp v0.0.0-20261223001921-d2fae01e1388/go.mod h1:jPq4cFMuSmF6x0UB4yExAJqEDOkfxLYwWzyFSRLQfR8=
 github.com/google/go-cmp v0.5.5/go.mod h1:v8dTdLbMG2kIc/vJvl+f65V22dbkXbowE6jgT/gNBxE=
 github.com/google/go-cmp v0.6.0 h1:ofyhxvXcZhMsU5ulbFiLKl/XBFqE1GSq7atu8tAmTRI=
 github.com/google/go-cmp v0.6.0/go.mod h1:17dUlkBOakJ0+DkrSSNjCkIjxS6bF9zb3elmeNGIjoY=

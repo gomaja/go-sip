@@ -23,7 +23,7 @@ require (
 	github.com/gobwas/ws v1.3.2 // indirect
 	github.com/golang/protobuf v1.5.3 // indirect
 	github.com/gomaja/go-ctxsync v0.0.0-20261015170731-23c9cb67b19b // indirect
-	github.com/gomaja/go-sctp v0.0.0-20261112061005-2d7d4d9cb936 // indirect
+	github.com/gomaja/go-sctp v0.0.0-20261223001921-d2fae01e1388 // indirect
 	github.com/google/uuid v1.6.0 // indirect
 	github.com/gorilla/websocket v1.5.0 // indirect
 	github.com/icholy/digest v1.2.1 // indirect
