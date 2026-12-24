@@ -96,7 +96,12 @@ func unquoteString(s string) (string, error) {
 	if len(s) < 2 || s[0] != '"' || s[len(s)-1] != '"' {
 		return "", fmt.Errorf("invalid quoted string")
 	}
+	inner := s[1 : len(s)-1]
+	if !strings.ContainsAny(inner, "\\\"\r\n\x00") {
+		return inner, nil
+	}
 	var b strings.Builder
+	b.Grow(len(inner))
 	for i := 1; i < len(s)-1; i++ {
 		c := s[i]
 		if c == '\r' || c == '\n' || c == 0 || c == '"' {

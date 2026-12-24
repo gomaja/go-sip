@@ -87,7 +87,7 @@ func (t *TransportSCTP) CreateConnection(ctx context.Context, laddr Addr, raddr 
 	// Include every configured peer path in the key. Two associations that
 	// share a primary address but have different path sets are distinct.
 	keyAddr := Addr{Hostname: remote.String()}
-	return t.pool.addSingleflightContext(ctx, keyAddr, laddr, t.connectionReuse, false, func() (Connection, error) {
+	return t.pool.addSingleflightContext(ctx, keyAddr, laddr, t.connectionReuse, false, func(ctx context.Context) (Connection, error) {
 		if !t.acquire() {
 			return nil, errors.New("SCTP connection limit reached")
 		}

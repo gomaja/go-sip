@@ -4,6 +4,7 @@ import (
 	"net"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/gomaja/go-sip/fakes"
 )
@@ -142,5 +143,42 @@ func BenchmarkConnectionPool(b *testing.B) {
 			b.Fatal("mismatched function")
 		}
 		i++
+	}
+}
+
+func TestConnectionPoolSeparatesBindAndPeer(t *testing.T) {
+	// Without a boundary, :50 + 61.2.3.4 and :506 + 1.2.3.4
+	// form the same key. Hold the first dial until the second completes.
+	p := newConnectionPool()
+	defer func() { _ = p.Clear() }()
+	entered, release := make(chan struct{}), make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		_, err := p.addSingleflight(Addr{IP: net.IPv4(61, 2, 3, 4), Port: 5060}, Addr{Port: 50}, true, false, func() (Connection, error) {
+			close(entered)
+			<-release
+			return poolTestConnection(), nil
+		})
+		done <- err
+	}()
+	<-entered
+	second := make(chan error, 1)
+	go func() {
+		_, err := p.addSingleflight(Addr{IP: net.IPv4(1, 2, 3, 4), Port: 5060}, Addr{Port: 506}, true, false, func() (Connection, error) {
+			return poolTestConnection(), nil
+		})
+		second <- err
+	}()
+	select {
+	case err := <-second:
+		if err != nil {
+			t.Error(err)
+		}
+	case <-time.After(time.Second):
+		t.Error("unrelated address pairs shared a pending dial")
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Error(err)
 	}
 }

@@ -102,7 +102,8 @@ func parseIMSAddresses(s string, requireBrackets bool, identities bool) ([]NameA
 		if part == "" {
 			return nil, fmt.Errorf("empty name-addr")
 		}
-		if requireBrackets && !strings.Contains(part, "<") {
+		// RFC 3327 §4 and RFC 3608 §5 require a name-addr for each hop.
+		if requireBrackets && !isNameAddr(part) {
 			return nil, fmt.Errorf("name-addr requires angle brackets")
 		}
 		a := NameAddr{}
@@ -352,19 +353,24 @@ func parsePAccessNetworkInfo(s string) (*PAccessNetworkInfoHeader, error) {
 	return h, nil
 }
 func (h *PAccessNetworkInfoHeader) accessNetworkValue() string {
-	out := make([]string, 0, len(h.Values))
-	for _, v := range h.Values {
-		s := v.AccessType
+	var out strings.Builder
+	for i, v := range h.Values {
+		if i > 0 {
+			out.WriteString(", ")
+		}
+		out.WriteString(v.AccessType)
 		for _, kv := range v.Params {
+			out.WriteByte(';')
 			if strings.EqualFold(kv.K, "dvb-rcs2-node-id") || strings.EqualFold(kv.K, "local-time-zone") {
-				s += ";" + kv.K + "=" + QuoteString(kv.Value())
+				out.WriteString(kv.K)
+				out.WriteByte('=')
+				out.WriteString(QuoteString(kv.Value()))
 			} else {
-				s += ";" + (HeaderParams{kv}).ToString(';')
+				HeaderParams{kv}.ToStringWrite(';', &out)
 			}
 		}
-		out = append(out, s)
 	}
-	return strings.Join(out, ", ")
+	return out.String()
 }
 func parsePVisitedNetworkID(s string) (*PVisitedNetworkIDHeader, error) {
 	parts, err := splitQuoted(s, ',')

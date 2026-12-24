@@ -28,11 +28,13 @@ type Connection interface {
 // sockets can also index by local address. Obtain the live pool through TransportLayer.Pool.
 type ConnectionPool struct {
 	// TODO consider sync.Map way with atomic checks to reduce mutex contention
-	mu     sync.RWMutex
-	closed bool
-	done   chan struct{}
-	m      map[string]Connection
-	sf     singleflight.Group
+	mu        sync.RWMutex
+	closed    bool
+	done      <-chan struct{}
+	shutdown  context.Context
+	stopDials context.CancelFunc
+	m         map[string]Connection
+	sf        singleflight.Group
 }
 
 // A wildcard bind constrains the port but lets the socket pick its IP.
@@ -77,7 +79,8 @@ func newConnectionPool() *ConnectionPool {
 }
 
 func (p *ConnectionPool) init() {
-	p.done = make(chan struct{})
+	p.shutdown, p.stopDials = context.WithCancel(context.Background())
+	p.done = p.shutdown.Done()
 	p.m = make(map[string]Connection)
 }
 
@@ -112,12 +115,31 @@ func (p *ConnectionPool) udpLocal(local, remote Addr) Connection {
 }
 
 func (p *ConnectionPool) addSingleflight(raddr Addr, laddr Addr, reuse, reuseByLocalAddr bool, do func() (Connection, error)) (Connection, error) {
-	return p.addSingleflightContext(context.Background(), raddr, laddr, reuse, reuseByLocalAddr, do)
+	return p.addSingleflightContext(context.Background(), raddr, laddr, reuse, reuseByLocalAddr, func(context.Context) (Connection, error) { return do() })
 }
-func (p *ConnectionPool) addSingleflightContext(ctx context.Context, raddr Addr, laddr Addr, reuse, reuseByLocalAddr bool, do func() (Connection, error)) (Connection, error) {
+
+// Cancel connection setup on pool shutdown, including a handshake that has
+// not yet produced a socket for Clear to close (RFC 3261 §18). Register only
+// the actual dial, never a caller waiting for another dial or a cache hit.
+func (p *ConnectionPool) dial(ctx context.Context, do func(context.Context) (Connection, error)) (Connection, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(p.shutdown, cancel)
+	defer stop()
+	if p.shutdown.Err() != nil {
+		return nil, net.ErrClosed
+	}
+	c, err := do(ctx)
+	if err != nil && p.shutdown.Err() != nil {
+		return nil, net.ErrClosed
+	}
+	return c, err
+}
+
+func (p *ConnectionPool) addSingleflightContext(ctx context.Context, raddr Addr, laddr Addr, reuse, reuseByLocalAddr bool, do func(context.Context) (Connection, error)) (Connection, error) {
 	return p.addSingleflightAttempt(ctx, raddr, laddr, reuse, reuseByLocalAddr, do, true)
 }
-func (p *ConnectionPool) addSingleflightAttempt(ctx context.Context, raddr, laddr Addr, reuse, reuseByLocalAddr bool, do func() (Connection, error), retry bool) (Connection, error) {
+func (p *ConnectionPool) addSingleflightAttempt(ctx context.Context, raddr, laddr Addr, reuse, reuseByLocalAddr bool, do func(context.Context) (Connection, error), retry bool) (Connection, error) {
 	p.mu.RLock()
 	closed := p.closed
 	p.mu.RUnlock()
@@ -135,7 +157,7 @@ func (p *ConnectionPool) addSingleflightAttempt(ctx context.Context, raddr, ladd
 		// TODO: implement singleflight without  type conversion
 		laddrStr := laddr.String()
 		// We create or return existing
-		resultCh := p.sf.DoChan(laddrStr+a, func() (any, error) {
+		resultCh := p.sf.DoChan(laddrStr+"\x00"+a, func() (any, error) {
 			var c Connection
 			if reuseByLocalAddr && laddr.Port > 0 {
 				c = p.udpLocal(laddr, raddr)
@@ -147,7 +169,7 @@ func (p *ConnectionPool) addSingleflightAttempt(ctx context.Context, raddr, ladd
 				return c, nil
 			}
 
-			c, err := do()
+			c, err := p.dial(ctx, do)
 			if err != nil {
 				return nil, err
 			}
@@ -196,7 +218,7 @@ func (p *ConnectionPool) addSingleflightAttempt(ctx context.Context, raddr, ladd
 	}
 
 	// There is nothing here to block
-	c, err := do()
+	c, err := p.dial(ctx, do)
 	if err != nil {
 		return nil, err
 	}
@@ -329,8 +351,8 @@ func (p *ConnectionPool) deleteIfCurrentLocked(addr string, c Connection) {
 // Clear will clear all connection from pool and close them
 func (p *ConnectionPool) Clear() error {
 	p.mu.Lock()
-	if !p.closed && p.done != nil {
-		close(p.done)
+	if !p.closed && p.stopDials != nil {
+		p.stopDials()
 	}
 	p.closed = true
 	connections := make(map[Connection]struct{}, len(p.m))

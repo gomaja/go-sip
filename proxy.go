@@ -123,6 +123,11 @@ func (p *StatefulProxy) prepare(req *sip.Request, target sip.Uri) (*sip.Request,
 func (p *StatefulProxy) preprocess(req *sip.Request) *sip.Request {
 	out := req.Clone()
 	routes := dialogRouteSet(out.GetHeaders("Route"), false)
+	// RFC 5954 §4.2: compare the host components by IP value. Ports
+	// follow the proxy's default-port rules below.
+	sameHost := func(a, b string) bool {
+		return (sip.Uri{Host: a}).Equal(sip.Uri{Host: b})
+	}
 	own := func(uri sip.Uri) bool {
 		port := uri.Port
 		if port == 0 {
@@ -131,7 +136,7 @@ func (p *StatefulProxy) preprocess(req *sip.Request) *sip.Request {
 				port = 5061
 			}
 		}
-		if strings.EqualFold(uri.Host, p.Client.host) && port == p.Client.port {
+		if port == p.Client.port && sameHost(uri.Host, p.Client.host) {
 			return true
 		}
 		if p.RecordRoute != nil {
@@ -142,7 +147,7 @@ func (p *StatefulProxy) preprocess(req *sip.Request) *sip.Request {
 					rrPort = 5061
 				}
 			}
-			return strings.EqualFold(uri.Host, p.RecordRoute.Host) && port == rrPort
+			return port == rrPort && sameHost(uri.Host, p.RecordRoute.Host)
 		}
 		return false
 	}

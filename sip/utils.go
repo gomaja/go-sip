@@ -108,7 +108,13 @@ func ASCIIToUpper(s string) string {
 }
 
 func HeaderToLower(s string) string {
-	// Avoid allocations
+	if lower := commonHeaderLower(s); lower != "" {
+		return lower
+	}
+	return ASCIIToLower(s)
+}
+
+func commonHeaderLower(s string) string {
 	switch s {
 	case "Via", "via":
 		return "via"
@@ -130,14 +136,13 @@ func HeaderToLower(s string) string {
 		return "route"
 	case "Record-Route", "record-route":
 		return "record-route"
-	case "Max-Forwards":
+	case "Max-Forwards", "max-forwards":
 		return "max-forwards"
 	case "Timestamp", "timestamp":
 		return "timestamp"
 	}
 
-	// This creates one allocation if we really need to lower
-	return ASCIIToLower(s)
+	return ""
 }
 
 // UriIsSIP reports whether the scheme is SIP.

@@ -15,6 +15,21 @@ func parseAddressValueUnlimited(s string, uri *Uri, params *HeaderParams) (strin
 	return parseAddressValueLimit(s, uri, params, 0)
 }
 
+// RFC 3261 §25.1 and RFC 8217 §3. After the first semicolon in a bare
+// addr-spec, angle brackets can belong to a quoted header parameter.
+// A leading quoted display-name is handled separately by the parser.
+func addressBracket(s string) int {
+	i := strings.IndexAny(s, "<;")
+	if i >= 0 && s[i] == '<' {
+		return i
+	}
+	return -1
+}
+
+func isNameAddr(s string) bool {
+	return strings.HasPrefix(s, "\"") || addressBracket(s) >= 0
+}
+
 func parseAddressValueLimit(s string, uri *Uri, params *HeaderParams, limit int) (string, error) {
 	if uri == nil {
 		return "", fmt.Errorf("nil address URI")
@@ -60,12 +75,12 @@ func parseAddressValueLimit(s string, uri *Uri, params *HeaderParams, limit int)
 		s = rest
 		left = 0
 	} else {
-		left = strings.IndexByte(s, '<')
+		left = addressBracket(s)
 		if left >= 0 {
 			display = strings.Trim(s[:left], " \t")
 			// RFC 3261 §25.1: an unquoted display-name consists of token words
 			// separated by LWS. Punctuation and UTF-8 require quoted-string.
-			for _, word := range strings.FieldsFunc(display, func(r rune) bool { return r == ' ' || r == '\t' }) {
+			for word := range strings.FieldsFuncSeq(display, func(r rune) bool { return r == ' ' || r == '\t' }) {
 				if !validToken(word) {
 					return "", fmt.Errorf("invalid unquoted display name")
 				}
@@ -101,6 +116,10 @@ func parseAddressValueLimit(s string, uri *Uri, params *HeaderParams, limit int)
 	}
 	if err := parseURI(rawURI, uri, limit, false); err != nil {
 		return "", err
+	}
+	// RFC 3261 §25.1: STAR is a standalone Contact alternative.
+	if uri.Wildcard && s != "*" {
+		return "", fmt.Errorf("wildcard must stand alone")
 	}
 	if _, err := unmarshalHeaderParamsLimit(rawParams, ';', 0, params, limit); err != nil {
 		return "", err
@@ -207,7 +226,7 @@ func headerParserRoute(headerName []byte, headerText string) (header Header, err
 
 // parseRouteHeader parser RouteHeader
 func parseRouteHeader(headerText string, h *RouteHeader) error {
-	return parseRouteAddress(headerText, &h.Address)
+	return parseRouteAddress(headerText, &h.Address, true)
 }
 
 // parseRouteHeader generates RecordRouteHeader
@@ -217,7 +236,7 @@ func headerParserRecordRoute(headerName []byte, headerText string) (header Heade
 }
 
 func parseRecordRouteHeader(headerText string, h *RecordRouteHeader) error {
-	return parseRouteAddress(headerText, &h.Address)
+	return parseRouteAddress(headerText, &h.Address, true)
 }
 
 func headerParserReferTo(headerName []byte, headerText string) (header Header, err error) {
@@ -226,7 +245,7 @@ func headerParserReferTo(headerName []byte, headerText string) (header Header, e
 }
 
 func parseReferToHeader(headerText string, h *ReferToHeader) error {
-	return parseRouteAddress(headerText, &h.Address) // calling parseRouteAddress because the structure is same
+	return parseRouteAddress(headerText, &h.Address, false)
 }
 
 func headerParserReferredBy(headerName []byte, headerText string) (header Header, err error) {
@@ -254,13 +273,22 @@ func parseReferredByHeader(headerText string, h *ReferredByHeader) error {
 	return nil
 }
 
-func parseRouteAddress(headerText string, address *Uri) error {
+func parseRouteAddress(headerText string, address *Uri, requireBrackets bool) error {
 	value, boundary, err := firstListValue(headerText)
 	if err != nil {
 		return err
 	}
+	// RFC 3261 §25.1 requires name-addr for Route and Record-Route.
+	// See also RFC 4028 §13, verified erratum 3614.
+	// RFC 3515 §2.1 also permits a bare addr-spec for Refer-To.
+	if requireBrackets && !isNameAddr(value) {
+		return fmt.Errorf("route requires name-addr")
+	}
 	if _, err = parseAddressValueUnlimited(value, address, nil); err != nil {
 		return err
+	}
+	if address.Wildcard {
+		return fmt.Errorf("wildcard is not an address")
 	}
 	if boundary >= 0 {
 		return errComaDetected(boundary)

@@ -126,13 +126,10 @@ func (hp *HeaderParams) set(kv HeaderKV) HeaderParams {
 
 // Remove removes all values with a given key.
 func (hp *HeaderParams) Remove(key string) HeaderParams {
-	for {
-		i := hp.index(key)
-		if i < 0 {
-			return *hp
-		}
-		*hp = slices.Delete(*hp, i, i+1)
-	}
+	*hp = slices.DeleteFunc(*hp, func(kv HeaderKV) bool {
+		return strings.EqualFold(kv.K, key)
+	})
+	return *hp
 }
 
 // Has checks does key exists
@@ -157,16 +154,38 @@ func (hp HeaderParams) clone() HeaderParams {
 
 // ToString renders params to a string.
 func (hp HeaderParams) ToString(sep byte) string {
+	if len(hp) == 0 {
+		return ""
+	}
 	var b strings.Builder
+	size := len(hp) - 1
+	for _, kv := range hp {
+		size += len(kv.K)
+		if kv.HasValue() {
+			size += 1 + len(kv.V)
+		}
+	}
+	b.Grow(size)
 	hp.ToStringWrite(sep, &b)
 	return b.String()
 }
 
 // ToStringWrite writes parameters, escaping quoted values per RFC 3261 §25.1.
 func (hp HeaderParams) ToStringWrite(sep byte, buffer io.StringWriter) {
+	var delimiter string
+	if len(hp) > 1 {
+		switch sep {
+		case ';':
+			delimiter = ";"
+		case '&':
+			delimiter = "&"
+		default:
+			delimiter = string(sep)
+		}
+	}
 	for i, kv := range hp {
 		if i > 0 {
-			_, _ = buffer.WriteString(string(sep))
+			_, _ = buffer.WriteString(delimiter)
 		}
 		_, _ = buffer.WriteString(kv.K)
 		if !kv.HasValue() {

@@ -14,9 +14,8 @@ import (
 
 var ErrSessionExpired = errors.New("session timer expired")
 
-// SessionTimerConfig controls RFC 4028 §§4-5,9 negotiation. Zero MinSE means
-// 90 seconds. Short positive durations allow deterministic controller tests;
-// wire values are always rounded up to whole seconds.
+// SessionTimerConfig controls RFC 4028 §§4-5,9 negotiation. The wire minimum
+// is 90 seconds. A controller can still use shorter local test intervals.
 type SessionTimerConfig struct {
 	SessionExpires time.Duration
 	MinSE          time.Duration
@@ -36,9 +35,8 @@ type SessionTimerNegotiation struct {
 }
 
 func sessionTimerSeconds(d time.Duration) uint32 {
-	if d <= 0 {
-		return 0
-	}
+	// RFC 4028 §§5, 7.4, 9. Never advertise a shorter test clock.
+	d = max(d, 90*time.Second)
 	n := uint64(d / time.Second)
 	if d%time.Second != 0 {
 		n++
@@ -112,15 +110,13 @@ func NegotiateSessionTimer(req *sip.Request, cfg SessionTimerConfig) (SessionTim
 	if req == nil {
 		return n, sip.NewResponse(400, "Bad Request")
 	}
-	if n.MinSE == 0 {
-		n.MinSE = 90 * time.Second
-	}
 	fail := func(code int, reason string) (SessionTimerNegotiation, *sip.Response) {
 		return n, sip.NewResponseFromRequest(req, code, reason, nil)
 	}
 	if cfg.MinSE < 0 || cfg.SessionExpires < 0 || (cfg.Refresher != "" && cfg.Refresher != "uac" && cfg.Refresher != "uas") {
 		return fail(500, "Invalid Session Timer Configuration")
 	}
+	n.MinSE = max(n.MinSE, 90*time.Second)
 	n.PeerSupportsTimer = sessionTimerHasToken(req.GetHeaders("Supported"), "timer") || sessionTimerHasToken(req.GetHeaders("Require"), "timer")
 	minValue, hasMin, err := sessionTimerHeaderSeconds(req.GetHeaders("Min-SE"), "Min-SE")
 	if err != nil {
@@ -176,6 +172,11 @@ func (n SessionTimerNegotiation) Apply(res *sip.Response) {
 	if !n.Enabled {
 		return
 	}
+	// RFC 4028 §5 permits Min-SE only in a 422 response.
+	if res.IsSuccess() {
+		for res.RemoveHeader("Min-SE") {
+		}
+	}
 	for res.RemoveHeader("Session-Expires") {
 	}
 	res.AppendHeader(&sip.SessionExpiresHeader{DeltaSeconds: sessionTimerSeconds(n.SessionExpires), Refresher: n.Refresher})
@@ -224,7 +225,8 @@ func RetrySessionTimer(req *sip.Request, res *sip.Response) (*sip.Request, error
 	}
 	retry.From().Params.Add("tag", sip.GenerateTagN(16))
 	retry.CSeq().SeqNo++
-	minimum = max(minimum, previousMin)
+	// RFC 4028 §5: never generate a Min-SE below 90 seconds.
+	minimum = max(minimum, previousMin, 90)
 	retry.AppendHeader(&sip.MinSEHeader{DeltaSeconds: minimum})
 	retry.AppendHeader(&sip.SessionExpiresHeader{DeltaSeconds: max(minimum, requested), Refresher: role})
 	if !sessionTimerHasToken(retry.GetHeaders("Supported"), "timer") {
@@ -607,8 +609,17 @@ func (d *Dialog) prepareSessionTimerResponse(req *sip.Request, res *sip.Response
 			return nil, errors.New("response session interval outside negotiated bounds")
 		}
 		n.SessionExpires = requested
+		// RFC 4028 §9, Table 2: the application may choose the refresher
+		// only when the UAC supports timers and left the choice open.
 		if h.Refresher != "" {
-			n.Refresher = h.Refresher
+			role := strings.ToLower(h.Refresher)
+			if role != n.Refresher {
+				requestedRole, err := sessionTimerRole(req.GetHeader("Session-Expires"))
+				if err != nil || requestedRole != "" || !n.PeerSupportsTimer || (role != "uas" && role != "uac") {
+					return nil, errors.New("response refresher conflicts with session negotiation")
+				}
+			}
+			n.Refresher = role
 		}
 	}
 	n.Apply(res)

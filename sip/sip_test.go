@@ -20,8 +20,7 @@ func TestMain(m *testing.M) {
 }
 
 func BenchmarkGenerateBranch(b *testing.B) {
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		val := GenerateBranch()
 		if len(val) != 16+len(RFC3261BranchMagicCookie)+1 {
 			b.Fatal("wrong number of bytes: " + val)
@@ -30,8 +29,7 @@ func BenchmarkGenerateBranch(b *testing.B) {
 }
 
 func BenchmarkGenerateBranch16(b *testing.B) {
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		val := GenerateBranchN(16)
 		if len(val) != 16+len(RFC3261BranchMagicCookie)+1 {
 			b.Fatal("wrong number of bytes: " + val)
@@ -39,11 +37,10 @@ func BenchmarkGenerateBranch16(b *testing.B) {
 	}
 }
 
-func BenchmarkGenerateBranchBufPool(b *testing.B) {
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		val := GenerateBranchN(16)
-		if len(val) != 32+len(RFC3261BranchMagicCookie)+1 {
+func BenchmarkGenerateBranch32(b *testing.B) {
+	const n = 32
+	for b.Loop() {
+		if len(GenerateBranchN(n)) != n+len(RFC3261BranchMagicCookie)+1 {
 			b.Fatal("wrong number of bytes")
 		}
 	}

@@ -6,13 +6,15 @@ import (
 	"strings"
 )
 
+// Shared only by validators. DefaultHeadersParser still returns an
+// independent, writable map to each caller.
+var validationParsers = HeadersParser(DefaultHeadersParser())
+
 func validateExtensionHeader(h Header) error {
 	if err := validateFields(reflect.ValueOf(h)); err != nil {
 		return err
 	}
-	p := make(HeadersParser)
-	registerExtensionHeaders(p)
-	parser := p[strings.ToLower(h.Name())]
+	parser := validationParsers[strings.ToLower(h.Name())]
 	if parser == nil {
 		return fmt.Errorf("unregistered extension header")
 	}

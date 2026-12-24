@@ -8,6 +8,8 @@ import (
 	"github.com/gomaja/go-sip/sip"
 )
 
+const infoPackage = "g.3gpp.ussd"
+
 func mutable(msg sip.Message) (interface{ RemoveHeader(string) bool }, error) {
 	switch m := msg.(type) {
 	case *sip.Request:
@@ -38,7 +40,15 @@ func Attach(msg sip.Message, d USSDData) error {
 	}
 	ct := sip.ContentTypeHeader(ContentType)
 	msg.AppendHeader(&ct)
-	msg.AppendHeader(&sip.ContentDispositionHeader{Type: "render", Handling: "required"})
+	if req, ok := msg.(*sip.Request); ok && req.Method == sip.INFO {
+		// TS 24.390 §§4.5.4.1, 4.5.5.1 and RFC 6086 §§4.2.1, 4.3.1.
+		for req.RemoveHeader("Info-Package") {
+		}
+		req.AppendHeader(&sip.InfoPackageHeader{Package: sip.InfoPackage{Name: infoPackage}})
+		req.AppendHeader(&sip.ContentDispositionHeader{Type: "Info-Package"})
+	} else {
+		msg.AppendHeader(&sip.ContentDispositionHeader{Type: "render", Handling: "required"})
+	}
 	msg.SetBody(body)
 	return nil
 }
@@ -124,7 +134,9 @@ func Extract(msg sip.Message, opts ...DecodeOption) (USSDData, bool, error) {
 	return d, true, err
 }
 
-// NewInviteRequest builds an initial USSI request (TS 24.390 §5.1).
+// NewInviteRequest builds the USSD portion of an initial USSI request.
+// The caller supplies the SDP offer and combines the parts into multipart/mixed
+// (TS 24.390 §§4.5.4.1, 4.5.5.1).
 func NewInviteRequest(recipient sip.Uri, d USSDData, headers ...sip.Header) (*sip.Request, error) {
 	r, err := newRequest(sip.INVITE, recipient, &d, headers)
 	if err != nil {
@@ -133,10 +145,17 @@ func NewInviteRequest(recipient sip.Uri, d USSDData, headers ...sip.Header) (*si
 	for r.RemoveHeader("Accept-Contact") {
 	}
 	r.AppendHeader(sip.NewHeader("Accept-Contact", `*;+g.3gpp.icsi-ref="`+ICSIRef+`";require;explicit`))
+	if r.GetHeader("Recv-Info") == nil {
+		r.AppendHeader(&sip.RecvInfoHeader{Packages: []sip.InfoPackage{{Name: infoPackage}}})
+	}
+	if r.GetHeader("Accept") == nil {
+		r.AppendHeader(sip.NewHeader("Accept", ContentType+", application/sdp, multipart/mixed"))
+	}
 	return r, nil
 }
 
-// NewInfoRequest builds an in-dialog USSI exchange (TS 24.390 §5.1).
+// NewInfoRequest builds an in-dialog USSI exchange after the peer advertises
+// g.3gpp.ussd (TS 24.390 §§4.5.4.1, 4.5.5.1 and RFC 6086 §4.2.1).
 func NewInfoRequest(recipient sip.Uri, d USSDData, headers ...sip.Header) (*sip.Request, error) {
 	return newRequest(sip.INFO, recipient, &d, headers)
 }

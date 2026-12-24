@@ -175,16 +175,19 @@ func parseURIHostPort(s string, u *Uri) error {
 	return nil
 }
 
+// RFC 3261 §25.1: both sent-by and URI host accept a hostname with
+// an alphabetic top label or an IPv4 address. IPv6 is parsed in brackets.
 func validURIHost(host string) bool {
-	if host == "" {
+	hostname := strings.TrimSuffix(host, ".")
+	top := hostname[strings.LastIndexByte(hostname, '.')+1:]
+	if top == "" {
 		return false
 	}
-	if addr, err := netip.ParseAddr(host); err == nil {
-		return addr.Is4()
+	if !isASCII(rune(top[0])) {
+		addr, err := netip.ParseAddr(host)
+		return err == nil && addr.Is4()
 	}
-	hostname := strings.TrimSuffix(host, ".")
-	labels := strings.Split(hostname, ".")
-	for _, label := range labels {
+	for label := range strings.SplitSeq(hostname, ".") {
 		if label == "" || label[0] == '-' || label[len(label)-1] == '-' {
 			return false
 		}
@@ -194,7 +197,7 @@ func validURIHost(host string) bool {
 			}
 		}
 	}
-	return isASCII(rune(labels[len(labels)-1][0]))
+	return true
 }
 
 func validURIScheme(s string) bool {
@@ -248,7 +251,8 @@ func parseURIParams(s string, sep byte, headers bool, limit int) (HeaderParams, 
 		return nil, errors.New("empty URI parameter section")
 	}
 	result := HeaderParams{}
-	for _, entry := range strings.Split(s, string(sep)) {
+	seen := make(map[string]bool)
+	for entry := range strings.SplitSeq(s, string(sep)) {
 		if limit > 0 && len(result) >= limit {
 			return nil, ErrTooManyHeaderParams
 		}
@@ -257,20 +261,20 @@ func parseURIParams(s string, sep byte, headers bool, limit int) (HeaderParams, 
 		if headers {
 			extra = "[]/?:+$"
 		}
-		if k == "" || !validURIComponent(k, extra) || !validURIComponent(v, extra) || headers && !hasValue || !headers && hasValue && v == "" || !headers && hasURIParam(result, k) {
+		if k == "" || !validURIComponent(k, extra) || !validURIComponent(v, extra) || headers && !hasValue || !headers && hasValue && v == "" {
 			return nil, errors.New("invalid or duplicate URI parameter")
+		}
+		if !headers {
+			// RFC 3261 §§19.1.1, 19.1.4: escaped unreserved octets
+			// and case differences do not make a new parameter name.
+			key := strings.ToLower(normalizeURIUnreserved(k))
+			if seen[key] {
+				return nil, errors.New("invalid or duplicate URI parameter")
+			}
+			seen[key] = true
 		}
 		result = append(result, HeaderKV{K: k, V: v})
 	}
 	return result, nil
 }
-func hasURIParam(params HeaderParams, key string) bool {
-	for _, p := range params {
-		if strings.EqualFold(normalizeURIUnreserved(p.K), normalizeURIUnreserved(key)) {
-			return true
-		}
-	}
-	return false
-}
-
 func uriAlphaNum(c rune) bool { return isASCII(c) || c >= '0' && c <= '9' }

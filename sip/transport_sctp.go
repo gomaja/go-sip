@@ -276,8 +276,16 @@ func (c *SCTPConnection) WriteMsgContext(ctx context.Context, msg Message) error
 		return err
 	}
 	if len(data) > t.Config.MaxMessageSize {
+		t.writePolicy.observe(info, data, ErrMessageTooLarge)
 		return ErrMessageTooLarge
 	}
+	// RFC 4168 §5: the association is shared across transactions.
+	// A local cancellation before sending is not an association failure.
+	if err := ctx.Err(); err != nil {
+		t.writePolicy.observe(info, data, err)
+		return err
+	}
+	caller := ctx
 	if t.Config.WriteTimeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, t.Config.WriteTimeout)
@@ -293,7 +301,12 @@ func (c *SCTPConnection) WriteMsgContext(ctx context.Context, msg Message) error
 		traceSIPWrite(t.tracer, "SCTP", c.LocalAddr().String(), c.RemoteAddr().String(), data[:n])
 	}
 	if err != nil {
-		_ = t.pool.Invalidate(c)
+		// An atomic send canceled by the caller while waiting for the writer
+		// transferred no bytes; preserve the association for other users.
+		// An expired WriteTimeout indicates a stalled peer and must evict it.
+		if cause := caller.Err(); n != 0 || cause == nil || !errors.Is(err, cause) {
+			_ = t.pool.Invalidate(c)
+		}
 		return fmt.Errorf("SCTP write: %w", err)
 	}
 	return nil

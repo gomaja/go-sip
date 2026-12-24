@@ -368,3 +368,22 @@ func TestRoutingSCTPMixedFamilyReuse(t *testing.T) {
 		}
 	}
 }
+
+func TestSCTPLinuxCanceledWriteKeepsAssociation(t *testing.T) {
+	_, client, conn, messages, _ := startSCTPTestPair(t, false)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	err := conn.(*SCTPConnection).WriteMsgContext(ctx, sctpTestRequest([]byte("canceled")))
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled write returned %v", err)
+	}
+	if conn.(*SCTPConnection).IsClosed() || client.pool.Size() == 0 {
+		t.Fatal("cancellation evicted the shared association")
+	}
+	if err := conn.WriteMsg(sctpTestRequest([]byte("delivered"))); err != nil {
+		t.Fatal(err)
+	}
+	if body := string(receiveSCTPMessage(t, messages).Body()); body != "delivered" {
+		t.Fatalf("unexpected SCTP payload %q", body)
+	}
+}
