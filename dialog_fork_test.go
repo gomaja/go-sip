@@ -3,6 +3,7 @@ package gosip
 import (
 	"context"
 	"fmt"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -440,6 +441,54 @@ func TestForkFinishRetainsOnlyTransactionACK(t *testing.T) {
 		replay := <-sent
 		require.Equal(t, first.Body(), replay.Body())
 		require.Equal(t, first.Via().Value(), replay.Via().Value())
+		require.Empty(t, s.Legs())
+	})
+}
+
+func TestLateForkAfterPrimaryClosedDeduplicatesACKAndBYE(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var loserCalls atomic.Int32
+		opts := AnswerOptions{
+			ForkPolicy: ForkPolicy{
+				LoserACK: func(*sip.Response) (string, []byte) {
+					n := loserCalls.Add(1)
+					return "application/sdp", fmt.Appendf(nil, "answer-%d", n)
+				},
+			},
+		}
+		s, tx, sent, cache := forkedDialog(t, opts, "")
+		require.NoError(t, s.WriteAck(t.Context(), sip.NewRequest(sip.ACK, sip.Uri{})))
+		<-sent
+		require.NoError(t, s.Close())
+		require.Empty(t, s.Legs())
+		require.Zero(t, cache.dialogsLen())
+
+		late := forkResponse(s.InviteRequest, "late")
+		late.AppendHeader(sip.NewHeader("Content-Type", "application/sdp"))
+		late.SetBody([]byte("v=0\r\n"))
+
+		for range 3 {
+			tx.hook(late.Clone())
+			synctest.Wait()
+		}
+
+		var acks, byes []*sip.Request
+		for len(sent) > 0 {
+			req := <-sent
+			switch req.Method {
+			case sip.ACK:
+				acks = append(acks, req)
+			case sip.BYE:
+				byes = append(byes, req)
+			}
+		}
+		require.Equal(t, int32(1), loserCalls.Load())
+		require.Len(t, acks, 3)
+		for _, ack := range acks {
+			require.Equal(t, "answer-1", string(ack.Body()))
+			require.Equal(t, "late", ack.Recipient.Host)
+		}
+		require.Len(t, byes, 1)
 		require.Empty(t, s.Legs())
 	})
 }

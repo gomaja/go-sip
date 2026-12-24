@@ -225,7 +225,7 @@ func (s *DialogClientSession) installForkHandler(tx sip.ClientTransaction, prima
 							_ = s.UA.Client.WriteRequest(ack.Clone(), s.requestValidate)
 							continue
 						}
-						s.handleFork(ctx, res, primary, true)
+						s.handleFork(ctx, res, primary, true, replay)
 					}
 				}
 			}()
@@ -244,7 +244,7 @@ func (s *DialogClientSession) installForkHandler(tx sip.ClientTransaction, prima
 }
 
 func (s *DialogClientSession) cleanupLeg(ctx context.Context, r *sip.Response) {
-	s.handleFork(ctx, r, "", false)
+	s.handleFork(ctx, r, "", false, nil)
 }
 
 // Run application code outside the dialog locks. A panic must not stop
@@ -305,7 +305,7 @@ func (s *DialogClientSession) unwantedACK(r *sip.Response) *sip.Request {
 	return ack
 }
 
-func (s *DialogClientSession) handleFork(ctx context.Context, r *sip.Response, primary string, async bool) {
+func (s *DialogClientSession) handleFork(ctx context.Context, r *sip.Response, primary string, async bool, replay map[string]*sip.Request) {
 	leg := s.recordLeg(r)
 	if leg == nil {
 		return
@@ -359,6 +359,13 @@ func (s *DialogClientSession) handleFork(ctx context.Context, r *sip.Response, p
 			s.finish(err)
 		}
 		return
+	}
+	if replay != nil && !retained && ctx.Err() == nil {
+		s.legsMu.Lock()
+		if ctx.Err() == nil && len(replay) < s.maxLegs() {
+			replay[leg.id] = ack.Clone()
+		}
+		s.legsMu.Unlock()
 	}
 	if winner {
 		return
