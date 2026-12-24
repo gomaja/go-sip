@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"net/netip"
 	"slices"
 	"strings"
 	"sync"
@@ -28,6 +29,8 @@ var (
 
 // TransportLayer implementation.
 type TransportLayer struct {
+	lifecycle     context.Context
+	cancel        context.CancelFunc
 	udp           *TransportUDP
 	tcp           *TransportTCP
 	tls           *TransportTLS
@@ -133,6 +136,7 @@ func NewTransportLayer(
 		udpMTU:          1300,
 		udpFallback:     "TCP",
 	}
+	l.lifecycle, l.cancel = context.WithCancel(context.Background())
 	rand.Read(l.statelessKey[:])
 
 	for _, o := range option {
@@ -1096,6 +1100,7 @@ func (l *TransportLayer) getConnection(network, addr string) (Connection, error)
 }
 
 func (l *TransportLayer) Close() error {
+	l.cancel()
 	l.log.Debug("Layer is closing")
 	var werr error
 	for _, t := range l.allTransports() {
@@ -1194,4 +1199,43 @@ func (l *TransportLayer) ServeSCTPWithReady(c *sctp.Listener, ready func()) erro
 		ready()
 	}
 	return l.sctp.Serve(c, l.handleMessage)
+}
+
+// RFC 3261 §18.2.2 and RFC 6026 §7.1. Snapshot the ingress peer before
+// dispatch. Never change the transaction's original connection reference.
+// RFC 7118 §5.3 limits WebSocket replies to the existing connection.
+func (l *TransportLayer) inviteReconnect(req *Request) func(Message) error {
+	network := NetworkToUpper(req.Transport())
+	if !req.IsInvite() || (network != "TCP" && network != "TLS") || req.Via() == nil {
+		return nil
+	}
+	peer, err := netip.ParseAddrPort(req.MessageData.Source())
+	if err != nil {
+		return nil
+	}
+	via := req.Via()
+	// Deliberately omit the RFC 3261 §18.2.2 SHOULD for RFC 3263 §5
+	// fallback. An untrusted Via may supply the port and TLS identity,
+	// but must never redirect a response dial to another IP.
+	observed := Addr{
+		Hostname: strings.Trim(via.Host, "[]"),
+		IP:       net.IP(peer.Addr().AsSlice()),
+		Zone:     peer.Addr().Zone(),
+		Port:     via.Port,
+		chargeTo: net.TCPAddrFromAddrPort(peer),
+	}
+	if observed.Port == 0 {
+		observed.Port = DefaultPort(network)
+	}
+	tr := l.getTransport(NetworkToLower(network))
+	return func(msg Message) error {
+		ctx, cancel := context.WithTimeout(l.lifecycle, 10*time.Second)
+		defer cancel()
+		conn, err := tr.CreateConnection(ctx, Addr{}, observed, l.handleMessage)
+		if err != nil {
+			return err
+		}
+		defer func() { _, _ = conn.TryClose() }()
+		return conn.WriteMsg(msg)
+	}
 }

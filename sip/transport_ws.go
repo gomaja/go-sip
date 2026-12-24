@@ -41,7 +41,17 @@ type TransportWS struct {
 	HandshakeTimeout time.Duration
 	HeaderTimeout    time.Duration
 	MaxConnections   int
-	// MaxMessageSize caps aggregate fragmented payloads (RFC 7118 §4.2).
+	// MaxConnectionsPerIP limits inbound sockets per IPv4 /32 or IPv6 /64
+	// (default 64). ReservedOutbound keeps a share of MaxConnections for
+	// dials (default one eighth, at least one when the limit exceeds one).
+	// Negative values disable the respective limit.
+	MaxConnectionsPerIP int
+	ReservedOutbound    int
+	// MaxBadMessages closes the connection after this many malformed SIP
+	// messages. Zero selects eight. A negative value disables the budget.
+	MaxBadMessages  int
+	rejectMalformed func(*Request, string)
+	// MaxMessageSize caps aggregate fragmented payloads (RFC 7118 §5).
 	MaxMessageSize int
 	// HandshakePath restricts inbound HTTP paths and sets the default outbound path.
 	HandshakePath string
@@ -117,6 +127,15 @@ func (t *TransportWS) init(par *Parser) {
 	if t.MaxConnections == 0 {
 		t.MaxConnections = 1024
 	}
+	if t.MaxConnectionsPerIP == 0 {
+		t.MaxConnectionsPerIP = 64
+	}
+	if t.ReservedOutbound == 0 && t.MaxConnections > 1 {
+		t.ReservedOutbound = max(1, t.MaxConnections/8)
+	}
+	if t.MaxBadMessages == 0 {
+		t.MaxBadMessages = 8
+	}
 	if t.MaxMessageSize == 0 {
 		t.MaxMessageSize = ParseMaxMessageLength
 		if par != nil && par.MaxMessageLength > 0 {
@@ -180,7 +199,7 @@ func (t *TransportWS) Serve(l net.Listener, handler MessageHandler) error {
 		if err != nil {
 			return err
 		}
-		release, ok := t.reserve()
+		release, ok := t.reserveInbound(conn.RemoteAddr())
 		if !ok {
 			_ = conn.Close()
 			continue
@@ -206,7 +225,7 @@ func (t *TransportWS) Serve(l net.Listener, handler MessageHandler) error {
 				err = conn.SetDeadline(time.Time{})
 			}
 			if err != nil {
-				log.Error("Fail to upgrade", "error", err)
+				log.Error("Fail to upgrade", "error", fmt.Sprintf("%T", err))
 				if err := conn.Close(); err != nil {
 					log.Error("Closing connection failed", "error", err)
 				}
@@ -283,6 +302,7 @@ func (t *TransportWS) readConnection(conn *WSConnection, laddr string, raddr str
 		}
 	}()
 	defer log.Debug("Websocket read connection stopped", "raddr", raddr)
+	badMessages := 0
 
 	for {
 		num, err := conn.Read(buf)
@@ -292,27 +312,20 @@ func (t *TransportWS) readConnection(conn *WSConnection, laddr string, raddr str
 				return
 			}
 
-			t.log.Error("Got TCP error", "error", err)
+			t.log.Error("Got TCP error", "error", fmt.Sprintf("%T", err))
 			return
-		}
-
-		if num == 0 {
-			// // What todo
-			log.Debug("Got no bytes, sleeping")
-			time.Sleep(100 * time.Millisecond)
-			continue
 		}
 
 		data := buf[:num]
 
-		if t.readFilter != nil {
+		if num > 0 && t.readFilter != nil {
 			filtered, err := t.readFilter(TransportReadProps{
 				Transport:  t.Network(),
 				LocalAddr:  conn.LocalAddr(),
 				RemoteAddr: conn.RemoteAddr(),
 			}, data)
 			if err != nil {
-				t.log.Error("Read filter error", "laddr", laddr, "raddr", raddr, "error", err)
+				t.log.Error("Read filter error", "laddr", laddr, "raddr", raddr, "error", fmt.Sprintf("%T", err))
 				return
 			}
 			if len(filtered) == 0 {
@@ -321,38 +334,47 @@ func (t *TransportWS) readConnection(conn *WSConnection, laddr string, raddr str
 			data = filtered
 		}
 
-		// Check is keep alive
-		if len(data) <= 4 {
-			// One or 2 CRLF (RFC 5626, section 3.5.1).
-			if len(bytes.Trim(data, "\r\n")) == 0 {
-				log.Debug("Keep alive CRLF received")
-				if t.KeepaliveHandler != nil {
-					t.KeepaliveHandler(conn, len(data) == 4)
-				}
-				if bytes.Equal(data, []byte("\r\n\r\n")) {
-					if _, err := conn.Write(data[:2]); err != nil {
-						log.Error("Failed to pong keep alive", "error", err)
-						return
-					}
-				}
-				continue
+		// One or two CRLFs (RFC 5626 §3.5.1).
+		if bytes.Equal(data, []byte("\r\n")) || bytes.Equal(data, []byte("\r\n\r\n")) {
+			log.Debug("Keep alive CRLF received")
+			if t.KeepaliveHandler != nil {
+				t.KeepaliveHandler(conn, len(data) == 4)
 			}
+			if bytes.Equal(data, []byte("\r\n\r\n")) {
+				if _, err := conn.Write(data[:2]); err != nil {
+					log.Error("Failed to pong keep alive", "error", err)
+					return
+				}
+			}
+			continue
 		}
 
+		bad := false
 		if err := t.parseMessage(data, raddr, func(msg Message) {
+			bad = invalidTransactionMessage(msg, t.rejectMalformed != nil)
 			if req, ok := msg.(*Request); ok {
 				req.receivedConnection = conn
 			}
 			handler(msg)
 		}); err != nil {
-			return
+			// RFC 7118 §5. The next message has its own boundary.
+			rejectFrame(data, t.parser, t.Network(), raddr, conn, t.rejectMalformed)
+			bad = true
+		}
+		if bad {
+			badMessages++
+			if t.MaxBadMessages > 0 && badMessages >= t.MaxBadMessages {
+				return
+			}
 		}
 	}
 
 }
 
 func (t *TransportWS) parseMessage(data []byte, src string, handler MessageHandler) error {
-	msg, err := t.parser.ParseSIP(data) //Very expensive operationParseSIP
+	// RFC 7118 §5 and RFC 3261 §18.3. Discard any bytes beyond the
+	// declared body within this WebSocket message.
+	msg, _, err := t.parser.Parse(data, false)
 	if err != nil {
 		t.log.Debug("failed to parse", "transport", t.Network(), "raddr", src, "bytes", len(data), "error", fmt.Sprintf("%T", err))
 		return err
@@ -444,7 +466,16 @@ func (t *TransportWS) CreateConnection(ctx context.Context, laddr Addr, raddr Ad
 	return c, nil
 }
 
-func (t *TransportWS) reserve() (func(), bool) { return t.admission.reserve(t.MaxConnections) }
+func (t *TransportWS) reserve() (func(), bool) {
+	return t.admission.reserve(t.MaxConnections, 0, 0, nil)
+}
+func (t *TransportWS) reserveInbound(peer net.Addr) (func(), bool) {
+	release, ok := t.admission.reserve(t.MaxConnections, t.MaxConnectionsPerIP, t.ReservedOutbound, peer)
+	if !ok {
+		t.admission.warn(t.log, t.Network())
+	}
+	return release, ok
+}
 
 // ErrWSMessageTooLarge indicates that aggregate fragmented payload exceeded its budget.
 var ErrWSMessageTooLarge = errors.New("WebSocket message exceeds configured size")
@@ -524,7 +555,7 @@ func (c *WSConnection) invalidate() {
 	}
 }
 
-// Read assembles a complete message, bounded across all fragments (RFC 7118 §4.2).
+// Read assembles a complete message, bounded across all fragments (RFC 7118 §5).
 // A buffer too small for the complete payload is an explicit overflow error.
 func (c *WSConnection) Read(b []byte) (int, error) {
 	if err := c.refreshReadDeadline(); err != nil {
@@ -583,7 +614,7 @@ func (c *WSConnection) Read(b []byte) (int, error) {
 		if h.OpCode != ws.OpText && h.OpCode != ws.OpBinary {
 			return 0, fmt.Errorf("unexpected WebSocket opcode %d", h.OpCode)
 		}
-		// RFC 6455 §5.4 and RFC 7118 §4.2. Only the initial data frame
+		// RFC 6455 §5.4 and RFC 7118 §5. Only the initial data frame
 		// starts the absolute budget, which covers all continuations.
 		if c.messageTimeout > 0 {
 			c.mu.Lock()

@@ -3,6 +3,7 @@ package gosip
 import (
 	"context"
 	"fmt"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -381,5 +382,113 @@ func TestDialogForkEarlyLegCannotAffectWinner(t *testing.T) {
 		bye := newBridgeTestTx()
 		require.NoError(t, cache.ReadBye(bridgeRequest(inv, s.InviteResponse, sip.BYE, 1, false), bye))
 		require.Equal(t, 200, bye.result()[0].StatusCode)
+	})
+}
+
+func TestEarlyForkLimitAndFinish(t *testing.T) {
+	p, inv := proxyTestSetup(t)
+	tx := newDialogM5ATx()
+	defer tx.Terminate()
+	p.Client.TxRequester = dialogM5ARequester(func(_ context.Context, r *sip.Request) (sip.ClientTransaction, error) {
+		if r.IsInvite() {
+			return tx, nil
+		}
+		reply := newDialogM5ATx()
+		reply.responses <- sip.NewResponseFromRequest(r, 200, "OK", nil)
+		return reply, nil
+	})
+	cache := NewDialogClientCache(p.Client, sip.ContactHeader{Address: sip.Uri{Host: "local"}})
+	s, err := cache.WriteInvite(t.Context(), inv)
+	require.NoError(t, err)
+	s.forkPolicy.MaxLegs = 4
+	var r *sip.Response
+	for i := range 1000 {
+		r = forkResponse(inv, fmt.Sprintf("early%d", i))
+		r.StatusCode = 180
+		r.AppendHeader(sip.NewHeader("Require", "100rel"))
+		seq := sip.RSeqHeader(1)
+		r.AppendHeader(&seq)
+		_, err = s.Prack(t.Context(), r, nil)
+		if i < 4 {
+			require.NoError(t, err)
+		} else {
+			require.ErrorIs(t, err, ErrReliableProvisional)
+		}
+	}
+	require.Len(t, s.Legs(), 4)
+	require.Equal(t, 4, cache.dialogsLen())
+	require.Len(t, s.prackSequences, 4)
+	require.NoError(t, s.Close())
+	require.Zero(t, cache.dialogsLen())
+	require.Empty(t, s.Legs())
+	require.Empty(t, s.prackSequences)
+	require.Nil(t, s.recordLeg(r))
+}
+
+func TestForkFinishRetainsOnlyTransactionACK(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, tx, sent, cache := forkedDialog(t, AnswerOptions{}, "")
+		ack := sip.NewRequest(sip.ACK, sip.Uri{})
+		ack.SetBody([]byte("answer"))
+		require.NoError(t, s.WriteAck(t.Context(), ack))
+		first := <-sent
+		require.NoError(t, s.Close())
+		require.Empty(t, s.Legs())
+		require.Zero(t, cache.dialogsLen())
+		tx.hook(s.InviteResponse.Clone())
+		synctest.Wait()
+		require.Len(t, sent, 1)
+		replay := <-sent
+		require.Equal(t, first.Body(), replay.Body())
+		require.Equal(t, first.Via().Value(), replay.Via().Value())
+		require.Empty(t, s.Legs())
+	})
+}
+
+func TestLateForkAfterPrimaryClosedDeduplicatesACKAndBYE(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var loserCalls atomic.Int32
+		opts := AnswerOptions{
+			ForkPolicy: ForkPolicy{
+				LoserACK: func(*sip.Response) (string, []byte) {
+					n := loserCalls.Add(1)
+					return "application/sdp", fmt.Appendf(nil, "answer-%d", n)
+				},
+			},
+		}
+		s, tx, sent, cache := forkedDialog(t, opts, "")
+		require.NoError(t, s.WriteAck(t.Context(), sip.NewRequest(sip.ACK, sip.Uri{})))
+		<-sent
+		require.NoError(t, s.Close())
+		require.Empty(t, s.Legs())
+		require.Zero(t, cache.dialogsLen())
+
+		late := forkResponse(s.InviteRequest, "late")
+		late.AppendHeader(sip.NewHeader("Content-Type", "application/sdp"))
+		late.SetBody([]byte("v=0\r\n"))
+
+		for range 3 {
+			tx.hook(late.Clone())
+			synctest.Wait()
+		}
+
+		var acks, byes []*sip.Request
+		for len(sent) > 0 {
+			req := <-sent
+			switch req.Method {
+			case sip.ACK:
+				acks = append(acks, req)
+			case sip.BYE:
+				byes = append(byes, req)
+			}
+		}
+		require.Equal(t, int32(1), loserCalls.Load())
+		require.Len(t, acks, 3)
+		for _, ack := range acks {
+			require.Equal(t, "answer-1", string(ack.Body()))
+			require.Equal(t, "late", ack.Recipient.Host)
+		}
+		require.Len(t, byes, 1)
+		require.Empty(t, s.Legs())
 	})
 }

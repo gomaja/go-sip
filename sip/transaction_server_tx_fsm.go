@@ -339,11 +339,7 @@ func (tx *ServerTx) passResp() {
 	}
 	tx.lastResponse = lastResp
 	if tx.accepted && lastResp.IsSuccess() && lastResp.To() != nil {
-		if tx.acceptedResponses == nil {
-			tx.acceptedResponses = make(map[string]*Response)
-		}
-		tag, _ := lastResp.To().Params.Get("tag")
-		tx.acceptedResponses[tag] = lastResp.Clone()
+		tx.acceptDialog(lastResp)
 	}
-	tx.deferWrite(wireResp, func(err error) { tx.spinFsmWithError(server_input_transport_err, err) }, tx.responsePrepared)
+	tx.deferWrite(wireResp, func(err error) { tx.spinFsmWithError(server_input_transport_err, err) }, tx.responsePrepared || tx.bareFinal)
 }

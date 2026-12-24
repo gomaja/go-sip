@@ -410,7 +410,7 @@ func ExampleServer_OnNoRoute() {
 		res := sip.NewResponseFromRequest(req, 405, "Method Not Allowed", nil)
 		// Send response directly and let transaction terminate
 		if err := srv.WriteResponse(res); err != nil {
-			srv.log.Error("respond '405 Method Not Allowed' failed", "error", err)
+			srv.log.Error("respond '405 Method Not Allowed' failed")
 		}
 		return nil
 	})

@@ -124,6 +124,7 @@ type baseTx struct {
 	awaitWrite   bool
 	controlWrite bool
 	prepareWrite func(Message) (Message, error)
+	retryWrite   func(Message) error
 	onClosed     func()
 	protocolDone chan struct{}
 	ioFinished   bool
@@ -521,7 +522,14 @@ func (tx *baseTx) runIO() {
 		}
 		if err == nil {
 			if failure := callHandler(tx.log, "transaction write", func() {
-				err = tx.conn.WriteMsg(job.message)
+				if tx.retryWrite != nil && connectionClosed(tx.conn) {
+					err = tx.retryWrite(job.message)
+				} else {
+					err = tx.conn.WriteMsg(job.message)
+					if err != nil && tx.retryWrite != nil && connectionClosed(tx.conn) {
+						err = tx.retryWrite(job.message)
+					}
+				}
 			}); failure != nil {
 				err = failure
 			}

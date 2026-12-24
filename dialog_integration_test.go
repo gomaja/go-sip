@@ -110,7 +110,7 @@ func TestIntegrationDialog(t *testing.T) {
 	})
 
 	srv.serveRequest(func(r *sip.Request) {
-		t.Log("UAS server: ", r.StartLine())
+		t.Log("UAS received", r.Method)
 	})
 
 	startTestServer(t, ctx, srv, uasContact.Address.HostPort())
@@ -134,7 +134,7 @@ func TestIntegrationDialog(t *testing.T) {
 			return nil
 		})
 		srv.serveRequest(func(r *sip.Request) {
-			t.Log("UAC server: ", r.StartLine())
+			t.Log("UAC received", r.Method)
 		})
 
 		t.Run("UAShangup", func(t *testing.T) {
@@ -199,6 +199,13 @@ func TestIntegrationDialogBrokenUAC(t *testing.T) {
 	ua, _ := NewUA()
 	defer testClose(t, ua)
 	srv, _ := NewServer(ua)
+	// The missing ACK can keep Respond running until the UA closes.
+	// Drain its handler before the test releases its logger.
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		require.NoError(t, srv.Shutdown(ctx))
+	})
 	cli, _ := NewClient(ua)
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -217,20 +224,23 @@ func TestIntegrationDialogBrokenUAC(t *testing.T) {
 
 		err = dlg.Respond(sip.StatusTrying, "Trying", nil)
 		if err != nil {
-			fmt.Println("Error OnInvite", err)
+			t.Logf("100 Trying failed (%T)", err)
 			return nil
 		}
 		err = dlg.Respond(sip.StatusRinging, "Ringing", nil)
 		if err != nil {
-			fmt.Println("Error OnInvite", err)
+			t.Logf("180 Ringing failed (%T)", err)
 			return nil
 		}
 		err = dlg.Respond(sip.StatusOK, "OK", nil)
 		if err != nil {
-			fmt.Println("Error OnInvite", err)
+			t.Logf("200 OK failed (%T)", err)
 			return nil
 		}
-		<-dlg.Context().Done()
+		select {
+		case <-dlg.Context().Done():
+		case <-ctx.Done():
+		}
 		return nil
 	})
 
@@ -240,7 +250,7 @@ func TestIntegrationDialogBrokenUAC(t *testing.T) {
 	})
 
 	srv.serveRequest(func(r *sip.Request) {
-		t.Log("UAS server: ", r.StartLine())
+		t.Log("UAS received", r.Method)
 	})
 
 	startTestServer(t, ctx, srv, uasContact.Address.HostPort())
@@ -265,7 +275,7 @@ func TestIntegrationDialogBrokenUAC(t *testing.T) {
 			return nil
 		})
 		srv.serveRequest(func(r *sip.Request) {
-			t.Log("UAC server: ", r.StartLine())
+			t.Log("UAC received", r.Method)
 		})
 
 		startTestServer(t, ctx, srv, contactHDR.Address.HostPort())
@@ -276,7 +286,7 @@ func TestIntegrationDialogBrokenUAC(t *testing.T) {
 				return nil
 			})
 			// INVITE
-			t.Log("UAC: INVITE ", uasContact.Address.String())
+			t.Log("UAC sending INVITE")
 			sess, err := dialogCli.Invite(context.TODO(), uasContact.Address, nil)
 			require.NoError(t, err)
 			defer testClose(t, sess)
@@ -298,7 +308,7 @@ func TestIntegrationDialogBrokenUAC(t *testing.T) {
 
 		t.Run("UAS ACK Error", func(t *testing.T) {
 			// INVITE
-			t.Log("UAC: INVITE ", uasContact.Address.String())
+			t.Log("UAC sending INVITE")
 			sess, err := dialogCli.Invite(context.TODO(), uasContact.Address, nil)
 			require.NoError(t, err)
 			defer testClose(t, sess)
@@ -365,7 +375,7 @@ func TestIntegrationDialogCancel(t *testing.T) {
 	})
 
 	srv.serveRequest(func(r *sip.Request) {
-		fmt.Println("UAS server: ", r.StartLine())
+		t.Log("UAS received", r.Method)
 	})
 
 	startTestServer(t, ctx, srv, uasContact.Address.HostPort())
@@ -384,7 +394,7 @@ func TestIntegrationDialogCancel(t *testing.T) {
 		dialogCli := NewDialogClientCache(cli, contactHDR)
 
 		srv.serveRequest(func(r *sip.Request) {
-			t.Log("UAC server: ", r.StartLine())
+			t.Log("UAC received", r.Method)
 		})
 
 		startTestServer(t, ctx, srv, contactHDR.Address.HostPort())

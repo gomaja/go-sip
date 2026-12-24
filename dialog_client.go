@@ -25,8 +25,8 @@ type DialogClientSession struct {
 	loserSlots     chan struct{}
 	auth           DigestAuth
 	canceled       atomic.Bool
-	prackMu        sync.Mutex
-	prackSequences map[string]uint32
+	prackSequences map[string]prackSequence // protected by legsMu
+	forkReplay     map[string]*sip.Request  // owned by the INVITE until Timer M
 }
 
 func (s *DialogClientSession) ReadBye(req *sip.Request, tx sip.ServerTransaction) error {
@@ -255,14 +255,24 @@ func (s *DialogClientSession) releaseInvite(_ sip.DialogState) {
 			tx.Terminate()
 		}
 	}
+	s.legsMu.Lock()
+	defer s.legsMu.Unlock()
 	if s.cache != nil {
-		s.legsMu.Lock()
 		s.cache.dialogs.CompareAndDelete(s.ID, s)
-		for id := range s.legs {
+	}
+	for id, leg := range s.legs {
+		if s.cache != nil {
 			s.cache.dialogs.CompareAndDelete(id, s)
 		}
-		s.legsMu.Unlock()
+		// RFC 3261 §13.2.2.4. Only the transaction needs an ACK
+		// template once the dialog has ended.
+		if s.forkReplay != nil && leg.ack != nil {
+			s.forkReplay[id] = leg.ack
+		}
 	}
+	s.legs = nil
+	s.prackSequences = nil
+	s.forkReplay = nil
 }
 
 func (s *DialogClientSession) setInviteTx(tx sip.ClientTransaction) error {
