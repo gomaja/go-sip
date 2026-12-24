@@ -1,7 +1,10 @@
 package sip
 
 import (
+	"bytes"
 	"context"
+	"errors"
+	"log/slog"
 	"net"
 	"strings"
 	"testing"
@@ -9,6 +12,26 @@ import (
 
 	"github.com/stretchr/testify/require"
 )
+
+func TestTransactionLogsExcludeCredentials(t *testing.T) {
+	var out bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&out, nil))
+	layer := NewTransactionLayer(NewTransportLayer(nil, nil, nil), WithTransactionLayerLogger(logger))
+	defer layer.Close()
+	req := testCreateNonInvite(t, "REGISTER", "UDP", "diagnostics")
+	req.Recipient.User = "alice"
+	req.Recipient.Password = "private-uri-value"
+	req.AppendHeader(NewHeader("Authorization", `Digest response="private-digest-value"`))
+	require.Contains(t, req.StartLine(), req.Recipient.Password)
+	require.NotContains(t, req.Short(), req.Recipient.Password)
+	req.receivedConnection = &m4Connection{err: errors.New(req.String())}
+	req.CSeq().MethodName = OPTIONS
+	layer.handleRequestBackground(req)
+	require.Contains(t, out.String(), "Failed to send stateless 400")
+	require.Contains(t, out.String(), "REGISTER")
+	require.NotContains(t, out.String(), req.Recipient.Password)
+	require.NotContains(t, out.String(), "private-digest-value")
+}
 
 func TestCancelWithoutToLeavesInviteUntouched(t *testing.T) {
 	for _, tc := range []struct {

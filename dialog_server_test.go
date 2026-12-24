@@ -221,3 +221,73 @@ func TestDialogServer2xxRetransmission(t *testing.T) {
 	resps := tx.Result()
 	require.Len(t, resps, 2)
 }
+
+func TestDialogServerFallbackFinal(t *testing.T) {
+	for _, mode := range []string{"initial", "reinvite", "interval"} {
+		t.Run(mode, func(t *testing.T) {
+			p, inv := proxyTestSetup(t)
+			tx := newBridgeTestTx()
+			defer tx.Terminate()
+			var s *DialogServerSession
+			bad := sip.NewHeader("X-App", "bad\r\nvalue")
+			if mode == "initial" {
+				inv.AppendHeader(&sip.ContactHeader{Address: sip.Uri{Host: "caller"}})
+				cache := NewDialogServerCache(p.Client, sip.ContactHeader{Address: sip.Uri{Host: "local"}})
+				var err error
+				s, err = cache.ReadInvite(inv, tx)
+				require.NoError(t, err)
+			} else {
+				s, _, _ = confirmedServer(t, p.Client)
+				inv = bridgeRequest(s.InviteRequest, s.InviteResponse, sip.INVITE, 11, true)
+				if mode == "interval" {
+					timer, err := s.StartSessionTimer(SessionTimerNegotiation{Enabled: true, SessionExpires: 180 * time.Second, MinSE: 90 * time.Second, Refresher: "uac"})
+					require.NoError(t, err)
+					defer timer.Stop()
+					inv.AppendHeader(sip.NewHeader("Supported", "timer"))
+					inv.AppendHeader(&sip.SessionExpiresHeader{DeltaSeconds: 180})
+					bad = &sip.SessionExpiresHeader{DeltaSeconds: 5}
+				}
+				require.NoError(t, s.ReadInvite(inv, tx))
+			}
+			require.Error(t, s.Respond(200, "OK", nil, bad))
+			require.Empty(t, tx.result())
+			tx.acks <- inv
+			require.NoError(t, s.Respond(500, "Server Internal Error", nil))
+			require.Len(t, tx.result(), 1)
+			require.Equal(t, 500, tx.result()[0].StatusCode)
+			require.Equal(t, inv.CSeq().SeqNo, tx.result()[0].CSeq().SeqNo)
+			if mode != "initial" {
+				require.Equal(t, sip.DialogStateConfirmed, s.LoadState())
+			}
+		})
+	}
+}
+
+func TestDialogServerEarlyBye(t *testing.T) {
+	p, inv := proxyTestSetup(t)
+	inv.AppendHeader(&sip.ContactHeader{Address: sip.Uri{Host: "caller"}})
+	tx := newBridgeTestTx()
+	defer tx.Terminate()
+	cache := NewDialogServerCache(p.Client, sip.ContactHeader{Address: sip.Uri{Host: "local"}})
+	s, err := cache.ReadInvite(inv, tx)
+	require.NoError(t, err)
+	require.NoError(t, s.Respond(180, "Ringing", nil))
+	ringing := tx.result()[0]
+	overlap := newBridgeTestTx()
+	_, err = cache.ReadInvite(bridgeRequest(inv, ringing, sip.INVITE, 11, true), overlap)
+	require.ErrorIs(t, err, ErrDialogRequestPending)
+	require.Equal(t, 500, overlap.result()[0].StatusCode)
+	require.NotNil(t, overlap.result()[0].GetHeader("Retry-After"))
+
+	tx.onResponse = func(res *sip.Response) {
+		require.Equal(t, 487, res.StatusCode)
+		require.NoError(t, s.Context().Err(), "handler exited before INVITE final")
+	}
+	bye := newBridgeTestTx()
+	require.NoError(t, cache.ReadBye(bridgeRequest(inv, ringing, sip.BYE, 12, true), bye))
+	require.Equal(t, 200, bye.result()[0].StatusCode)
+	require.Equal(t, sip.DialogStateEnded, s.LoadState())
+	require.ErrorIs(t, s.Respond(200, "OK", nil), sip.ErrTransactionCanceled)
+	require.Len(t, tx.result(), 2)
+	require.Equal(t, 487, tx.result()[1].StatusCode)
+}

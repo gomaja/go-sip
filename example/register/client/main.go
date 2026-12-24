@@ -50,7 +50,7 @@ func main() {
 	// Create basic REGISTER request structure
 	recipient := sip.Uri{}
 	if err := sip.ParseUri(fmt.Sprintf("sip:%s@%s", *user, *dst), &recipient); err != nil {
-		log.Error("Invalid recipient", "error", err)
+		log.Error("Invalid registration recipient")
 		return
 	}
 	req := sip.NewRequest(sip.REGISTER, recipient)
@@ -61,11 +61,11 @@ func main() {
 
 	// Send request and parse response
 	// req.SetDestination(*dst)
-	log.Info(req.StartLine())
+	log.Info("Sending REGISTER", "transport", req.Transport())
 	ctx := context.Background()
 	tx, err := client.TransactionRequest(ctx, req, gosip.ClientRequestRegisterBuild)
 	if err != nil {
-		log.Error("Fail to create transaction", "error", err)
+		log.Error("Failed to create registration transaction")
 		return
 	}
 	defer tx.Terminate()
@@ -80,9 +80,13 @@ func main() {
 	if res.StatusCode == 401 {
 		// Get WwW-Authenticate
 		wwwAuth := res.GetHeader("WWW-Authenticate")
+		if wwwAuth == nil {
+			log.Error("Missing authentication challenge")
+			return
+		}
 		chal, err := digest.ParseChallenge(wwwAuth.Value())
 		if err != nil {
-			log.Error("Fail to parse challenge", "error", err, "wwwauth", wwwAuth.Value)
+			log.Error("Failed to parse authentication challenge")
 			return
 		}
 
@@ -101,7 +105,7 @@ func main() {
 		ctx := context.Background()
 		tx, err := client.TransactionRequest(ctx, newReq, gosip.ClientRequestIncreaseCSEQ, gosip.ClientRequestAddVia)
 		if err != nil {
-			log.Error("Fail to create transaction", "error", err)
+			log.Error("Failed to create authenticated registration transaction")
 			return
 		}
 		defer tx.Terminate()

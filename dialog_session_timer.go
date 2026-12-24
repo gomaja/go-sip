@@ -468,9 +468,10 @@ func (c *SessionTimerController) run() {
 			}
 			// Send BYE while the dialog remains live, using a bounded transaction.
 			byeCtx, cancel := context.WithTimeout(context.WithoutCancel(c.ctx), 5*time.Second)
-			err := c.bye(byeCtx)
+			// A dialog BYE can finish synchronously before control returns here.
+			err := c.bye(context.WithValue(byeCtx, sessionTimerContextKey{}, c))
 			cancel()
-			c.dialog.endWithCause(errors.Join(ErrSessionExpired, err))
+			c.dialog.finish(errors.Join(ErrSessionExpired, err))
 			return
 		}
 	}
@@ -554,26 +555,50 @@ func sessionTimerStableRole(wireRole, localRole string, incoming bool) string {
 	return "uac"
 }
 
-// prepareSessionTimerResponse applies RFC 4028 §9 before an active dialog's
-// target refresh is accepted; the later observer commits only a successful 2xx.
-func (d *Dialog) prepareSessionTimerResponse(req *sip.Request, res *sip.Response) (*sip.Response, error) {
-	if !res.IsSuccess() || (req.Method != sip.INVITE && req.Method != sip.UPDATE) {
-		return res, nil
+// RFC 4028 §9, RFC 6141 §3.3: reject an unacceptable refresh before
+// handing the offer to an application or committing it on a bridged dialog.
+func (d *Dialog) readRefresh(req *sip.Request, tx sip.ServerTransaction) error {
+	if err := d.ReadRequest(req, tx); err != nil {
+		return err
 	}
+	if !req.IsInvite() && req.Method != sip.UPDATE {
+		return nil
+	}
+	_, rejected := d.negotiateRefresh(req)
+	if rejected == nil {
+		return nil
+	}
+	d.completeRemoteInvite(req, rejected)
+	return errors.Join(&ErrDialogResponse{Res: rejected}, tx.Respond(rejected))
+}
+
+func (d *Dialog) negotiateRefresh(req *sip.Request) (SessionTimerNegotiation, *sip.Response) {
 	d.timerMu.Lock()
 	c := d.sessionTimer
 	d.timerMu.Unlock()
 	if c == nil || c.ctx.Err() != nil {
-		return res, nil
+		return SessionTimerNegotiation{}, nil
 	}
 	c.mu.Lock()
 	interval, role := c.interval, c.role
 	c.mu.Unlock()
 	sender := sessionTimerStableRole("uac", c.localRole, true)
 	cfg := SessionTimerConfig{SessionExpires: interval, MinSE: c.negotiation.MinSE, Refresher: sessionTimerWireRole(role, sender), UseUpdate: c.negotiation.UseUpdate}
-	n, rejected := NegotiateSessionTimer(req, cfg)
+	return NegotiateSessionTimer(req, cfg)
+}
+
+// Recheck on acceptance for direct RespondRequest users and timers that
+// changed while the application was preparing its response.
+func (d *Dialog) prepareSessionTimerResponse(req *sip.Request, res *sip.Response) (*sip.Response, error) {
+	if !res.IsSuccess() || (req.Method != sip.INVITE && req.Method != sip.UPDATE) {
+		return res, nil
+	}
+	n, rejected := d.negotiateRefresh(req)
 	if rejected != nil {
 		return rejected, &ErrDialogResponse{Res: rejected}
+	}
+	if !n.Enabled {
+		return res, nil
 	}
 	// Respect an explicitly selected shorter interval in the application's 2xx.
 	if h := res.SessionExpires(); h != nil {

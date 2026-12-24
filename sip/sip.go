@@ -17,6 +17,8 @@ var (
 	siptracer atomic.Pointer[tracerState]
 )
 
+// SIPTracer receives raw wire data, which may contain credentials. The
+// built-in debug output reports only transport metadata and byte counts.
 type SIPTracer interface {
 	SIPTraceRead(transport string, laddr string, raddr string, sipmsg []byte)
 	SIPTraceWrite(transport string, laddr string, raddr string, sipmsg []byte)
@@ -50,7 +52,7 @@ func traceSIPRead(tracer SIPTracer, transport string, laddr string, raddr string
 		tracer.SIPTraceRead(transport, laddr, raddr, sipmsg)
 		return
 	}
-	_, _ = fmt.Fprintf(os.Stderr, "=== %s read from %s <- %s ===\n%s\n", transport, laddr, raddr, sipmsg)
+	_, _ = fmt.Fprintf(os.Stderr, "=== %s read from %s <- %s (%d bytes) ===\n", transport, laddr, raddr, len(sipmsg))
 }
 
 func logSIPWrite(transport string, laddr string, raddr string, sipmsg []byte) {
@@ -67,7 +69,7 @@ func traceSIPWrite(tracer SIPTracer, transport string, laddr string, raddr strin
 		tracer.SIPTraceWrite(transport, laddr, raddr, sipmsg)
 		return
 	}
-	_, _ = fmt.Fprintf(os.Stderr, "=== %s write to %s -> %s ===\n%s\n", transport, laddr, raddr, sipmsg)
+	_, _ = fmt.Fprintf(os.Stderr, "=== %s write to %s -> %s (%d bytes) ===\n", transport, laddr, raddr, len(sipmsg))
 }
 
 // GenerateBranch returns random unique branch ID.

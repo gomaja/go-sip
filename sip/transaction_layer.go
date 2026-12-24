@@ -188,7 +188,7 @@ func (txl *TransactionLayer) handleMessage(msg Message) {
 	case *Request:
 		if !msg.hasTransactionHeaders() {
 			if !msg.IsAck() {
-				txl.rejectMalformedRequest(msg, fmt.Errorf("invalid mandatory SIP headers"))
+				txl.rejectMalformedRequest(msg, "invalid mandatory SIP headers")
 			}
 			return
 		}
@@ -244,7 +244,8 @@ func (txl *TransactionLayer) dispatchRequest(req *Request, tx *ServerTx) {
 
 func (txl *TransactionLayer) handleRequestBackground(req *Request) {
 	if err := txl.handleRequest(req); err != nil {
-		txl.log.Error("Server tx failed to handle request", "error", err, "req", req.StartLine())
+		// Parser and transport errors may include a URI or raw headers.
+		txl.log.Error("Server tx failed to handle request", "req", req.Short())
 	}
 }
 
@@ -252,7 +253,7 @@ func (txl *TransactionLayer) handleRequest(req *Request) error {
 	key, err := makeServerTxKey(req, "")
 	if err != nil {
 		if !req.IsAck() {
-			txl.rejectMalformedRequest(req, err)
+			txl.rejectMalformedRequest(req, "invalid transaction key")
 		}
 		return err
 	}
@@ -272,7 +273,7 @@ func (txl *TransactionLayer) handleRequest(req *Request) error {
 
 // RFC 3261 §§8.2.7, 16.3, 21.4.1. As with framing errors (§18.3),
 // reject malformed requests statelessly and discard malformed responses.
-func (txl *TransactionLayer) rejectMalformedRequest(req *Request, reason error) {
+func (txl *TransactionLayer) rejectMalformedRequest(req *Request, reason string) {
 	if !req.hasReplyVia() {
 		return
 	}
@@ -285,7 +286,7 @@ func (txl *TransactionLayer) rejectMalformedRequest(req *Request, reason error) 
 		err = callResponseHook(txl.log, hook, res)
 	}
 	if err != nil {
-		txl.log.Error("Stateless response middleware failed", "error", err)
+		txl.log.Error("Stateless response middleware failed", "method", req.Method)
 		return
 	}
 	if req.receivedConnection != nil {
@@ -295,9 +296,8 @@ func (txl *TransactionLayer) rejectMalformedRequest(req *Request, reason error) 
 	}
 	if err != nil {
 		txl.log.Error("Failed to send stateless 400 for malformed request",
-			"error", err,
-			"reason", reason.Error(),
-			"req", req.StartLine(),
+			"reason", reason,
+			"req", req.Short(),
 		)
 	}
 }
@@ -416,7 +416,7 @@ func (txl *TransactionLayer) serverTxRequest(req *Request, key ServerTxKey) erro
 
 func (txl *TransactionLayer) handleResponseBackground(res *Response) {
 	if err := txl.handleResponse(res); err != nil {
-		txl.log.Error("Client tx failed to handle response", "error", err)
+		txl.log.Error("Client tx failed to handle response", "status", res.StatusCode, "transport", res.Transport())
 	}
 }
 

@@ -2,8 +2,6 @@ package gosip
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -444,7 +442,7 @@ func clientRequestBuildReq(c *Client, req *sip.Request) error {
 
 	if v := req.CSeq(); v == nil {
 		cseq := sip.CSeqHeader{
-			SeqNo:      randUniform32() & 0x7FFF, // 0 - 32767
+			SeqNo:      1, // RFC 3261 §8.1.1.5: choose a nonzero initial sequence.
 			MethodName: req.Method,
 		}
 		mustHeader = append(mustHeader, &cseq)
@@ -588,12 +586,4 @@ func ClientRequestIncreaseCSEQ(c *Client, req *sip.Request) error {
 		cseq.MethodName = req.Method
 	}
 	return nil
-}
-
-func randUniform32() uint32 {
-	var b [4]byte
-	rand.Read(b[:]) // NOTE: This has panic which should never be called
-
-	x := binary.BigEndian.Uint32(b[:])
-	return max(1, x)
 }

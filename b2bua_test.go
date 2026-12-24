@@ -240,30 +240,22 @@ func TestB2BUATwoLegCall(t *testing.T) {
 			}
 
 			for _, direction := range []bool{true, false} {
-				for i, failure := range []error{sip.ErrTransactionTimeout, sip.ErrTransactionTransport} {
-					var mid *sip.Request
-					if direction {
-						mid = bridgeRequest(inbound, initial, sip.INVITE, uint32(16+i), true)
-					} else {
-						mid = bridgeRequest(call.LegB.InviteRequest, call.LegB.InviteResponse, sip.INVITE, uint32(6+i), false)
-					}
-					upstream := newBridgeTestTx()
-					upstream.onResponse = func(res *sip.Response) {
-						if !res.IsProvisional() {
-							upstream.acks <- mid.Clone()
-						}
-					}
-					originalRequester := proxy.Client.TxRequester
-					proxy.Client.TxRequester = bridgeFailedRequester{err: failure}
-					require.ErrorIs(t, bridge.HandleRequest(ctx, mid, upstream), failure)
-					want := 408
-					if i == 1 {
-						want = 502
-					}
-					require.Equal(t, want, upstream.result()[0].StatusCode)
-					proxy.Client.TxRequester = originalRequester
-					upstream.Terminate()
+				// A transport failure can be followed by another request. A
+				// timeout ends the call and is exercised on fresh dialogs below.
+				var mid *sip.Request
+				if direction {
+					mid = bridgeRequest(inbound, initial, sip.INVITE, 16, true)
+				} else {
+					mid = bridgeRequest(call.LegB.InviteRequest, call.LegB.InviteResponse, sip.INVITE, 6, false)
 				}
+				upstream := newBridgeTestTx()
+				upstream.acks <- mid.Clone()
+				originalRequester := proxy.Client.TxRequester
+				proxy.Client.TxRequester = bridgeFailedRequester{err: sip.ErrTransactionTransport}
+				require.ErrorIs(t, bridge.HandleRequest(ctx, mid, upstream), sip.ErrTransactionTransport)
+				require.Equal(t, 502, upstream.result()[0].StatusCode)
+				proxy.Client.TxRequester = originalRequester
+				upstream.Terminate()
 			}
 
 			var bye *sip.Request
@@ -405,4 +397,156 @@ func TestB2BUAReinviteAlreadyCanceled(t *testing.T) {
 	require.Zero(t, calls)
 	require.ErrorIs(t, err, sip.ErrTransactionCanceled)
 	require.Empty(t, tx.result())
+}
+
+func TestB2BUARejectShortRefreshBeforeForward(t *testing.T) {
+	for _, method := range []sip.RequestMethod{sip.INVITE, sip.UPDATE} {
+		t.Run(string(method), func(t *testing.T) {
+			p, inv := proxyTestSetup(t)
+			a, _, _ := confirmedServer(t, p.Client)
+			c, err := a.StartSessionTimer(SessionTimerNegotiation{Enabled: true, SessionExpires: 180 * time.Second, MinSE: 90 * time.Second, Refresher: "uac"})
+			require.NoError(t, err)
+			defer c.Stop()
+			b := &DialogClientSession{UA: a.ua, Dialog: Dialog{InviteRequest: inv, InviteResponse: sip.NewResponseFromRequest(inv, 200, "OK", nil)}}
+			b.Init()
+			b.setState(sip.DialogStateConfirmed)
+			bridge, err := NewB2BUA(p.Server, p.Client, a.ua.ContactHDR, p.Route)
+			require.NoError(t, err)
+			call := &B2BUACall{LegA: a, LegB: b, bridge: bridge, cancel: func() {}}
+			bridge.calls[a.ID] = call
+			defer call.close()
+			forwarded := 0
+			p.Client.TxRequester = dialogM5ARequester(func(_ context.Context, r *sip.Request) (sip.ClientTransaction, error) {
+				forwarded++
+				tx := newDialogM5ATx()
+				tx.responses <- sip.NewResponseFromRequest(r, 200, "OK", nil)
+				return tx, nil
+			})
+			req := shortRefresh(a, method)
+			tx := newBridgeTestTx()
+			defer tx.Terminate()
+			var failure *ErrDialogResponse
+			err = bridge.HandleRequest(t.Context(), req, tx)
+			require.Zero(t, forwarded)
+			require.ErrorAs(t, err, &failure)
+			require.Len(t, tx.result(), 1)
+			require.Equal(t, 422, tx.result()[0].StatusCode)
+			require.Equal(t, "90", tx.result()[0].GetHeader("Min-SE").Value())
+			require.Equal(t, sip.DialogStateConfirmed, a.LoadState())
+			require.Equal(t, sip.DialogStateConfirmed, b.LoadState())
+			require.Same(t, call, bridge.calls[a.ID])
+			require.NoError(t, a.beginLocalInvite(sip.NewRequest(sip.INVITE, sip.Uri{})))
+		})
+	}
+}
+
+func TestB2BUAReinviteOutboundTermination(t *testing.T) {
+	for _, fromA := range []bool{true, false} {
+		for _, code := range []int{0, 408, 481} {
+			p, inv := proxyTestSetup(t)
+			a, _, _ := confirmedServer(t, p.Client)
+			b := &DialogClientSession{UA: a.ua, Dialog: Dialog{InviteRequest: inv, InviteResponse: sip.NewResponseFromRequest(inv, 200, "OK", nil)}}
+			b.Init()
+			b.setState(sip.DialogStateConfirmed)
+			bridge, err := NewB2BUA(p.Server, p.Client, a.ua.ContactHDR, p.Route)
+			require.NoError(t, err)
+			call := &B2BUACall{LegA: a, LegB: b, bridge: bridge, cancel: func() {}}
+			bridge.calls[a.ID] = call
+			byes := make(chan string, 4)
+			p.Client.TxRequester = dialogM5ARequester(func(ctx context.Context, r *sip.Request) (sip.ClientTransaction, error) {
+				if r.Method == sip.BYE {
+					byes <- r.CallID().Value()
+					tx := newDialogM5ATx()
+					tx.responses <- sip.NewResponseFromRequest(r, 200, "OK", nil)
+					return tx, nil
+				}
+				if code == 0 {
+					return bridgeFailedRequester{err: sip.ErrTransactionTimeout}.Request(ctx, r)
+				}
+				tx := newDialogM5ATx()
+				tx.responses <- sip.NewResponseFromRequest(r, code, "result", nil)
+				return tx, nil
+			})
+			req := bridgeRequest(a.InviteRequest, a.InviteResponse, sip.INVITE, 11, true)
+			peer := &b.Dialog
+			if !fromA {
+				req = bridgeRequest(b.InviteRequest, b.InviteResponse, sip.INVITE, 0, false)
+				peer = &a.Dialog
+			}
+			tx := newBridgeTestTx()
+			tx.acks <- req
+			err = call.forward(t.Context(), req, tx, fromA)
+			if code == 0 {
+				require.ErrorIs(t, err, sip.ErrTransactionTimeout)
+				require.Equal(t, 408, tx.result()[0].StatusCode)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, code, tx.result()[0].StatusCode)
+			}
+			require.Equal(t, sip.DialogStateEnded, peer.LoadState())
+			require.Eventually(t, func() bool { return len(byes) == 2 }, time.Second, time.Millisecond)
+			require.ElementsMatch(t, []string{a.InviteRequest.CallID().Value(), b.InviteRequest.CallID().Value()}, []string{<-byes, <-byes})
+			require.Empty(t, bridge.calls)
+			tx.Terminate()
+		}
+	}
+}
+
+func TestB2BUARequire100rel(t *testing.T) {
+	p, inv := proxyTestSetup(t)
+	inv.AppendHeader(sip.NewHeader("Require", "timer, 100Rel"))
+	bridge, err := NewB2BUA(p.Server, p.Client, sip.ContactHeader{Address: sip.Uri{Host: "local"}}, func(context.Context, *sip.Request) (sip.Uri, error) {
+		t.Fatal("routed an unsupported INVITE")
+		return sip.Uri{}, nil
+	})
+	require.NoError(t, err)
+	tx := newBridgeTestTx()
+	require.NoError(t, bridge.HandleRequest(t.Context(), inv, tx))
+	require.Len(t, tx.result(), 1)
+	res := tx.result()[0]
+	require.Equal(t, 420, res.StatusCode)
+	require.Equal(t, "Bad Extension", res.Reason)
+	require.Equal(t, "100rel", res.GetHeader("Unsupported").Value())
+	require.Empty(t, bridge.calls)
+}
+
+func TestB2BUAForkRetiresEarlyAliases(t *testing.T) {
+	p, inv := proxyTestSetup(t)
+	inv.AppendHeader(&sip.ContactHeader{Address: sip.Uri{Host: "incoming"}})
+	bridge, err := NewB2BUA(p.Server, p.Client, sip.ContactHeader{Address: sip.Uri{Host: "local", Port: 5060}}, p.Route)
+	require.NoError(t, err)
+	initial := newBridgeTestTx()
+	initial.onResponse = func(res *sip.Response) {
+		if res.StatusCode == 180 {
+			call, _ := bridge.FindCall(bridgeRequest(inv, res, sip.INFO, 11, true))
+			require.NotNil(t, call)
+			early := bridgeRequest(call.LegB.InviteRequest, call.LegB.InviteResponse, sip.BYE, 1, false)
+			tx := newBridgeTestTx()
+			require.NoError(t, bridge.HandleRequest(t.Context(), early, tx))
+			require.Equal(t, 200, tx.result()[0].StatusCode)
+			require.NoError(t, call.LegA.Context().Err())
+			require.NoError(t, call.LegB.Context().Err())
+		}
+		if res.IsSuccess() {
+			require.NoError(t, bridge.HandleRequest(t.Context(), bridgeRequest(inv, res, sip.ACK, 10, true), nil))
+		}
+	}
+	p.Client.TxRequester = &siptest.ClientTxRequesterResponder{OnRequest: func(r *sip.Request, w *siptest.ClientTxResponder) {
+		if !r.IsInvite() {
+			return
+		}
+		early := forkResponse(r, "other")
+		early.StatusCode = 180
+		w.Receive(early)
+		w.Receive(forkResponse(r, "winner"))
+	}}
+	require.NoError(t, bridge.HandleRequest(t.Context(), inv, initial))
+	call, _ := bridge.FindCall(bridgeRequest(inv, initial.result()[1], sip.INFO, 11, true))
+	require.NotNil(t, call)
+	defer call.close()
+	defer call.LegB.inviteTx.Terminate()
+	other := forkResponse(call.LegB.InviteRequest, "other")
+	bye := bridgeRequest(call.LegB.InviteRequest, other, sip.BYE, 0, false)
+	match, _ := bridge.FindCall(bye)
+	require.Nil(t, match)
 }

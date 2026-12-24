@@ -25,7 +25,7 @@ type DialogServerSession struct {
 	reliableMu       sync.Mutex
 	reliableWriteMu  sync.Mutex
 	reliableSequence uint32
-	reliablePending  *reliableProvisional
+	reliablePending  map[uint32]*reliableProvisional
 	reliableGate     chan struct{}
 	reliableStop     chan struct{}
 	reliableClosed   bool
@@ -62,16 +62,26 @@ func (s *DialogServerSession) ReadBye(req *sip.Request, tx sip.ServerTransaction
 		return err
 	}
 
-	defer func() { _ = s.Close() }()
-	defer s.inviteTx.Terminate() // Terminat`es Invite transaction
-
-	res := sip.NewResponseFromRequest(req, 200, "OK", nil)
-	if err := tx.Respond(res); err != nil {
-		return err
+	// RFC 3261 §15.1.2: a failed reply cannot keep a received BYE live, and
+	// an INVITE it leaves pending is answered with 487.
+	// The 487 goes first: finish cancels the context the handler waits on.
+	err := tx.Respond(sip.NewResponseFromRequest(req, 200, "OK", nil))
+	if s.LoadState() < sip.DialogStateEstablished {
+		seq := s.InviteRequest.CSeq().SeqNo
+		s.reliableWriteMu.Lock()
+		s.reliableMu.Lock()
+		final := s.reliableFinal[seq]
+		if !final {
+			s.markFinal(seq, context.Canceled)
+		}
+		s.reliableMu.Unlock()
+		s.reliableWriteMu.Unlock()
+		if !final {
+			err = errors.Join(err, s.inviteTx.Respond(sip.NewResponseFromRequest(s.InviteRequest, 487, "Request Terminated", nil)))
+		}
 	}
-
-	s.setState(sip.DialogStateEnded)
-	return nil
+	s.finish(err)
+	return err
 }
 
 // Do does request response pattern. For more control over transaction use TransactionRequest
@@ -85,7 +95,11 @@ func (s *DialogServerSession) Do(ctx context.Context, req *sip.Request, options 
 // https://www.rfc-editor.org/rfc/rfc3261#section-12.2.1
 // This ensures that you have proper request done within dialog
 func (s *DialogServerSession) TransactionRequest(ctx context.Context, req *sip.Request, options ...DialogRequestOption) (sip.ClientTransaction, error) {
-	return s.transactionRequest(ctx, req, nil, options...)
+	tx, err := s.transactionRequest(ctx, req, nil, options...)
+	if err != nil {
+		return nil, err
+	}
+	return s.observeTransaction(req, tx), nil
 }
 
 func (s *DialogServerSession) transactionRequest(ctx context.Context, req *sip.Request, challenge *sip.Response, options ...DialogRequestOption) (sip.ClientTransaction, error) {
@@ -97,6 +111,10 @@ func (s *DialogServerSession) transactionRequest(ctx context.Context, req *sip.R
 	s.buildReq(req)
 	sequence := s.ownLocalInvite(req)
 	s.applyRequestOptions(req, options)
+	if err := ctx.Err(); err != nil {
+		s.finishLocalInvite(req)
+		return nil, err
+	}
 	if challenge != nil {
 		if _, err := s.ua.Client.Digest.Apply(req, challenge, s.ua.DigestAuth); err != nil {
 			s.finishLocalInvite(req)
@@ -216,13 +234,33 @@ func (s *DialogServerSession) buildReq(req *sip.Request) {
 	}
 }
 
-// Close is always good to call for cleanup or terminating dialog state
-func (s *DialogServerSession) Close() error {
-	s.stopSessionTimer()
+func (s *DialogServerSession) Init() {
+	s.Dialog.Init()
+	s.onFinish = s.releaseInvite
+	s.hangup = s.hangupDialog
+}
+
+func (s *DialogServerSession) releaseInvite(old sip.DialogState) {
 	s.stopReliable()
 	if s.onClose != nil {
-		s.onClose()
+		// RFC 3262 §3: CANCEL may end the dialog before a PRACK in
+		// flight arrives. Keep its RAck match until the INVITE retires.
+		s.reliableMu.Lock()
+		outstanding := old < sip.DialogStateEstablished && s.reliablePending[s.InviteRequest.CSeq().SeqNo] != nil
+		s.reliableMu.Unlock()
+		if !outstanding || !s.inviteTx.OnTerminate(func(string, error) { s.onClose() }) {
+			s.onClose()
+		}
 	}
+	// Before establishment the INVITE transaction still owns CANCEL and
+	// non-2xx ACK processing (RFC 3261 §§9.2, 17.2.1).
+	if old >= sip.DialogStateEstablished && s.inviteTx != nil {
+		s.inviteTx.Terminate()
+	}
+}
+
+func (s *DialogServerSession) Close() error {
+	s.finish(nil)
 	return nil
 }
 
@@ -257,59 +295,97 @@ func (s *DialogServerSession) RespondSDP(sdp []byte) error {
 // NOTE: Make sure you have built response based on dialog.InviteRequest which makes sure
 // that dialog ID do match
 func (s *DialogServerSession) WriteResponse(res *sip.Response) error {
-	// RFC 3262 §3: never send a final 2xx before a reliable SDP is
-	// acknowledged, nor send another provisional response after a final.
-	s.reliableWriteMu.Lock()
-	s.reliableMu.Lock()
-	seq := uint32(0)
-	if res.CSeq() != nil {
-		seq = res.CSeq().SeqNo
+	if res == nil || res.CSeq() == nil {
+		return ErrDialogInvalidCseq
 	}
 	if res.IsProvisional() {
-		if s.reliableClosed {
-			s.reliableMu.Unlock()
-			s.reliableWriteMu.Unlock()
-			return context.Canceled
-		}
-		if s.reliableFinal[seq] || s.LoadState() == sip.DialogStateEnded {
-			s.reliableMu.Unlock()
-			s.reliableWriteMu.Unlock()
-			return ErrReliableProvisional
-		}
-		s.reliableMu.Unlock()
-		err := s.writeResponse(res)
-		s.reliableWriteMu.Unlock()
-		return err
+		return s.writeProvisional(res, nil)
 	}
 	if res.IsSuccess() {
 		id, err := sip.DialogIDFromResponse(res)
 		if err != nil {
-			s.reliableMu.Unlock()
-			s.reliableWriteMu.Unlock()
 			return err
 		}
 		if id != s.ID {
-			s.reliableMu.Unlock()
-			s.reliableWriteMu.Unlock()
 			return errors.New("response dialog identity changed")
 		}
+		if s.LoadState() == sip.DialogStateEnded {
+			return errors.Join(sip.ErrTransactionCanceled, s.err())
+		}
 	}
-	pending := s.reliablePending
-	if res.IsSuccess() && pending != nil && pending.cseq == seq && pending.hasSDP {
-		s.reliableMu.Unlock()
-		s.reliableWriteMu.Unlock()
-		return fmt.Errorf("%w: reliable SDP requires PRACK before final 2xx", ErrReliableProvisional)
+	// A final refused locally was never sent and leaves the INVITE open.
+	if _, err := res.Marshal(); err != nil {
+		return err
 	}
+	if req, _, reinvite := s.responseExchange(res); reinvite && res.IsSuccess() {
+		if prepared, err := s.prepareSessionTimerResponse(req, res.Clone()); prepared == nil {
+			return err
+		}
+	}
+	// Serialize the final decision against retransmissions, but release
+	// the write lock before waiting for ACK.
+	seq := res.CSeq().SeqNo
+	s.reliableWriteMu.Lock()
+	s.reliableMu.Lock()
+	pending := s.reliablePending[seq]
+	var err error
+	switch {
+	case s.reliableFinal[seq]:
+		err = ErrReliableSuperseded
+	case res.IsSuccess() && pending != nil && pending.hasSDP:
+		err = fmt.Errorf("%w: reliable SDP requires PRACK before final 2xx", ErrReliableProvisional)
+	default:
+		var cause error
+		if pending != nil {
+			cause = &ReliableSupersededError{CSeq: seq, RSeq: pending.rseq}
+		}
+		s.markFinal(seq, cause)
+	}
+	s.reliableMu.Unlock()
+	s.reliableWriteMu.Unlock()
+	if err != nil {
+		return err
+	}
+	return s.writeResponse(res)
+}
+
+// Caller holds reliableMu. A final ends retransmissions, not RAck matching.
+func (s *DialogServerSession) markFinal(seq uint32, cause error) {
 	if s.reliableFinal == nil {
 		s.reliableFinal = make(map[uint32]bool)
 	}
 	s.reliableFinal[seq] = true
-	if pending != nil && pending.cseq == seq {
-		s.reliablePending = nil
-		close(pending.acknowledged)
+	if p := s.reliablePending[seq]; p != nil {
+		p.complete(cause)
 	}
+}
+
+func (s *DialogServerSession) writeProvisional(res *sip.Response, pending *reliableProvisional) error {
+	s.reliableWriteMu.Lock()
+	defer s.reliableWriteMu.Unlock()
+	seq := res.CSeq().SeqNo
+	s.reliableMu.Lock()
+	closed, final := s.reliableClosed, s.reliableFinal[seq]
 	s.reliableMu.Unlock()
-	s.reliableWriteMu.Unlock()
+	if pending != nil {
+		select {
+		case <-pending.done:
+			return pending.result
+		default:
+		}
+	}
+	if closed || s.LoadState() == sip.DialogStateEnded {
+		return context.Canceled
+	}
+	if final {
+		return ErrReliableSuperseded
+	}
+	// RFC 3262 §3: 100 Trying is exempt. All other required responses
+	// must go through RespondReliable so that the RSeq is tracked.
+	req, _, _ := s.responseExchange(res)
+	if pending == nil && res.StatusCode > 100 && req != nil && headerHasToken(req.GetHeaders("Require"), "100rel") {
+		return fmt.Errorf("%w: use RespondReliable for required 100rel", ErrReliableProvisional)
+	}
 	return s.writeResponse(res)
 }
 
@@ -357,7 +433,14 @@ func (s *DialogServerSession) writeResponse(res *sip.Response) error {
 		case <-tx.Done():
 		}
 		if !reinvite {
-			s.setState(sip.DialogStateEnded)
+			// RFC 3262 §3: keep the early dialog reachable for a late
+			// PRACK until OnTerminate retires this INVITE.
+			s.reliableMu.Lock()
+			outstanding := s.reliablePending[req.CSeq().SeqNo] != nil
+			s.reliableMu.Unlock()
+			if !outstanding {
+				s.finish(nil)
+			}
 		}
 		return nil
 	}
@@ -381,7 +464,11 @@ func (s *DialogServerSession) writeResponse(res *sip.Response) error {
 	s.ackMu.Unlock()
 	defer func() { s.ackMu.Lock(); delete(s.ackWaiters, sequence); s.ackMu.Unlock() }()
 	if err := s.RespondRequest(req, tx, res); err != nil {
-		s.endWithCause(err)
+		if reinvite {
+			s.clearExchange(sequence)
+			return err
+		}
+		s.finish(err)
 		return err
 	}
 	if reinvite {
@@ -463,7 +550,16 @@ func (s *DialogServerSession) clearExchange(sequence uint32) {
 // ReadInvite accepts a new exchange within this dialog while retaining its
 // original route set, local sequence space, and existing ACK exchanges.
 func (s *DialogServerSession) ReadInvite(req *sip.Request, tx sip.ServerTransaction) error {
-	if err := s.ReadRequest(req, tx); err != nil {
+	// The initial INVITE predates ReadRequest's remoteInvite tracking.
+	if s.LoadState() < sip.DialogStateEstablished && req.CSeq() != nil && req.CSeq().SeqNo > s.InviteRequest.CSeq().SeqNo {
+		s.reliableMu.Lock()
+		final := s.reliableFinal[s.InviteRequest.CSeq().SeqNo]
+		s.reliableMu.Unlock()
+		if !final {
+			return rejectOverlappingInvite(req, tx)
+		}
+	}
+	if err := s.readRefresh(req, tx); err != nil {
 		return err
 	}
 	s.exchangeMu.Lock()
@@ -471,7 +567,10 @@ func (s *DialogServerSession) ReadInvite(req *sip.Request, tx sip.ServerTransact
 	s.pendingTx = tx
 	s.exchangeMu.Unlock()
 	sequence := req.CSeq().SeqNo
-	tx.OnTerminate(func(_ string, _ error) { s.clearExchange(sequence) })
+	tx.OnTerminate(func(_ string, _ error) {
+		s.forgetReliable(sequence)
+		s.clearExchange(sequence)
+	})
 	return nil
 }
 
@@ -489,24 +588,19 @@ func (s *DialogServerSession) WriteBye(ctx context.Context, bye *sip.Request, op
 		return nil
 	}
 
-	// https://datatracker.ietf.org/doc/html/rfc3261#section-15
-	// However, the callee's UA MUST NOT send a BYE on a confirmed dialog
-	// until it has received an ACK for its 2xx response or until the server
-	// transaction times out.
-	// if sip.DialogState(state) != sip.DialogStateConfirmed {
-	// 	return nil
-	// }
-
+	// RFC 3261 §15.1.1: the callee waits for ACK or transaction timeout.
+	s.prepareMu.Lock()
 	res := s.InviteResponse
-
-	if !res.IsSuccess() {
-		return fmt.Errorf("can not send bye on NON success response")
+	s.prepareMu.Unlock()
+	if res == nil || !res.IsSuccess() {
+		return errors.New("cannot send BYE before a successful INVITE response")
 	}
 
-	// This is tricky
-	defer s.inviteTx.Terminate() // Terminates INVITE in all cases
 	for {
 		state = s.state.Load()
+		if sip.DialogState(state) == sip.DialogStateEnded {
+			return nil
+		}
 		if sip.DialogState(state) < sip.DialogStateConfirmed {
 			select {
 			case <-s.inviteTx.Done():
@@ -522,15 +616,7 @@ func (s *DialogServerSession) WriteBye(ctx context.Context, bye *sip.Request, op
 		break
 	}
 
-	res, err := s.Do(ctx, bye, options...)
-	if err != nil {
-		return err
-	}
-	if res.StatusCode != 200 {
-		return &ErrDialogResponse{Res: res}
-	}
-	s.setState(sip.DialogStateEnded)
-	return nil
+	return byeResult(s.Do(ctx, bye, options...))
 }
 
 // DialogServerCache serves as quick way to start building dialog server
@@ -600,10 +686,13 @@ func (s *DialogServerCache) ReadInvite(req *sip.Request, tx sip.ServerTransactio
 	}
 
 	id := dtx.ID
-	dtx.onClose = func() {
-		s.dialogs.Delete(id)
+	// CANCEL or transaction completion can race cache registration.
+	dtx.stateMu.Lock()
+	if dtx.LoadState() != sip.DialogStateEnded {
+		dtx.onClose = func() { s.dialogs.CompareAndDelete(id, dtx) }
+		s.dialogs.Store(id, dtx)
 	}
-	s.dialogs.Store(id, dtx)
+	dtx.stateMu.Unlock()
 	return dtx, nil
 }
 
@@ -638,11 +727,33 @@ func (s *DialogServerSession) buildDialogACK(inv *sip.Request, res *sip.Response
 	return ack
 }
 
+// RFC 3261 §§12.2.1.2, 15: only a confirmed UAS dialog may send BYE. Before
+// that the INVITE is still unanswered and stays with the application.
+func (s *DialogServerSession) hangupDialog(leg string, cause error) {
+	if s.LoadState() != sip.DialogStateConfirmed {
+		return
+	}
+	// Outgoing requests on the UAS leg reverse the initial INVITE's tags.
+	id, err := sip.DialogIDFromRequestUAC(s.InviteRequest)
+	if err != nil || leg != id || !s.finish(cause) {
+		return
+	}
+	bye := sip.NewRequest(sip.BYE, s.InviteRequest.Contact().Address)
+	go sendFailureBye(s.ua.Client.Timers(), func(ctx context.Context) { _, _ = s.Do(ctx, bye) })
+}
+
+func sendFailureBye(timers sip.TimerConfig, send func(context.Context)) {
+	ctx, cancel := context.WithTimeout(context.Background(), 64*timers.T1)
+	defer cancel()
+	send(ctx)
+}
+
 func (s *DialogServerSession) terminateUnacknowledgedInvite(timers sip.TimerConfig) error {
-	s.setState(sip.DialogStateEnded)
+	cause := errors.New("no ACK received before 64*T1")
+	s.finish(cause)
 	ctx, cancel := context.WithTimeout(context.Background(), 64*timers.T1)
 	defer cancel()
 	bye := sip.NewRequest(sip.BYE, s.InviteRequest.Contact().Address)
 	_, err := s.Do(ctx, bye)
-	return errors.Join(errors.New("no ACK received before 64*T1"), err)
+	return errors.Join(cause, err)
 }

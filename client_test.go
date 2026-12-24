@@ -79,7 +79,7 @@ func TestClientRequestBuild(t *testing.T) {
 	assert.NotEmpty(t, callid.Value())
 
 	cseq := req.CSeq()
-	assert.True(t, cseq.SeqNo > 1)
+	assert.Equal(t, uint32(1), cseq.SeqNo)
 	assert.Equal(t, fmt.Sprintf("%d %s", cseq.SeqNo, "OPTIONS"), cseq.Value())
 
 	maxfwd := req.MaxForwards()

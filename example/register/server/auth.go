@@ -89,7 +89,7 @@ func registrationHandler(registry map[string]string, nonces *nonceStore, log *sl
 	return func(ctx context.Context, req *sip.Request, tx sip.ServerTransaction) error {
 		respond := func(res *sip.Response) {
 			if err := tx.Respond(res); err != nil {
-				log.Error("Failed to send registration response", "error", err)
+				log.Error("Failed to send registration response", "status", res.StatusCode)
 			}
 		}
 		// RFC 8760 §2.3: every authentication challenge carries
@@ -120,7 +120,7 @@ func registrationHandler(registry map[string]string, nonces *nonceStore, log *sl
 			challenge()
 			return nil
 		}
-		log.Info("New client registered", "username", cred.Username)
+		log.Info("New client registered")
 		respond(sip.NewResponseFromRequest(req, 200, "OK", nil))
 		return nil
 	}

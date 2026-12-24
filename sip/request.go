@@ -86,14 +86,16 @@ func NewRequest(method RequestMethod, recipient Uri) *Request {
 	return req
 }
 
+// Short summarizes a request for diagnostics. The wire URI can include a
+// password or header values, so only its host belongs in the summary.
 func (req *Request) Short() string {
 	if req == nil {
 		return "<nil>"
 	}
 
-	return fmt.Sprintf("request method=%s Recipient=%s transport=%s source=%s",
+	return fmt.Sprintf("request method=%s host=%s transport=%s source=%s",
 		req.Method,
-		req.Recipient.String(),
+		req.Recipient.Host,
 		req.Transport(),
 		req.Source(),
 	)
@@ -292,6 +294,10 @@ func newAckRequestNon2xx(inviteRequest *Request, inviteResponse *Response, body 
 	//    but the method parameter MUST be equal to "ACK"
 	cseq := ackRequest.CSeq()
 	cseq.MethodName = ACK
+
+	// RFC 3261 §22.1 applies to transaction ACKs as well as 2xx ACKs.
+	CopyHeaders("Authorization", inviteRequest, ackRequest)
+	CopyHeaders("Proxy-Authorization", inviteRequest, ackRequest)
 
 	if h := inviteRequest.Contact(); h != nil {
 		ackRequest.AppendHeader(h.headerClone())

@@ -71,7 +71,7 @@ func (c *DialogUA) ReadInvite(inviteRequest *sip.Request, tx sip.ServerTransacti
 		if state < sip.DialogStateEstablished {
 			// It is mostly canceled if transaction died before answer
 			// NOTE this only happens if we sent provisional and before final response
-			dtx.endWithCause(sip.ErrTransactionCanceled)
+			dtx.finish(sip.ErrTransactionCanceled)
 		}
 	}) {
 		if err := tx.Err(); err != nil {
@@ -81,16 +81,9 @@ func (c *DialogUA) ReadInvite(inviteRequest *sip.Request, tx sip.ServerTransacti
 	}
 
 	if !tx.OnTerminate(func(key string, err error) {
-		// NOTE: do not call any here tx FSM related functions as they can cause deadlock
-		state := dtx.LoadState()
-		if state < sip.DialogStateEstablished {
-			// It is mostly canceled if transaction died before answer
-			// NOTE this only happens if we sent provisional and before final response
-			// if err == sip.ErrTransactionCanceled {
-			// 	dtx.endWithCause(sip.ErrTransactionCanceled)
-			// 	return
-			// }
-			dtx.endWithCause(nil)
+		dtx.forgetReliable(inviteReq.CSeq().SeqNo)
+		if dtx.LoadState() < sip.DialogStateEstablished {
+			dtx.finish(err)
 		}
 	}) {
 		if err := tx.Err(); err != nil {

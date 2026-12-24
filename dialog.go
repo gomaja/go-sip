@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"net/netip"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -53,7 +54,9 @@ type Dialog struct {
 
 	// lastCSeqNo is set for every request within dialog except ACK CANCEL
 	lastCSeqNo   atomic.Uint32
-	remoteCSeqNo atomic.Uint32
+	remoteCSeqNo atomic.Uint64
+	onFinish     func(sip.DialogState)
+	hangup       func(leg string, cause error) // finish plus BYE
 
 	// InviteResponse is last response received or sent. It is not thread safe!
 	// Use it only as read only and do not change values
@@ -85,6 +88,9 @@ type Dialog struct {
 	sessionTimer    *SessionTimerController
 }
 
+// RFC 3261 §§12.1.2, 12.2.2: an unset sequence is distinct from CSeq 0.
+const remoteCSeqSet uint64 = 1 << 32
+
 // Init setups dialog state
 func (d *Dialog) Init() {
 	d.ctx, d.cancel = context.WithCancelCause(context.Background())
@@ -94,7 +100,7 @@ func (d *Dialog) Init() {
 	// We may have sequence number initialized
 	if cseq := d.InviteRequest.CSeq(); cseq != nil {
 		d.lastCSeqNo.Store(cseq.SeqNo)
-		d.remoteCSeqNo.Store(cseq.SeqNo)
+		d.remoteCSeqNo.Store(remoteCSeqSet | uint64(cseq.SeqNo))
 		d.inviteCSeq.Store(cseq.SeqNo)
 		d.ackSequences = map[uint32]struct{}{cseq.SeqNo: {}}
 	}
@@ -135,12 +141,12 @@ func (d *Dialog) InitWithState(s sip.DialogState) {
 func (d *Dialog) setState(s sip.DialogState) { d.transition(s, nil) }
 
 // RFC 3261 §§12,15: termination is irreversible, including for delayed ACKs.
-func (d *Dialog) transition(s sip.DialogState, cause error) {
+func (d *Dialog) transition(s sip.DialogState, cause error) bool {
 	d.stateMu.Lock()
 	old := sip.DialogState(d.state.Load())
 	if old == sip.DialogStateEnded || old == s {
 		d.stateMu.Unlock()
-		return
+		return false
 	}
 	d.state.Store(int32(s))
 	for ch := range d.watchers {
@@ -161,12 +167,21 @@ func (d *Dialog) transition(s sip.DialogState, cause error) {
 		d.onStatePointer.Store(nil)
 	}
 	d.stateMu.Unlock()
+	// Transaction cleanup may synchronously re-enter finish via OnTerminate.
+	if s == sip.DialogStateEnded {
+		d.stopSessionTimer()
+		if d.onFinish != nil {
+			d.onFinish(old)
+		}
+	}
 	if callback != nil {
 		(*callback)(s)
 	}
+	return true
 }
 
-func (d *Dialog) endWithCause(err error) { d.transition(sip.DialogStateEnded, err) }
+// finish is idempotent. The first terminal transition owns cleanup and the cause.
+func (d *Dialog) finish(cause error) bool { return d.transition(sip.DialogStateEnded, cause) }
 
 // WatchState returns future state transitions. The idempotent unsubscribe closes
 // the channel; ending the dialog closes every outstanding watch.
@@ -233,7 +248,7 @@ func (d *Dialog) ReadRequest(req *sip.Request, tx sip.ServerTransaction) error {
 	}
 	for {
 		old := d.remoteCSeqNo.Load()
-		if req.CSeq().SeqNo <= old {
+		if old&remoteCSeqSet != 0 && req.CSeq().SeqNo <= uint32(old) {
 			if tx != nil {
 				if err := tx.Respond(sip.NewResponseFromRequest(req, 500, "Server Internal Error", nil)); err != nil {
 					return errors.Join(ErrDialogInvalidCseq, err)
@@ -241,15 +256,12 @@ func (d *Dialog) ReadRequest(req *sip.Request, tx sip.ServerTransaction) error {
 			}
 			return ErrDialogInvalidCseq
 		}
-		if d.remoteCSeqNo.CompareAndSwap(old, req.CSeq().SeqNo) {
+		if d.remoteCSeqNo.CompareAndSwap(old, remoteCSeqSet|uint64(req.CSeq().SeqNo)) {
 			break
 		}
 	}
 	if req.IsInvite() && d.remoteInvite {
-		if tx != nil {
-			return errors.Join(ErrDialogRequestPending, tx.Respond(sip.NewResponseFromRequest(req, 500, "Server Internal Error", nil)))
-		}
-		return ErrDialogRequestPending
+		return rejectOverlappingInvite(req, tx)
 	}
 	if req.IsInvite() {
 		d.remoteInvite = true
@@ -278,6 +290,16 @@ func (d *Dialog) ReadRequest(req *sip.Request, tx sip.ServerTransaction) error {
 }
 
 var ErrDialogRequestPending = errors.New("dialog INVITE already pending")
+
+// RFC 3261 §14.2: overlapping incoming INVITEs differ from glare.
+func rejectOverlappingInvite(req *sip.Request, tx sip.ServerTransaction) error {
+	if tx == nil {
+		return ErrDialogRequestPending
+	}
+	res := sip.NewResponseFromRequest(req, 500, "Server Internal Error", nil)
+	res.AppendHeader(sip.NewHeader("Retry-After", strconv.Itoa(rand.IntN(11))))
+	return errors.Join(ErrDialogRequestPending, tx.Respond(res))
+}
 
 // DialogRequestOption selects the transport or an existing flow for one request.
 type DialogRequestOption func(*sip.Request)
@@ -374,11 +396,11 @@ func GlareRetryDelay(owner bool, scale float64) time.Duration {
 	if scale <= 0 {
 		scale = 1
 	}
-	milliseconds := rand.IntN(2001)
+	steps := rand.IntN(201)
 	if owner {
-		milliseconds = 2100 + rand.IntN(1901)
+		steps = 210 + rand.IntN(191)
 	}
-	return time.Duration(float64(time.Duration(milliseconds)*time.Millisecond) * scale)
+	return time.Duration(float64(time.Duration(steps)*10*time.Millisecond) * scale)
 }
 
 func (d *Dialog) beginLocalInvite(req *sip.Request) error {
@@ -425,10 +447,139 @@ func (d *Dialog) finishLocalInviteSequence(sequence uint32) {
 	}
 }
 
+// RFC 3261 §§12.2.1.2, 14.1, 15.1.1. A BYE ends the session once
+// submitted. Authentication retries are part of the same operation.
+func (d *Dialog) requestResult(method sip.RequestMethod, leg string, res *sip.Response, err error) {
+	switch method {
+	case sip.CANCEL, sip.ACK:
+		return
+	case sip.NOTIFY, sip.SUBSCRIBE:
+		// RFC 6665 §4.2.2, RFC 5057 §§5.1-5.2: only the subscription ends.
+		return
+	}
+	if method != sip.BYE && !errors.Is(err, sip.ErrTransactionTimeout) &&
+		(res == nil || res.StatusCode != 408 && res.StatusCode != 481) {
+		return
+	}
+	if res != nil && !res.IsSuccess() {
+		err = errors.Join(err, &ErrDialogResponse{Res: res})
+	}
+	if method != sip.BYE && d.hangup != nil {
+		d.hangup(leg, err)
+		return
+	}
+	d.finish(err)
+}
+
+// requestLeg names the dialog an outgoing request belongs to. Early forks
+// share one client session, so the session ID is not enough.
+func requestLeg(req *sip.Request) string {
+	id, _ := sip.DialogIDFromRequestUAS(req)
+	return id
+}
+
+func byeResult(res *sip.Response, err error) error {
+	if err != nil {
+		return err
+	}
+	if res == nil {
+		return sip.ErrTransactionTerminated
+	}
+	if !res.IsSuccess() {
+		return &ErrDialogResponse{Res: res}
+	}
+	return nil
+}
+
+// TransactionRequest exposes the response stream to the application. Observe
+// the same terminal outcomes as Do, without consuming the caller's final or
+// stopping transaction-owned retransmissions (RFC 3261 §12.2.1.2).
+type dialogTransaction struct {
+	sip.ClientTransaction
+	responses chan *sip.Response
+	done      chan struct{}
+	stop      chan struct{}
+	once      sync.Once
+}
+
+func (tx *dialogTransaction) Done() <-chan struct{}           { return tx.done }
+func (tx *dialogTransaction) Responses() <-chan *sip.Response { return tx.responses }
+func (tx *dialogTransaction) Release() {
+	tx.once.Do(func() { close(tx.stop) })
+	tx.ClientTransaction.Release()
+}
+func (tx *dialogTransaction) Terminate() {
+	tx.once.Do(func() { close(tx.stop) })
+	tx.ClientTransaction.Terminate()
+}
+
+func (d *Dialog) observeTransaction(req *sip.Request, tx sip.ClientTransaction) sip.ClientTransaction {
+	if req == d.InviteRequest || req.IsCancel() {
+		return tx
+	}
+	method, leg := req.Method, requestLeg(req)
+	if method == sip.BYE {
+		// RFC 3261 §15.1.1: the BYE is submitted even if the caller
+		// releases the transaction without reading its response.
+		d.finish(nil)
+		return tx
+	}
+	out := &dialogTransaction{
+		ClientTransaction: tx,
+		responses:         make(chan *sip.Response),
+		done:              make(chan struct{}),
+		stop:              make(chan struct{}),
+	}
+	go out.deliver(d, method, leg)
+	return out
+}
+
+// Preserve the transaction layer's delivery ordering. In particular TCP
+// may complete immediately after handing us a final. Done cannot overtake
+// the response, and Release must still unblock an unread delivery.
+func (tx *dialogTransaction) deliver(d *Dialog, method sip.RequestMethod, leg string) {
+	defer close(tx.done)
+	inner := tx.ClientTransaction
+	for {
+		select {
+		case <-tx.stop:
+			<-inner.Done()
+			return
+		case <-inner.Done():
+			d.requestResult(method, leg, nil, inner.Err())
+			return
+		case res, ok := <-inner.Responses():
+			if !ok || res == nil {
+				d.requestResult(method, leg, nil, inner.Err())
+				return
+			}
+			if !res.IsProvisional() {
+				d.requestResult(method, leg, res, nil)
+			}
+			select {
+			case tx.responses <- res:
+			case <-tx.stop:
+				<-inner.Done()
+				return
+			}
+		}
+	}
+}
+
 // doRequest authenticates only after route planning and retries 491 according to
 // RFC 3261 §14.1. Target refresh commits only on successful final responses
 // (RFC 6141 §§3-4); rejected requests cannot replace a remote target.
-func (d *Dialog) doRequest(ctx context.Context, req *sip.Request, client *Client, auth DigestAuth, owner bool, scale float64, send func(context.Context, *sip.Request, *sip.Response) (sip.ClientTransaction, error), makeACK func(*sip.Request, *sip.Response) *sip.Request) (*sip.Response, error) {
+func (d *Dialog) doRequest(ctx context.Context, req *sip.Request, client *Client, auth DigestAuth, owner bool, scale float64, send func(context.Context, *sip.Request, *sip.Response) (sip.ClientTransaction, error), makeACK func(*sip.Request, *sip.Response) *sip.Request) (response *sip.Response, resultErr error) {
+	sent := false
+	defer func() {
+		if sent {
+			cause := resultErr
+			if timer, ok := ctx.Value(sessionTimerContextKey{}).(*SessionTimerController); ok && timer.dialog == d && req.Method == sip.BYE {
+				cause = errors.Join(ErrSessionExpired, cause)
+			}
+			d.requestResult(req.Method, requestLeg(req), response, cause)
+		}
+	}()
 	attempts, staleAttempts, glareRetries := 0, 0, 0
 	var challenge *sip.Response
 	for {
@@ -436,26 +587,35 @@ func (d *Dialog) doRequest(ctx context.Context, req *sip.Request, client *Client
 		if err != nil {
 			return nil, err
 		}
+		if !sent && req.Method == sip.BYE {
+			d.stopSessionTimer()
+		}
+		sent = true
 		var res *sip.Response
 		for res == nil {
+			var r *sip.Response
+			var ok bool
 			select {
 			case <-ctx.Done():
 				tx.Terminate()
 				d.finishLocalInvite(req)
 				return nil, ctx.Err()
 			case <-tx.Done():
+				// A buffered final may race transaction completion.
+				select {
+				case r, ok = <-tx.Responses():
+				default:
+				}
+			case r, ok = <-tx.Responses():
+			}
+			if !ok || r == nil {
+				err := tx.Err()
 				tx.Terminate()
 				d.finishLocalInvite(req)
-				return nil, errors.Join(errors.New("transaction terminated"), tx.Err())
-			case r, ok := <-tx.Responses():
-				if !ok || r == nil {
-					tx.Terminate()
-					d.finishLocalInvite(req)
-					return nil, errors.New("response stream closed")
-				}
-				if !r.IsProvisional() {
-					res = r
-				}
+				return nil, errors.Join(sip.ErrTransactionTerminated, err)
+			}
+			if !r.IsProvisional() {
+				res = r
 			}
 		}
 		if req.IsInvite() && res.IsSuccess() {
@@ -487,8 +647,8 @@ func (d *Dialog) doRequest(ctx context.Context, req *sip.Request, client *Client
 				if tag != originalTag {
 					replay = makeACK(req, r)
 				}
-				if err := client.WriteRequest(replay, validate); err != nil {
-					d.endWithCause(err)
+				if err := client.WriteRequest(replay, validate); err != nil && tag == originalTag {
+					d.finish(err)
 				}
 			})
 		}
@@ -549,6 +709,21 @@ func (d *Dialog) doRequest(ctx context.Context, req *sip.Request, client *Client
 	}
 }
 
+func (d *Dialog) completeRemoteInvite(req *sip.Request, res *sip.Response) {
+	if !req.IsInvite() || res.IsProvisional() {
+		return
+	}
+	d.pendingMu.Lock()
+	defer d.pendingMu.Unlock()
+	seq := req.CSeq().SeqNo
+	if d.inviteCSeq.Load() == seq {
+		d.remoteInvite = false
+	}
+	if !res.IsSuccess() {
+		delete(d.ackSequences, seq)
+	}
+}
+
 // RespondRequest completes an incoming in-dialog request and applies accepted
 // target refreshes (RFC 6141 §§3-4). Call ReadRequest before invoking the handler.
 func (d *Dialog) RespondRequest(req *sip.Request, tx sip.ServerTransaction, res *sip.Response) error {
@@ -560,11 +735,7 @@ func (d *Dialog) RespondRequest(req *sip.Request, tx sip.ServerTransaction, res 
 	if err := tx.Respond(res); err != nil {
 		return err
 	}
-	if !res.IsProvisional() && req.IsInvite() {
-		d.pendingMu.Lock()
-		d.remoteInvite = false
-		d.pendingMu.Unlock()
-	}
+	d.completeRemoteInvite(req, res)
 	if negotiationErr != nil {
 		return negotiationErr
 	}
