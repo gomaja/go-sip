@@ -397,7 +397,7 @@ func parseFeatureCaps(s string) (*FeatureCapsHeader, error) {
 			if !extFeatureName(kv.K) {
 				return nil, fmt.Errorf("invalid feature indicator")
 			}
-			if raw := extParamRaw(part, kv.K); raw != "" && !extFeatureValue(raw, kv.V) {
+			if raw := extParamRaw(part, kv.K); raw != "" && !extFeatureValue(raw, kv.Value()) {
 				return nil, fmt.Errorf("feature value requires quoted-string")
 			}
 		}
@@ -656,8 +656,8 @@ func (h *FeatureCapsHeader) featureCapsValue() string {
 		s := "*"
 		for _, kv := range v {
 			s += ";" + kv.K
-			if kv.V != "" {
-				s += "=" + extFeatureQuote(kv.V)
+			if kv.HasValue() {
+				s += "=" + extFeatureQuote(kv.Value())
 			}
 		}
 		out = append(out, s)

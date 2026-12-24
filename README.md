@@ -191,7 +191,9 @@ sets remain authoritative. Dialog request options `WithDialogTransport` and
 
 ## Digest authentication
 
-Digest authentication selects SHA-512-256 before SHA-256. Legacy MD5 requires
+RFC 8760 §2.4 recommends the first supported challenge for a realm and permits
+a local policy to override that order. This client uses a strongest-first
+policy within each realm, preferring SHA-512-256 over SHA-256. Legacy MD5 requires
 `DigestAuth.AllowMD5` (or `AnswerOptions.AllowMD5`) explicitly. Use
 `Client.DoDigestAuth` to retry a challenged request, and `DialogUA.DigestAuth` for
 subsequent dialog requests. `WaitAnswer` also accepts credentials in its

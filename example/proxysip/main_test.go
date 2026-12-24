@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"io"
 	"log/slog"
@@ -243,6 +244,11 @@ func TestInviteCallUDP(t *testing.T) {
 
 	t.Log("Running proxy", serverAddr, client1Addr, client2Addr)
 	srv := setupSipProxy(client2Addr.String(), serverAddr.String())
+	// Keep forwarded requests on the in-memory listener.
+	srv.UseRequest(func(_ context.Context, req *sip.Request) error {
+		req.Laddr = sip.Addr{IP: serverAddr.IP, Port: serverAddr.Port}
+		return nil
+	})
 	go func() { assert.NoError(t, srv.ServeUDP(serverC)) }()
 	inviteScenario(t, client1, client2, p)
 

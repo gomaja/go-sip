@@ -14,6 +14,7 @@ import (
 	"sync"
 
 	"github.com/gomaja/go-sctp"
+	"github.com/gomaja/go-sip/internal/loglimit"
 	"github.com/gomaja/go-sip/sip"
 )
 
@@ -51,7 +52,12 @@ type Server struct {
 	requestHandlers map[sip.RequestMethod]RequestHandler
 	noRouteHandler  RequestHandler
 
-	log *slog.Logger
+	log             *slog.Logger
+	noRouteWarning  loglimit.Counter
+	middlewareError loglimit.Counter
+	handlerError    loglimit.Counter
+	handlerPanic    loglimit.Counter
+	finalError      loglimit.Counter
 
 	challenge           func(*sip.Request) (*sip.Response, error)
 	requestMiddlewares  []func(context.Context, *sip.Request) error
@@ -407,13 +413,17 @@ func (srv *Server) dispatchRequest(req *sip.Request, tx *sip.ServerTx, handler R
 	failed := false
 	defer func() {
 		if recovered := recover(); recovered != nil {
-			srv.log.Error("SIP request handler panicked", "method", req.Method,
-				"panic_type", fmt.Sprintf("%T", recovered), "stack", string(debug.Stack()))
+			if n := srv.handlerPanic.Record(); n > 0 {
+				srv.log.Error("SIP request handler panicked", "method", sip.MethodForLog(req.Method),
+					"panic_type", fmt.Sprintf("%T", recovered), "stack", string(debug.Stack()), "count", n)
+			}
 			failed = true
 		}
 		if failed && tx != nil {
 			if err := tx.RespondInternalError(); err != nil {
-				srv.log.Error("Failed to send final error response")
+				if n := srv.finalError.Record(); n > 0 {
+					srv.log.Error("Failed to send final error response", "count", n)
+				}
 			}
 		}
 	}()
@@ -422,7 +432,9 @@ func (srv *Server) dispatchRequest(req *sip.Request, tx *sip.ServerTx, handler R
 	srv.configMu.RUnlock()
 	for _, mid := range middlewares {
 		if err := mid(ctx, req); err != nil {
-			srv.log.Error("SIP request middleware failed", "method", req.Method, "error", fmt.Sprintf("%T", err))
+			if n := srv.middlewareError.Record(); n > 0 {
+				srv.log.Error("SIP request middleware failed", "method", sip.MethodForLog(req.Method), "error", fmt.Sprintf("%T", err), "count", n)
+			}
 			failed = true
 			return
 		}
@@ -431,7 +443,9 @@ func (srv *Server) dispatchRequest(req *sip.Request, tx *sip.ServerTx, handler R
 		handler = srv.getHandler(req.Method)
 	}
 	if err := handler(ctx, req, serverTx); err != nil {
-		srv.log.Error("SIP request handler failed", "method", req.Method, "error", fmt.Sprintf("%T", err))
+		if n := srv.handlerError.Record(); n > 0 {
+			srv.log.Error("SIP request handler failed", "method", sip.MethodForLog(req.Method), "error", fmt.Sprintf("%T", err), "count", n)
+		}
 		// RFC 4320 §4.2. A non-INVITE proxy must not send a late
 		// final response after the downstream Timer F has expired.
 		failed = req.IsInvite() || !errors.Is(err, sip.ErrTransactionTimeout)
@@ -471,9 +485,22 @@ func (srv *Server) OnAck(handler RequestHandler) {
 	srv.OnRequest(sip.ACK, handler)
 }
 
-// OnCancel registers Cancel request handler
+// OnCancel observes the first CANCEL that cancels a pending INVITE. The
+// handler receives a request copy and a nil transaction. The transaction
+// layer answers CANCEL and handles the INVITE final unless delegated to a
+// proxy (RFC 3261 §§9.2, 16.10). See OnUnmatchedCancel for stateless routing.
 func (srv *Server) OnCancel(handler RequestHandler) {
 	srv.OnRequest(sip.CANCEL, handler)
+}
+
+func (srv *Server) notifyCancel(req *sip.Request) {
+	srv.configMu.RLock()
+	handler := srv.requestHandlers[sip.CANCEL]
+	srv.configMu.RUnlock()
+	if handler != nil {
+		// Never run the fallback route or block the INVITE's other callbacks.
+		go srv.dispatchRequest(req.Clone(), nil, handler)
+	}
 }
 
 // OnUnmatchedCancel handles each unmatched CANCEL without a server
@@ -578,7 +605,9 @@ func (srv *Server) defaultUnhandledHandler(_ context.Context, req *sip.Request, 
 	if req.IsAck() {
 		return nil
 	} // RFC 3261 §8.2.6: never respond to ACK.
-	srv.log.Warn("SIP request handler not found", "method", req.Method)
+	if n := srv.noRouteWarning.Record(); n > 0 {
+		srv.log.Warn("SIP request handler not found", "method", sip.MethodForLog(req.Method), "count", n)
+	}
 	res := sip.NewResponseFromRequest(req, 405, "Method Not Allowed", nil)
 	// RFC 3261 §21.4.6: every 405 response includes Allow.
 	res.AppendHeader(sip.NewHeader("Allow", strings.Join(srv.allowedMethods(), ", ")))
@@ -752,6 +781,11 @@ func (srv *Server) newResponseHook(req *sip.Request, tx *sip.ServerTx) (func(*si
 	}
 	if !srv.admit() {
 		return nil, ErrServerShutdown
+	}
+	if req.IsInvite() {
+		// Install before the transaction becomes visible to a racing CANCEL.
+		// OnCancel composes with the application's callbacks and DelegateCancel.
+		tx.OnCancel(srv.notifyCancel)
 	}
 	ctx, cancel := context.WithCancel(srv.shutdownCtx)
 	if !tx.OnTerminate(func(_ string, _ error) { cancel(); srv.release() }) {

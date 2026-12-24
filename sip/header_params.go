@@ -7,10 +7,32 @@ import (
 	"strings"
 )
 
-// HeaderKV is a key-value pair for URI or header params.
+// HeaderKV is a key-value pair for URI or header params. An empty V is a
+// flag. Header parameters retain explicit quotes in V when dropping them
+// would lose the distinction from a flag, token, or host. Use Value or
+// HeaderParams.Get for the decoded text.
 type HeaderKV struct {
 	K string
 	V string
+}
+
+// HasValue distinguishes foo="" from the flag foo (RFC 3261 §25.1).
+func (kv HeaderKV) HasValue() bool { return kv.V != "" }
+
+// Value returns the decoded parameter value, including an empty quoted string.
+func (kv HeaderKV) Value() string {
+	if v, ok := kv.quotedValue(); ok {
+		return v
+	}
+	return kv.V
+}
+
+func (kv HeaderKV) quotedValue() (string, bool) {
+	if len(kv.V) < 2 || kv.V[0] != '"' || kv.V[len(kv.V)-1] != '"' {
+		return "", false
+	}
+	v, err := unquoteString(kv.V)
+	return v, err == nil
 }
 
 // HeaderParams are key value params.
@@ -29,7 +51,7 @@ func NewParams() HeaderParams {
 func (hp HeaderParams) Items() map[string]string {
 	m := make(map[string]string, len(hp))
 	for _, kv := range hp {
-		m[kv.K] = kv.V
+		m[kv.K] = kv.Value()
 	}
 	return m
 }
@@ -59,28 +81,45 @@ func (hp HeaderParams) index(key string) int {
 func (hp HeaderParams) Get(key string) (string, bool) {
 	for _, kv := range hp {
 		if strings.EqualFold(kv.K, key) {
-			return kv.V, true
+			return kv.Value(), true
 		}
 	}
 	return "", false
 }
 
-// GetOr returns a value for a given key, oe a default, if it doesn't exist.
+// GetOr returns the decoded value or a default if the key is absent.
 func (hp HeaderParams) GetOr(key, def string) string {
-	for _, kv := range hp {
-		if strings.EqualFold(kv.K, key) {
-			return kv.V
-		}
+	if v, ok := hp.Get(key); ok {
+		return v
 	}
 	return def
 }
 
-// Add will add new key-value. If key exists it will be overwritten.
-func (hp *HeaderParams) Add(key string, val string) HeaderParams {
-	if i := hp.index(key); i >= 0 {
-		(*hp)[i].V = val
+// Store decoded text when the serializer can infer quoting. Escape literal
+// surrounding quotes so that the value `""` cannot alias an empty string.
+func headerParam(key, val string, quoted bool) HeaderKV {
+	if quoted && (val == "" || !genericParamNeedsQuotes(val)) ||
+		len(val) >= 2 && val[0] == '"' && val[len(val)-1] == '"' {
+		val = QuoteString(val)
+	}
+	return HeaderKV{K: key, V: val}
+}
+
+// Add sets a decoded value. An empty value creates a bare flag.
+func (hp *HeaderParams) Add(key, val string) HeaderParams {
+	return hp.set(headerParam(key, val, false))
+}
+
+// AddQuoted sets a quoted-string parameter, including an explicit empty value.
+func (hp *HeaderParams) AddQuoted(key, val string) HeaderParams {
+	return hp.set(headerParam(key, val, true))
+}
+
+func (hp *HeaderParams) set(kv HeaderKV) HeaderParams {
+	if i := hp.index(kv.K); i >= 0 {
+		(*hp)[i].V = kv.V
 	} else {
-		*hp = append(*hp, HeaderKV{K: key, V: val})
+		*hp = append(*hp, kv)
 	}
 	return *hp
 }
@@ -101,6 +140,12 @@ func (hp HeaderParams) Has(key string) bool {
 	return hp.index(key) >= 0
 }
 
+// HasValue reports whether key is present with an equals sign, even for "".
+func (hp HeaderParams) HasValue(key string) bool {
+	i := hp.index(key)
+	return i >= 0 && hp[i].HasValue()
+}
+
 // Clone returns underneath params copied
 func (hp HeaderParams) Clone() HeaderParams {
 	return hp.clone()
@@ -111,7 +156,6 @@ func (hp HeaderParams) clone() HeaderParams {
 }
 
 // ToString renders params to a string.
-// Note that this does not escape special characters, this should already have been done before calling this method.
 func (hp HeaderParams) ToString(sep byte) string {
 	var b strings.Builder
 	hp.ToStringWrite(sep, &b)
@@ -125,12 +169,12 @@ func (hp HeaderParams) ToStringWrite(sep byte, buffer io.StringWriter) {
 			_, _ = buffer.WriteString(string(sep))
 		}
 		_, _ = buffer.WriteString(kv.K)
-		if kv.V == "" {
+		if !kv.HasValue() {
 			continue
 		}
 		_, _ = buffer.WriteString("=")
 		value := kv.V
-		if genericParamNeedsQuotes(value) {
+		if _, quoted := kv.quotedValue(); !quoted && genericParamNeedsQuotes(value) {
 			value = QuoteString(value)
 		}
 		_, _ = buffer.WriteString(value)
@@ -165,12 +209,9 @@ func (hp HeaderParams) Equals(other interface{}) bool {
 		return true
 	}
 
-	for key, pVal := range hp.Items() {
-		qVal, ok := q.Get(key)
-		if !ok {
-			return false
-		}
-		if pVal != qVal {
+	for _, kv := range hp {
+		i := q.index(kv.K)
+		if i < 0 || kv.V != q[i].V {
 			return false
 		}
 	}

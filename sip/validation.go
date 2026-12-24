@@ -50,12 +50,16 @@ func validToken(s string) bool {
 	}
 	for i := 0; i < len(s); i++ {
 		c := s[i]
-		if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || strings.ContainsRune("-.!%*_+`'~", rune(c)) {
+		if isTokenByte(c) {
 			continue
 		}
 		return false
 	}
 	return true
+}
+
+func isTokenByte(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || strings.IndexByte("-.!%*_+`'~", c) >= 0
 }
 
 func invalidWireText(s string) bool { return strings.ContainsAny(s, "\r\n\x00") }
@@ -175,7 +179,7 @@ func validateFields(v reflect.Value) error {
 
 // RFC 3261 §§7, 20.14, 25.1: check before emitting any start line or header.
 func (msg *MessageData) validateHeaders() error {
-	if len(msg.SipVersion) != 7 || !strings.EqualFold(msg.SipVersion, "SIP/2.0") {
+	if !isSIPVersion(msg.SipVersion) {
 		return errors.New("invalid SIP version")
 	}
 	lengths := 0

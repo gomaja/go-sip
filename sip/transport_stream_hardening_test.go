@@ -307,7 +307,7 @@ func TestWSHandshakePathAndSubprotocol(t *testing.T) {
 			request += "\r\n"
 			raw := &streamMemoryConn{input: bytes.NewReader([]byte(request))}
 			tran := &TransportWS{HandshakePath: "/sip"}
-			upgrader := tran.upgrader()
+			upgrader := tran.upgrader(raw.RemoteAddr())
 			hs, err := upgrader.Upgrade(raw)
 			if !test.valid {
 				require.Error(t, err)

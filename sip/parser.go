@@ -321,15 +321,12 @@ func (p *Parser) Parse(data []byte, stream bool) (Message, int, error) {
 	if bodySize > p.MaxMessageLength-total {
 		return msg, total, ErrMessageTooLarge
 	}
-	body := make([]byte, bodySize)
-	n := copy(body, data)
-	total += n
-	msg.SetBody(body)
-	// RFC 3261 - 18.3.
-	if n != bodySize {
-		return msg, total, ErrParseReadBodyIncomplete
+	// RFC 3261 §18.3. SetBody copies the payload. Only publish a complete body.
+	if len(data) < bodySize {
+		return msg, total + len(data), ErrParseReadBodyIncomplete
 	}
-	return msg, total, nil
+	msg.SetBody(data[:bodySize])
+	return msg, total + bodySize, nil
 }
 
 // ParseSIP converts data to sip message. Buffer must contain full sip message
@@ -356,7 +353,18 @@ func parseLine(startLine string) (Message, error) { return parseLineLimit(startL
 
 func parseLineLimit(startLine string, limit int) (msg Message, err error) {
 	if parts, ok := split3(startLine); ok {
-		if isRequest(parts) {
+		// RFC 3261 §§7.1, 7.2, 25.1. A reason phrase can itself be "SIP/2.0".
+		if isSIPVersion(parts[0]) {
+			sipVersion, statusCode, reason, err := parseStatusLine(parts)
+			if err != nil {
+				return nil, err
+			}
+
+			m := NewResponse(statusCode, reason)
+			m.SipVersion = sipVersion
+			return m, nil
+		}
+		if isSIPVersion(parts[2]) {
 			recipient := Uri{}
 			method, sipVersion, err := parseRequestLineLimit(parts, &recipient, limit)
 			if err != nil {
@@ -364,16 +372,6 @@ func parseLineLimit(startLine string, limit int) (msg Message, err error) {
 			}
 
 			m := NewRequest(method, recipient)
-			m.SipVersion = sipVersion
-			return m, nil
-		}
-		if isResponse(parts) {
-			sipVersion, statusCode, reason, err := parseStatusLine(parts)
-			if err != nil {
-				return nil, err
-			}
-
-			m := NewResponse(statusCode, reason)
 			m.SipVersion = sipVersion
 			return m, nil
 		}
@@ -412,27 +410,8 @@ func nextLine(data []byte) ([]byte, int, error) {
 	return line, i + 2, nil
 }
 
-// detect is request by spaces
-func isRequest(parts [3]string) bool {
-	// SIP request lines contain precisely two spaces.
-	part2 := parts[2]
-	if len(part2) < 3 {
-		return false
-	}
-	i := strings.IndexByte(part2, ' ')
-	if i >= 0 {
-		return false
-	}
-	return UriIsSIP(part2[:3])
-}
-
-// Detect is response by spaces
-func isResponse(parts [3]string) bool {
-	part0 := parts[0]
-	if len(part0) < 3 {
-		return false
-	}
-	return UriIsSIP(part0[:3])
+func isSIPVersion(s string) bool {
+	return len(s) == len("SIP/2.0") && strings.EqualFold(s, "SIP/2.0")
 }
 
 func split3(s string) (parts [3]string, ok bool) {
@@ -460,7 +439,7 @@ func split3(s string) (parts [3]string, ok bool) {
 func parseRequestLineLimit(parts [3]string, recipient *Uri, limit int) (method RequestMethod, sipVersion string, err error) {
 	// RFC 3261 §§7.1,25.1: methods are case-sensitive tokens.
 	method = RequestMethod(parts[0])
-	if !validToken(parts[0]) || len(parts[2]) != 7 || !strings.EqualFold(parts[2], "SIP/2.0") {
+	if !validToken(parts[0]) || !isSIPVersion(parts[2]) {
 		err = errors.New("invalid request method or SIP version")
 		return
 	}
@@ -488,7 +467,7 @@ func parseRequestLineLimit(parts [3]string, recipient *Uri, limit int) (method R
 func parseStatusLine(parts [3]string) (sipVersion string, statusCode int, reasonPhrase string, err error) {
 	sipVersion = parts[0]
 	// RFC 3261 §§7.2,25.1: a three-digit response code is in 100..699.
-	if len(sipVersion) != 7 || !strings.EqualFold(sipVersion, "SIP/2.0") || len(parts[1]) != 3 || parts[1][0] < '1' || parts[1][0] > '6' || invalidWireText(parts[2]) {
+	if !isSIPVersion(sipVersion) || len(parts[1]) != 3 || parts[1][0] < '1' || parts[1][0] > '6' || invalidWireText(parts[2]) {
 		err = errors.New("invalid status line")
 		return
 	}

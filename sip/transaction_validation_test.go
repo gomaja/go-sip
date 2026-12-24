@@ -147,6 +147,14 @@ func TestMandatoryHeaders(t *testing.T) {
 				raw := strings.Replace(original.String(), line, replacement, 1)
 				require.NotEqual(t, original.String(), raw)
 				msg, err := ParseMessage([]byte(raw))
+				if tc.joined != "" {
+					// RFC 3261 §25.1 rejects the comma during parsing. Also
+					// exercise transaction admission with a custom generic field.
+					require.Error(t, err)
+					parsers := DefaultHeadersParser()
+					delete(parsers, "call-id")
+					msg, err = NewParser(WithHeadersParsers(parsers)).ParseSIP([]byte(raw))
+				}
 				require.NoError(t, err)
 				if r, ok := msg.(*Request); ok {
 					r.receivedConnection = conn

@@ -10,18 +10,24 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/gomaja/go-sip/internal/loglimit"
 )
 
 type TransactionRequestHandler func(req *Request, tx *ServerTx)
 type UnhandledResponseHandler func(req *Response)
 type ErrorHandler func(err error)
 
-func defaultRequestHandler(r *Request, tx *ServerTx) {
-	DefaultLogger().Info("Unhandled sip request. OnRequest handler not added", "caller", "transactionLayer", "msg", r.Short())
+func (txl *TransactionLayer) defaultRequestHandler(r *Request, _ *ServerTx) {
+	if n := txl.unhandledRequest.Record(); n > 0 {
+		txl.log.Info("Unhandled SIP request", "method", MethodForLog(r.Method), "count", n)
+	}
 }
 
-func defaultUnhandledRespHandler(r *Response) {
-	DefaultLogger().Info("TransactionLayer: Unhandled sip response. Possible retransmissions. Set UnhandledResponseHandler", "caller", "transactionLayer", "msg", r.Short())
+func (txl *TransactionLayer) defaultUnhandledRespHandler(r *Response) {
+	if n := txl.unhandledResponse.Record(); n > 0 {
+		txl.log.Info("Unhandled SIP response", "status", r.StatusCode, "count", n)
+	}
 }
 
 type TransactionLayer struct {
@@ -36,7 +42,7 @@ type TransactionLayer struct {
 	maxServer, maxPerIP int
 	pendingServer       map[ServerTxKey]struct{}
 	serverByIP          map[netip.Addr]int
-	sourceWarning       limitWarning
+	sourceWarning       loglimit.Counter
 	challenge           func(*Request) (*Response, error)
 	acks                ackIndex
 
@@ -50,7 +56,13 @@ type TransactionLayer struct {
 	suppressUnhandledResponses bool
 	allowNonInviteProvisional  bool
 
-	log *slog.Logger
+	log                *slog.Logger
+	requestError       loglimit.Counter
+	responseError      loglimit.Counter
+	statelessError     loglimit.Counter
+	unhandledRequest   loglimit.Counter
+	unhandledResponse  loglimit.Counter
+	unsupportedMessage loglimit.Counter
 }
 
 type TransactionLayerOption func(tpl *TransactionLayer)
@@ -107,10 +119,9 @@ func NewTransactionLayer(tpl *TransportLayer, options ...TransactionLayerOption)
 		terminateOnConnClose: true,
 		clientTransactions:   newTransactionStore[ClientTxKey, *ClientTx](),
 		serverTransactions:   newTransactionStore[ServerTxKey, *ServerTx](),
-
-		reqHandler:    defaultRequestHandler,
-		unRespHandler: defaultUnhandledRespHandler,
 	}
+	txl.reqHandler = txl.defaultRequestHandler
+	txl.unRespHandler = txl.defaultUnhandledRespHandler
 	txl.log = DefaultLogger().With("caller", "TransactionLayer")
 
 	for _, o := range options {
@@ -219,7 +230,9 @@ func (txl *TransactionLayer) handleMessage(msg Message) {
 		}
 		txl.handleResponseBackground(msg)
 	default:
-		txl.log.Error("unsupported message, skip it")
+		if n := txl.unsupportedMessage.Record(); n > 0 {
+			txl.log.Error("Unsupported SIP message", "count", n)
+		}
 	}
 }
 
@@ -234,8 +247,8 @@ func (hs *headers) hasTransactionHeaders() bool {
 		case "to":
 			to++
 		case "call-id":
-			// RFC 3261 §25.1: neither word in callid = word [ "@" word ] permits a comma.
-			if strings.ContainsRune(h.Value(), ',') {
+			// Also validate generic fields supplied by custom parsers.
+			if !validCallID(h.Value()) {
 				return false
 			}
 			callID++
@@ -265,12 +278,15 @@ func (txl *TransactionLayer) dispatchRequest(req *Request, tx *ServerTx) {
 func (txl *TransactionLayer) handleRequestBackground(req *Request) {
 	if err := txl.handleRequest(req); err != nil {
 		// Parser and transport errors may include a URI or raw headers.
-		txl.log.Error("Server tx failed to handle request", "method", methodForLog(req.Method))
+		if n := txl.requestError.Record(); n > 0 {
+			txl.log.Error("Server tx failed to handle request", "method", MethodForLog(req.Method), "count", n)
+		}
 	}
 }
 
-// On malformed input even the method token can contain arbitrary wire data.
-func methodForLog(method RequestMethod) RequestMethod {
+// MethodForLog limits diagnostics to known methods. An extension token may
+// contain arbitrary peer-supplied data.
+func MethodForLog(method RequestMethod) RequestMethod {
 	for _, known := range [...]RequestMethod{
 		INVITE, ACK, CANCEL, BYE, REGISTER, OPTIONS, SUBSCRIBE, NOTIFY,
 		REFER, INFO, MESSAGE, PRACK, UPDATE, PUBLISH,
@@ -317,7 +333,9 @@ func (txl *TransactionLayer) rejectMalformedRequest(req *Request, reason string)
 	res := NewResponseFromRequest(req, StatusBadRequest, "Bad Request", nil)
 
 	if err := txl.writeStateless(req, res); err != nil {
-		txl.log.Error("Failed to send stateless 400 for malformed request", "reason", reason, "method", methodForLog(req.Method))
+		if n := txl.statelessError.Record(); n > 0 {
+			txl.log.Error("Failed to send stateless 400 for malformed request", "reason", reason, "method", MethodForLog(req.Method), "count", n)
+		}
 	}
 }
 
@@ -526,7 +544,9 @@ func (txl *TransactionLayer) serverTxRequest(req *Request, key ServerTxKey) erro
 
 func (txl *TransactionLayer) handleResponseBackground(res *Response) {
 	if err := txl.handleResponse(res); err != nil {
-		txl.log.Error("Client tx failed to handle response", "status", res.StatusCode, "transport", res.Transport())
+		if n := txl.responseError.Record(); n > 0 {
+			txl.log.Error("Client tx failed to handle response", "status", res.StatusCode, "count", n)
+		}
 	}
 }
 

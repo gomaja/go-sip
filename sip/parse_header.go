@@ -142,12 +142,27 @@ func headerParserCallId(headerName []byte, headerText string) (header Header, er
 // parseCallIdHeader parses Call-ID header
 func parseCallIdHeader(headerText string, callId *CallIDHeader) error {
 	headerText = trimSWS(headerText)
-	if len(headerText) == 0 {
-		return fmt.Errorf("empty Call-ID body")
+	if !validCallID(headerText) {
+		return errors.New("invalid Call-ID")
 	}
 
 	*callId = CallIDHeader(headerText)
 	return nil
+}
+
+// RFC 3261 §§20.8, 25.1. Both words in word [ "@" word ] are case-sensitive.
+func validCallID(s string) bool {
+	left, right, at := strings.Cut(s, "@")
+	return validWord(left) && (!at || validWord(right))
+}
+
+func validWord(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if !isTokenByte(s[i]) && strings.IndexByte("()<>:\\\"/[]?{}", s[i]) < 0 {
+			return false
+		}
+	}
+	return s != ""
 }
 
 func headerParserMaxForwards(headerName []byte, headerText string) (header Header, err error) {

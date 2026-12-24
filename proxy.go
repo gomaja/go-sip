@@ -26,6 +26,9 @@ type StatefulProxy struct {
 	Client      *Client
 	Route       ProxyRoute
 	RecordRoute *sip.Uri
+	// SupportedOptions lists the Proxy-Require option-tags this proxy handles.
+	// Configure before serving. By default no proxy extensions are supported.
+	SupportedOptions []string
 }
 
 func NewStatefulProxy(server *Server, client *Client, route ProxyRoute) (*StatefulProxy, error) {
@@ -59,8 +62,8 @@ func (p *StatefulProxy) handleUnmatchedCancelResponse(res *sip.Response) {
 	if err != nil || !strings.EqualFold(key.Host, p.Client.host) || key.Port != p.Client.port {
 		return
 	}
-	out := res.Clone()
-	if !out.RemoveHeader("Via") || out.Via() == nil {
+	out := proxyResponse(res)
+	if out == nil {
 		return
 	}
 	if !p.Server.admit() {
@@ -73,6 +76,41 @@ func (p *StatefulProxy) handleUnmatchedCancelResponse(res *sip.Response) {
 	if err := p.Server.tp.WriteStatelessResponse(out, res.Via()); err != nil {
 		p.Client.log.Debug("Proxy CANCEL response write failed")
 	}
+}
+
+// RFC 3261 §16.7 step 3. With no remaining hop the response is local,
+// including when it arrives as a retransmission.
+func proxyResponse(res *sip.Response) *sip.Response {
+	out := res.Clone()
+	if !out.RemoveHeader("Via") || out.Via() == nil {
+		return nil
+	}
+	return out
+}
+
+// RFC 3261 §§7.3.1, 16.3 step 5, 20.29. Combine all rows, preserving
+// the first spelling and order of each unsupported option-tag.
+func (p *StatefulProxy) unsupportedOptions(req *sip.Request) sip.UnsupportedHeader {
+	headers := req.GetHeaders("Proxy-Require")
+	if len(headers) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(p.SupportedOptions))
+	for _, tag := range p.SupportedOptions {
+		seen[strings.ToLower(tag)] = true
+	}
+	var missing sip.UnsupportedHeader
+	for _, h := range headers {
+		for value := range strings.SplitSeq(h.Value(), ",") {
+			tag := strings.Trim(value, " \t")
+			key := strings.ToLower(tag)
+			if tag != "" && !seen[key] {
+				missing = append(missing, tag)
+				seen[key] = true
+			}
+		}
+	}
+	return missing
 }
 
 // prepare implements RFC 3261 §16.6 and RFC 5393 §§4.2.1–4.2.4.
@@ -192,7 +230,7 @@ func (p *StatefulProxy) prepareForward(req *sip.Request, target sip.Uri) (*sip.R
 // RFC 3261 §§16.3, 16.11 and RFC 5393 §4.2.2: a stateless CANCEL
 // still needs an error response when validation or routing fails.
 func (p *StatefulProxy) reject(ctx context.Context, req *sip.Request, tx sip.ServerTransaction, code int, cause error) error {
-	if tx == nil && !req.IsCancel() {
+	if req.IsAck() || tx == nil && !req.IsCancel() {
 		return cause
 	}
 	res := sip.NewResponseFromRequest(req, code, proxyReason(code), nil)
@@ -208,10 +246,20 @@ func (p *StatefulProxy) reject(ctx context.Context, req *sip.Request, tx sip.Ser
 
 // HandleRequest forwards unmatched CANCELs without a transaction (RFC 3261 §16.10).
 func (p *StatefulProxy) HandleRequest(ctx context.Context, req *sip.Request, tx sip.ServerTransaction) error {
-	if tx == nil && req.IsCancel() {
-		// RFC 3261 §16.3 item 3: a routing failure must not mask a 483.
-		if hops := req.MaxForwards(); hops != nil && hops.Val() == 0 {
-			return p.reject(ctx, req, nil, 483, sip.ErrTooManyHops)
+	// RFC 3261 §16.3 step 3 precedes extension checks and routing.
+	if hops := req.MaxForwards(); hops != nil && hops.Val() == 0 {
+		return p.reject(ctx, req, tx, 483, sip.ErrTooManyHops)
+	}
+	// RFC 3261 §§8.2.2.3, 16.3 step 5. Ignore Proxy-Require on CANCEL
+	// and never answer ACK. Other in-dialog requests still require validation.
+	if !req.IsAck() && !req.IsCancel() {
+		if tx == nil {
+			return errors.New("stateful proxy requires server transaction")
+		}
+		if missing := p.unsupportedOptions(req); len(missing) > 0 {
+			res := sip.NewResponseFromRequest(req, 420, "Bad Extension", nil)
+			res.AppendHeader(&missing)
+			return tx.Respond(res)
 		}
 	}
 	normalized := p.preprocess(req)
@@ -226,9 +274,6 @@ func (p *StatefulProxy) HandleRequest(ctx context.Context, req *sip.Request, tx 
 	preserve := func(_ *Client, _ *sip.Request) error { return nil }
 	if req.IsAck() || req.IsCancel() {
 		return p.Client.WriteRequest(forwarded, preserve)
-	}
-	if tx == nil {
-		return errors.New("stateful proxy requires server transaction")
 	}
 	branchCtx := ctx
 	if req.IsInvite() {
@@ -377,22 +422,34 @@ func (p *StatefulProxy) HandleRequest(ctx context.Context, req *sip.Request, tx 
 			return errors.New("proxy response stream closed")
 		}
 
-		if res.IsProvisional() {
+		finalReceived = !res.IsProvisional()
+		response := proxyResponse(res)
+		if !finalReceived {
+			// RFC 3261 §9.1. Even a provisional we cannot forward permits CANCEL.
 			provisional = true
 			sendCancel()
-			if res.StatusCode == 100 {
+			if response == nil || res.StatusCode == 100 {
 				continue
 			}
 			if to := res.To(); to != nil {
 				earlyTag = to.Params.GetOr("tag", earlyTag)
 			}
+		} else if response == nil {
+			// RFC 3261 §16.7 steps 3 and 6. The only branch ended without
+			// a forwardable final. Preserve any pending cancellation outcome.
+			switch {
+			case fallback != 0:
+				return respondFallback(fallback)
+			case req.IsInvite():
+				return respondFallback(408)
+			default:
+				// RFC 4320 §4.2 forbids 408 here. RFC 3261 §21.5.3 covers an invalid response.
+				return respondFallback(502)
+			}
 		}
-		finalReceived = !res.IsProvisional()
 		if res.StatusCode == 503 {
 			return proxyUnavailable(req, tx)
 		}
-		response := res.Clone()
-		response.RemoveHeader("Via")
 		response.SetDestination(req.Source())
 		if err := tx.Respond(response); err != nil {
 			return err
@@ -400,9 +457,10 @@ func (p *StatefulProxy) HandleRequest(ctx context.Context, req *sip.Request, tx 
 		if !res.IsProvisional() {
 			if req.IsInvite() && res.IsSuccess() {
 				downstream.OnRetransmission(func(r *sip.Response) {
-					if r.IsSuccess() {
-						replay := r.Clone()
-						replay.RemoveHeader("Via")
+					if !r.IsSuccess() {
+						return
+					}
+					if replay := proxyResponse(r); replay != nil {
 						replay.SetDestination(req.Source())
 						_ = tx.Respond(replay)
 					}

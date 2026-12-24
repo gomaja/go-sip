@@ -132,15 +132,18 @@ func getDialogIDFromMessage(msg Message, callId, toHeaderTag, fromHeaderTag *str
 	if callID == nil {
 		return fmt.Errorf("missing Call-ID header")
 	}
+	if !validCallID(string(*callID)) {
+		return fmt.Errorf("invalid Call-ID header")
+	}
 
 	to := msg.To()
 	if to == nil {
 		return fmt.Errorf("missing To header")
 	}
 
-	toTag, ok := to.Params.Get("tag")
-	if !ok {
-		return fmt.Errorf("missing tag param in To header")
+	toTag, err := addressTag(to.Params)
+	if err != nil || toTag == "" {
+		return fmt.Errorf("missing or invalid tag param in To header")
 	}
 
 	from := msg.From()
@@ -148,9 +151,9 @@ func getDialogIDFromMessage(msg Message, callId, toHeaderTag, fromHeaderTag *str
 		return fmt.Errorf("missing From header")
 	}
 
-	fromTag, ok := from.Params.Get("tag")
-	if !ok {
-		return fmt.Errorf("missing tag param in From header")
+	fromTag, err := addressTag(from.Params)
+	if err != nil || fromTag == "" {
+		return fmt.Errorf("missing or invalid tag param in From header")
 	}
 	*callId = string(*callID)
 	*toHeaderTag = toTag

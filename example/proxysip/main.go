@@ -144,7 +144,7 @@ func setupSipProxy(proxydst string, ip string) *gosip.Server {
 		resp := sip.NewResponseFromRequest(req, code, reason, nil)
 		resp.SetDestination(req.Source()) //This is optional, but can make sure not wrong via is read
 		if err := tx.Respond(resp); err != nil {
-			log.Error("Fail to respond on transaction", "error", err)
+			log.Error("Failed to send proxy response", "status", code)
 		}
 	}
 
@@ -190,7 +190,7 @@ func setupSipProxy(proxydst string, ip string) *gosip.Server {
 				// Removes top most header
 				res.RemoveHeader("Via")
 				if err := tx.Respond(res); err != nil {
-					log.Error("ResponseHandler transaction respond failed", "error", err)
+					log.Error("Failed to forward downstream response")
 				}
 
 			// Early terminate
@@ -213,7 +213,7 @@ func setupSipProxy(proxydst string, ip string) *gosip.Server {
 				m = m.Clone()
 				m.SetDestination(dst)
 				if err := client.WriteRequest(m); err != nil {
-					log.Error("Forward ACK failed", "error", err)
+					log.Error("Failed to forward transaction ACK")
 				}
 
 			case <-tx.Done():
@@ -277,7 +277,7 @@ func setupSipProxy(proxydst string, ip string) *gosip.Server {
 		cont.Address.UriParams.Add("transport", req.Transport())
 
 		if err := tx.Respond(res); err != nil {
-			log.Error("Sending REGISTER OK failed", "error", err)
+			log.Error("Failed to send REGISTER response")
 			return nil
 		}
 		return nil
@@ -295,14 +295,10 @@ func setupSipProxy(proxydst string, ip string) *gosip.Server {
 		forwarded := req.Clone()
 		forwarded.SetDestination(dst)
 		if err := client.WriteRequest(forwarded, gosip.ClientRequestAddVia); err != nil {
-			log.Error("Send failed", "error", err)
+			log.Error("Failed to forward ACK")
 			reply(tx, req, 500, "")
 		}
 		return nil
-	}
-
-	var cancelHandler = func(ctx context.Context, req *sip.Request, tx sip.ServerTransaction) error {
-		return route(ctx, req, tx)
 	}
 
 	var byeHandler = func(ctx context.Context, req *sip.Request, tx sip.ServerTransaction) error {
@@ -312,7 +308,6 @@ func setupSipProxy(proxydst string, ip string) *gosip.Server {
 	srv.OnRegister(registerHandler)
 	srv.OnInvite(inviteHandler)
 	srv.OnAck(ackHandler)
-	srv.OnCancel(cancelHandler)
 	srv.OnBye(byeHandler)
 	return srv
 }
