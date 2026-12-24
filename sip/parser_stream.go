@@ -35,10 +35,8 @@ type ParserStream struct {
 	msg           Message
 	headerBuf     []Header
 	contentLength *ContentLengthHeader
-	contentOff    int
 	headerBytes   int
 	headerCount   int
-	body          []byte
 }
 
 func (p *ParserStream) reset() {
@@ -50,10 +48,8 @@ func (p *ParserStream) reset() {
 	}
 	p.headerBuf = p.headerBuf[:0]
 	p.contentLength = nil
-	p.contentOff = 0
 	p.headerBytes = 0
 	p.headerCount = 0
-	p.body = nil
 }
 
 // Reset the parser and the internal buffer.
@@ -153,7 +149,7 @@ func (p *ParserStream) ParseNext() (Message, int, error) {
 	} else if errors.Is(err, io.ErrUnexpectedEOF) {
 		// The message is incomplete, so everything still buffered belongs to it:
 		// totalRead counts what has already been drained into the message, and
-		// buf holds a line that has not terminated yet. Neither pool is bounded
+		// buf holds an incomplete line or body. Neither pool is bounded
 		// on its own. Headers streamed in complete lines drain as they arrive and
 		// keep buf near empty while the message grows without limit; a line that
 		// never terminates does the reverse. Only their sum bounds the peer.
@@ -242,21 +238,17 @@ func (p *ParserStream) parseSingle() error {
 		if uint64(p.totalRead)+uint64(contentLength) > uint64(p.p.MaxMessageLength) {
 			return ErrMessageTooLarge
 		}
-		p.body = make([]byte, int(contentLength))
 		p.state = stateContent
 		fallthrough
 	case stateContent:
-		body := p.body
-		contentLength := len(body)
-
-		n = copy(body[p.contentOff:], p.buf.Bytes())
-		p.advance(n)
-		p.contentOff += n
-
-		if p.contentOff < contentLength {
+		// RFC 3261 §18.3. Buffer only received bytes until the body is complete.
+		// SetBody copies it.
+		contentLength := int(*p.contentLength)
+		if p.buf.Len() < contentLength {
 			return io.ErrUnexpectedEOF
 		}
-		p.msg.SetBody(body)
+		p.msg.SetBody(p.buf.Bytes()[:contentLength])
+		p.advance(contentLength)
 		p.state = -1
 		return nil
 	default:

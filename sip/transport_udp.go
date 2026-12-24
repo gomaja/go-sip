@@ -12,11 +12,13 @@ import (
 	"sync"
 	"time"
 
+	"github.com/gomaja/go-sip/internal/loglimit"
 	"golang.org/x/sync/semaphore"
 )
 
 // TransportUDP implements the UDP transport.
 type TransportUDP struct {
+	parseError loglimit.Counter
 	// listener *net.UDPConn
 	parser          *Parser
 	pool            *ConnectionPool
@@ -241,7 +243,9 @@ func (t *TransportUDP) parseAndHandle(data []byte, src string, handler MessageHa
 
 	msg, err := t.parser.ParseSIP(data) //Very expensive operation
 	if err != nil {
-		t.log.Debug("failed to parse", "transport", t.Network(), "raddr", src, "bytes", len(data), "error", fmt.Sprintf("%T", err))
+		if n := t.parseError.Record(); n > 0 {
+			t.log.Debug("failed to parse", "transport", t.Network(), "raddr", src, "bytes", len(data), "error", fmt.Sprintf("%T", err), "count", n)
+		}
 		return
 	}
 

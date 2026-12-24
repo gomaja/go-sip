@@ -12,10 +12,14 @@ import (
 	"net/netip"
 	"sync"
 	"time"
+
+	"github.com/gomaja/go-sip/internal/loglimit"
 )
 
 // TransportTCP implements the TCP transport.
 type TransportTCP struct {
+	parseError      loglimit.Counter
+	readError       loglimit.Counter
 	transport       string
 	parser          *Parser
 	log             *slog.Logger
@@ -290,7 +294,9 @@ func (t *TransportTCP) readConnection(conn *TCPConnection, laddr string, raddr s
 				return
 			}
 
-			t.log.Error("Read error", "error", fmt.Sprintf("%T", err))
+			if n := t.readError.Record(); n > 0 {
+				t.log.Error("Read error", "error", fmt.Sprintf("%T", err), "count", n)
+			}
 			return
 		}
 
@@ -345,7 +351,9 @@ func (t *TransportTCP) parseStream(par *ParserStream, data []byte, src string, h
 		if errors.Is(err, ErrParseSipPartial) {
 			return nil
 		}
-		t.log.Debug("failed to parse", "transport", t.Network(), "raddr", src, "bytes", len(data), "error", fmt.Sprintf("%T", err))
+		if n := t.parseError.Record(); n > 0 {
+			t.log.Debug("failed to parse", "transport", t.Network(), "raddr", src, "bytes", len(data), "error", fmt.Sprintf("%T", err), "count", n)
+		}
 		return err
 	}
 	return nil
@@ -358,7 +366,7 @@ type streamAdmission struct {
 	mu              sync.Mutex
 	active, inbound int
 	byIP            map[netip.Addr]int
-	warning         limitWarning
+	warning         loglimit.Counter
 }
 
 func (a *streamAdmission) reserve(limit, perIP, reserved int, peer net.Addr) (func(), bool) {
@@ -413,7 +421,7 @@ func (t *TransportTCP) reserveInbound(peer net.Addr) (func(), bool) {
 }
 
 func (a *streamAdmission) warn(log *slog.Logger, network string) {
-	if count := a.warning.record(); count > 0 {
+	if count := a.warning.Record(); count > 0 {
 		if log == nil {
 			log = DefaultLogger()
 		}

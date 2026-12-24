@@ -18,6 +18,7 @@ import (
 
 	"github.com/gobwas/ws"
 	"github.com/gobwas/ws/wsutil"
+	"github.com/gomaja/go-sip/internal/loglimit"
 )
 
 var (
@@ -28,12 +29,15 @@ var (
 
 // TransportWS implements the WebSocket transport.
 type TransportWS struct {
-	parser      *Parser
-	log         *slog.Logger
-	transport   string
-	readFilter  TransportReadFilter
-	tracer      SIPTracer
-	writePolicy *outboundPolicy
+	parseError   loglimit.Counter
+	readError    loglimit.Counter
+	upgradeError loglimit.Counter
+	parser       *Parser
+	log          *slog.Logger
+	transport    string
+	readFilter   TransportReadFilter
+	tracer       SIPTracer
+	writePolicy  *outboundPolicy
 	// BaseDialer is copied for every outbound TCP connection.
 	BaseDialer *net.Dialer
 	// RFC 3261 §26.1.5: zero initializes to 10-second handshake/message budgets
@@ -55,6 +59,10 @@ type TransportWS struct {
 	MaxMessageSize int
 	// HandshakePath restricts inbound HTTP paths and sets the default outbound path.
 	HandshakePath string
+	// CheckOrigin optionally authorizes an incoming WS or WSS upgrade. The
+	// origin is empty when omitted. A nil hook permits all origins. Configure
+	// before serving and expect concurrent calls from different connections.
+	CheckOrigin func(origin string, raddr net.Addr) bool
 	// PingInterval enables RFC 6455 §5.5.2 pings; PongTimeout defaults to ten seconds.
 	PingInterval time.Duration
 	PongTimeout  time.Duration
@@ -217,7 +225,7 @@ func (t *TransportWS) Serve(l net.Listener, handler MessageHandler) error {
 			}
 			err := conn.SetDeadline(deadline)
 			if err == nil {
-				upgrader := t.upgrader()
+				upgrader := t.upgrader(conn.RemoteAddr())
 				_, err = upgrader.Upgrade(conn)
 			}
 			if err == nil {
@@ -225,7 +233,9 @@ func (t *TransportWS) Serve(l net.Listener, handler MessageHandler) error {
 				err = conn.SetDeadline(time.Time{})
 			}
 			if err != nil {
-				log.Error("Fail to upgrade", "error", fmt.Sprintf("%T", err))
+				if n := t.upgradeError.Record(); n > 0 {
+					log.Error("Fail to upgrade", "error", fmt.Sprintf("%T", err), "count", n)
+				}
 				if err := conn.Close(); err != nil {
 					log.Error("Closing connection failed", "error", err)
 				}
@@ -237,9 +247,17 @@ func (t *TransportWS) Serve(l net.Listener, handler MessageHandler) error {
 	}
 }
 
+// A panic in the application's policy rejects that peer only.
+func (t *TransportWS) originAllowed(origin string, raddr net.Addr) (ok bool) {
+	_ = callHandler(t.log, "WebSocket origin", func() { ok = t.CheckOrigin(origin, raddr) })
+	return ok
+}
+
 // RFC 7118 §4.1 requires negotiating the case-sensitive "sip" subprotocol.
-func (t *TransportWS) upgrader() ws.Upgrader {
+func (t *TransportWS) upgrader(raddr net.Addr) ws.Upgrader {
 	selected := false
+	var origin string
+	var seenOrigin, duplicateOrigin bool
 	return ws.Upgrader{
 		Protocol: func(protocol []byte) bool {
 			if bytes.Equal(protocol, []byte("sip")) {
@@ -261,7 +279,20 @@ func (t *TransportWS) upgrader() ws.Upgrader {
 			}
 			return nil
 		},
+		OnHeader: func(key, value []byte) error {
+			if t.CheckOrigin != nil && bytes.EqualFold(key, []byte("Origin")) {
+				// RFC 6454 §7.3 permits at most one Origin field.
+				duplicateOrigin = seenOrigin
+				seenOrigin = true
+				origin = string(value)
+			}
+			return nil
+		},
 		OnBeforeUpgrade: func() (ws.HandshakeHeader, error) {
+			// RFC 6455 §§4.2.2, 10.2. Check before sending the 101 response.
+			if t.CheckOrigin != nil && (duplicateOrigin || !t.originAllowed(origin, raddr)) {
+				return nil, ws.RejectConnectionError(ws.RejectionStatus(http.StatusForbidden), ws.RejectionReason("Forbidden"))
+			}
 			if !selected {
 				return nil, ws.RejectConnectionError(ws.RejectionStatus(http.StatusBadRequest), ws.RejectionReason("SIP WebSocket subprotocol required"))
 			}
@@ -312,7 +343,9 @@ func (t *TransportWS) readConnection(conn *WSConnection, laddr string, raddr str
 				return
 			}
 
-			t.log.Error("Got TCP error", "error", fmt.Sprintf("%T", err))
+			if n := t.readError.Record(); n > 0 {
+				t.log.Error("Got TCP error", "error", fmt.Sprintf("%T", err), "count", n)
+			}
 			return
 		}
 
@@ -376,7 +409,9 @@ func (t *TransportWS) parseMessage(data []byte, src string, handler MessageHandl
 	// declared body within this WebSocket message.
 	msg, _, err := t.parser.Parse(data, false)
 	if err != nil {
-		t.log.Debug("failed to parse", "transport", t.Network(), "raddr", src, "bytes", len(data), "error", fmt.Sprintf("%T", err))
+		if n := t.parseError.Record(); n > 0 {
+			t.log.Debug("failed to parse", "transport", t.Network(), "raddr", src, "bytes", len(data), "error", fmt.Sprintf("%T", err), "count", n)
+		}
 		return err
 	}
 

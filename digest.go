@@ -157,6 +157,8 @@ func (d *DigestClient) sign(req *sip.Request, header string, chal *digest.Challe
 	return sip.NewHeader(header, cred.String()), nil
 }
 
+// RFC 8760 §2.4 permits local policy to override the first supported
+// challenge. Within each realm we prefer the strongest supported algorithm.
 func digestRank(algorithm string, allowMD5 bool) int {
 	switch strings.ToUpper(algorithm) {
 	case "SHA-512-256":

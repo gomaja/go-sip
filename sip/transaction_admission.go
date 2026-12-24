@@ -3,7 +3,6 @@ package sip
 import (
 	"net/netip"
 	"sync"
-	"time"
 )
 
 // WithServerTransactionLimits limits live server transactions, including setup
@@ -29,27 +28,6 @@ func sourceIP(source string) netip.Addr {
 		return netip.PrefixFrom(ip, 64).Masked().Addr()
 	}
 	return ip
-}
-
-// Keep one counter per limit, independent of the number of sources.
-// The caller logs outside the admission and counter locks.
-type limitWarning struct {
-	mu      sync.Mutex
-	last    time.Time
-	dropped int
-}
-
-func (w *limitWarning) record() int {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	w.dropped++
-	now := time.Now()
-	if now.Sub(w.last) < time.Minute {
-		return 0
-	}
-	count := w.dropped
-	w.last, w.dropped = now, 0
-	return count
 }
 
 // Caller owns serverTransactions.mu. Both setup and published transactions
@@ -79,7 +57,9 @@ func (txl *TransactionLayer) atCapacity(req *Request, target *ServerTx, perIP bo
 					defer target.cancelReplyPending.Store(false)
 					_ = callHandler(txl.log, "stateless CANCEL", func() {
 						if err := txl.writeStateless(req, res); err != nil {
-							txl.log.Error("Failed to send stateless CANCEL response")
+							if n := txl.statelessError.Record(); n > 0 {
+								txl.log.Error("Failed to send stateless CANCEL response", "count", n)
+							}
 						}
 					})
 				}()
@@ -88,7 +68,7 @@ func (txl *TransactionLayer) atCapacity(req *Request, target *ServerTx, perIP bo
 		}
 	}
 	if perIP {
-		if count := txl.sourceWarning.record(); count > 0 {
+		if count := txl.sourceWarning.Record(); count > 0 {
 			txl.log.Warn("SIP source transaction limit reached", "count", count)
 		}
 		return nil
@@ -106,11 +86,13 @@ type ackKey struct {
 }
 
 func dialogAckKey(m Message) (ackKey, bool) {
-	if m.CallID() == nil || m.From() == nil || m.To() == nil || m.CSeq() == nil {
+	var k ackKey
+	cseq := m.CSeq()
+	if cseq == nil || getDialogIDFromMessage(m, &k.callID, &k.to, &k.from) != nil {
 		return ackKey{}, false
 	}
-	k := ackKey{m.CallID().Value(), m.From().Params.GetOr("tag", ""), m.To().Params.GetOr("tag", ""), m.CSeq().SeqNo}
-	return k, k.from != "" && k.to != ""
+	k.seq = cseq.SeqNo
+	return k, true
 }
 
 // Independent lock: the store can enter a transaction while matching

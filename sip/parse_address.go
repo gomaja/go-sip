@@ -108,6 +108,22 @@ func parseAddressValueLimit(s string, uri *Uri, params *HeaderParams, limit int)
 	return display, nil
 }
 
+// RFC 3261 §§7.3.1, 19.3, 25.1. A tag is optional in the address grammar but,
+// when present, must be an unquoted, nonempty token.
+func addressTag(params HeaderParams) (string, error) {
+	var tag string
+	for _, p := range params {
+		if !strings.EqualFold(p.K, "tag") {
+			continue
+		}
+		if tag != "" || !validToken(p.V) {
+			return "", fmt.Errorf("invalid or duplicate address tag")
+		}
+		tag = p.V
+	}
+	return tag, nil
+}
+
 // headerParserTo generates ToHeader
 func headerParserTo(headerName []byte, headerText string) (header Header, err error) {
 	h := &ToHeader{}
@@ -131,7 +147,8 @@ func parseToHeader(headerText string, h *ToHeader) error {
 		)
 		return err
 	}
-	return nil
+	_, err = addressTag(h.Params)
+	return err
 }
 
 // headerParserFrom generates FromHeader
@@ -145,7 +162,6 @@ func parseFromHeader(headerText string, h *FromHeader) error {
 
 	h.Params = nil
 	h.DisplayName, err = parseAddressValueUnlimited(headerText, &h.Address, &h.Params)
-	// h.DisplayName, h.Address, h.Params, err = parseAddressValueUnlimited(headerText)
 	if err != nil {
 		return err
 	}
@@ -158,7 +174,8 @@ func parseFromHeader(headerText string, h *FromHeader) error {
 		)
 		return err
 	}
-	return nil
+	_, err = addressTag(h.Params)
+	return err
 }
 
 func headerParserContact(headerName []byte, headerText string) (header Header, err error) {

@@ -73,7 +73,8 @@ func unmarshalHeaderParamsContext(s string, separator rune, ending rune, p *Head
 		}
 		value = trimSWS(value)
 		viaReceived := via && strings.EqualFold(key, "received") && isIPV6(value)
-		if strings.HasPrefix(value, "\"") {
+		isQuoted := strings.HasPrefix(value, "\"")
+		if isQuoted {
 			value, err = unquoteString(value)
 			if err != nil {
 				return n, err
@@ -81,14 +82,11 @@ func unmarshalHeaderParamsContext(s string, separator rune, ending rune, p *Head
 		} else if hasValue && !validGenericParamValue(value) && !viaReceived {
 			return n, fmt.Errorf("invalid parameter value")
 		}
-		if !hasValue {
-			value = ""
-		}
 		lower := strings.ToLower(key)
 		if seen[lower] {
 			duplicate = true
 		} else if p != nil {
-			p.Add(key, value)
+			p.set(headerParam(key, value, isQuoted))
 		}
 		seen[lower] = true
 	}

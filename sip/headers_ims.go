@@ -199,40 +199,56 @@ func parsePChargingVector(s string) (*PChargingVectorHeader, error) {
 		return nil, err
 	}
 	h := &PChargingVectorHeader{Params: p}
-	v, ok := p.Get("icid-value")
-	if !ok || v == "" || len(p) == 0 || !strings.EqualFold(p[0].K, "icid-value") {
+	// RFC 7315 §5.6. A gen-value can be an empty quoted-string.
+	if len(p) == 0 || !strings.EqualFold(p[0].K, "icid-value") || !p[0].HasValue() {
 		return nil, fmt.Errorf("P-Charging-Vector requires leading icid-value")
 	}
-	h.ICIDValue = v
-	h.Params.Remove("icid-value")
-	if v, ok := p.Get("icid-generated-at"); ok {
+	if v, ok := h.Params.Get("icid-generated-at"); ok {
 		if !imsHost(v) || !imsHost(extParamRaw(s, "icid-generated-at")) {
 			return nil, fmt.Errorf("invalid icid-generated-at host")
 		}
 		h.ICIDGeneratedAt = v
 		h.Params.Remove("icid-generated-at")
 	}
-	h.OrigIOI = h.Params.GetOr("orig-ioi", "")
-	h.Params.Remove("orig-ioi")
-	h.TermIOI = h.Params.GetOr("term-ioi", "")
-	h.Params.Remove("term-ioi")
+	// Keep explicitly empty values in Params so absence remains distinguishable
+	// without changing the public string fields.
+	for _, field := range []struct {
+		name string
+		dst  *string
+	}{{"icid-value", &h.ICIDValue}, {"orig-ioi", &h.OrigIOI}, {"term-ioi", &h.TermIOI}} {
+		if i := h.Params.index(field.name); i >= 0 {
+			kv := h.Params[i]
+			if !kv.HasValue() {
+				return nil, fmt.Errorf("%s requires a value", field.name)
+			}
+			*field.dst = kv.Value()
+			if *field.dst != "" {
+				h.Params.Remove(field.name)
+			}
+		}
+	}
 	return h, nil
 }
 func imsHost(s string) bool {
 	var u Uri
 	return ParseUri("sip:"+s, &u) == nil && u.User == "" && u.Port == 0 && len(u.UriParams) == 0 && len(u.Headers) == 0
 }
+
 func (h *PChargingVectorHeader) chargingVectorValue() string {
-	p := HeaderParams{{K: "icid-value", V: h.ICIDValue}}
+	var p HeaderParams
+	addValue := func(key, value string) {
+		if value != "" {
+			p.Add(key, value)
+		} else if i := h.Params.index(key); i >= 0 {
+			p = append(p, h.Params[i])
+		}
+	}
+	addValue("icid-value", h.ICIDValue)
 	if h.ICIDGeneratedAt != "" {
 		p.Add("icid-generated-at", h.ICIDGeneratedAt)
 	}
-	if h.OrigIOI != "" {
-		p.Add("orig-ioi", h.OrigIOI)
-	}
-	if h.TermIOI != "" {
-		p.Add("term-ioi", h.TermIOI)
-	}
+	addValue("orig-ioi", h.OrigIOI)
+	addValue("term-ioi", h.TermIOI)
 	for _, kv := range h.Params {
 		if !p.Has(kv.K) {
 			p = append(p, kv)
@@ -263,25 +279,25 @@ func parsePChargingAddresses(s string) (*PChargingFunctionAddressesHeader, error
 			kv := p[0]
 			switch strings.ToLower(kv.K) {
 			case "ccf":
-				if kv.V == "" {
+				if !kv.HasValue() {
 					return nil, fmt.Errorf("empty ccf")
 				}
-				v.CCF = append(v.CCF, kv.V)
+				v.CCF = append(v.CCF, kv.Value())
 			case "ecf":
-				if kv.V == "" {
+				if !kv.HasValue() {
 					return nil, fmt.Errorf("empty ecf")
 				}
-				v.ECF = append(v.ECF, kv.V)
+				v.ECF = append(v.ECF, kv.Value())
 			case "ccf-2":
-				if kv.V == "" {
+				if !kv.HasValue() {
 					return nil, fmt.Errorf("empty ccf-2")
 				}
-				v.CCF2 = append(v.CCF2, kv.V)
+				v.CCF2 = append(v.CCF2, kv.Value())
 			case "ecf-2":
-				if kv.V == "" {
+				if !kv.HasValue() {
 					return nil, fmt.Errorf("empty ecf-2")
 				}
-				v.ECF2 = append(v.ECF2, kv.V)
+				v.ECF2 = append(v.ECF2, kv.Value())
 			default:
 				v.Params = append(v.Params, kv)
 			}
@@ -295,16 +311,16 @@ func (h *PChargingFunctionAddressesHeader) chargingAddressesValue() string {
 	for _, v := range h.Values {
 		var p HeaderParams
 		for _, s := range v.CCF {
-			p = append(p, HeaderKV{K: "ccf", V: s})
+			p = append(p, headerParam("ccf", s, s == ""))
 		}
 		for _, s := range v.ECF {
-			p = append(p, HeaderKV{K: "ecf", V: s})
+			p = append(p, headerParam("ecf", s, s == ""))
 		}
 		for _, s := range v.CCF2 {
-			p = append(p, HeaderKV{K: "ccf-2", V: s})
+			p = append(p, headerParam("ccf-2", s, s == ""))
 		}
 		for _, s := range v.ECF2 {
-			p = append(p, HeaderKV{K: "ecf-2", V: s})
+			p = append(p, headerParam("ecf-2", s, s == ""))
 		}
 		p = append(p, v.Params...)
 		groups = append(groups, p.ToString(';'))
@@ -341,7 +357,7 @@ func (h *PAccessNetworkInfoHeader) accessNetworkValue() string {
 		s := v.AccessType
 		for _, kv := range v.Params {
 			if strings.EqualFold(kv.K, "dvb-rcs2-node-id") || strings.EqualFold(kv.K, "local-time-zone") {
-				s += ";" + kv.K + "=" + QuoteString(kv.V)
+				s += ";" + kv.K + "=" + QuoteString(kv.Value())
 			} else {
 				s += ";" + (HeaderParams{kv}).ToString(';')
 			}

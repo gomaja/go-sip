@@ -15,6 +15,7 @@ import (
 
 	"github.com/gobwas/ws"
 	"github.com/gobwas/ws/wsutil"
+	"github.com/gomaja/go-sip/internal/loglimit"
 	"github.com/stretchr/testify/require"
 )
 
@@ -439,13 +440,13 @@ func TestInboundIPv6PrefixLimit(t *testing.T) {
 
 func TestLimitWarningAggregatesDrops(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		var warning limitWarning
-		require.Equal(t, 1, warning.record())
+		var warning loglimit.Counter
+		require.Equal(t, 1, warning.Record())
 		for range 10 {
-			require.Zero(t, warning.record())
+			require.Zero(t, warning.Record())
 		}
 		time.Sleep(time.Minute)
-		require.Equal(t, 11, warning.record())
-		require.Zero(t, warning.record())
+		require.Equal(t, 11, warning.Record())
+		require.Zero(t, warning.Record())
 	})
 }
