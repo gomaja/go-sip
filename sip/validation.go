@@ -178,12 +178,12 @@ func validateFields(v reflect.Value) error {
 }
 
 // RFC 3261 §§7, 20.14, 25.1: check before emitting any start line or header.
-func (msg *MessageData) validateHeaders() error {
+func (msg *MessageData) validateHeaders(method RequestMethod) error {
 	if !isSIPVersion(msg.SipVersion) {
 		return errors.New("invalid SIP version")
 	}
 	lengths := 0
-	parsers := DefaultHeadersParser()
+	wildcard := false
 	for _, h := range msg.headerOrder {
 		if h == nil {
 			return errors.New("nil header")
@@ -196,19 +196,35 @@ func (msg *MessageData) validateHeaders() error {
 				return err
 			}
 		}
-		if !validToken(h.Name()) || invalidWireText(h.Value()) {
+		name, value := h.Name(), h.Value()
+		if !validToken(name) || invalidWireText(value) {
 			return errors.New("invalid header name or value")
 		}
-		if parsers[CanonicalHeaderName(h.Name())] != nil {
-			if _, err := HeadersParser(parsers).ParseHeader(nil, []byte(h.Name()+": "+h.Value())); err != nil {
+		key := CanonicalHeaderName(name)
+		if key == "contact" && trimSWS(value) == "*" {
+			wildcard = true
+		}
+		if validationParsers[key] != nil {
+			if _, err := validationParsers.ParseHeader(nil, []byte(name+": "+value)); err != nil {
 				return fmt.Errorf("%s: %w", h.Name(), err)
 			}
 		}
-		if CanonicalHeaderName(h.Name()) == "content-length" {
+		if key == "content-length" {
 			lengths++
 			if lengths > 1 {
 				return ErrDuplicateContentLength
 			}
+		}
+	}
+	if wildcard {
+		// RFC 3261 §§10.2.2, 10.3 step 6: remove all bindings with a
+		// single wildcard Contact and an explicit zero expiration.
+		expires := msg.GetHeaders("Expires")
+		if method != REGISTER || len(msg.GetHeaders("Contact")) != 1 || len(expires) != 1 {
+			return errors.New("wildcard Contact requires REGISTER with one Contact and Expires: 0")
+		}
+		if n, err := strconv.ParseUint(trimSWS(expires[0].Value()), 10, 32); err != nil || n != 0 {
+			return errors.New("wildcard Contact requires Expires: 0")
 		}
 	}
 	return nil
@@ -234,7 +250,7 @@ func (req *Request) Validate() error {
 	if err := parseURI(req.Recipient.String(), &uri, 0, false); err != nil {
 		return fmt.Errorf("request URI: %w", err)
 	}
-	return req.validateHeaders()
+	return req.validateHeaders(req.Method)
 }
 
 func (res *Response) Validate() error {
@@ -244,7 +260,7 @@ func (res *Response) Validate() error {
 	if res.StatusCode < 100 || res.StatusCode > 699 || invalidWireText(res.Reason) {
 		return errors.New("invalid response status or reason")
 	}
-	return res.validateHeaders()
+	return res.validateHeaders("")
 }
 
 func (msg *MessageData) marshal(startLine string) []byte {

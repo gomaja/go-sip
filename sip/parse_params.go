@@ -20,6 +20,9 @@ func unmarshalHeaderParamsContext(s string, separator rune, ending rune, p *Head
 		return 0, fmt.Errorf("invalid parameter delimiter")
 	}
 	n := len(s)
+	if n == 0 {
+		return 0, nil
+	}
 	quoted, escaped := false, false
 	for i := 0; i < len(s); i++ {
 		c := s[i]
@@ -47,21 +50,30 @@ func unmarshalHeaderParamsContext(s string, separator rune, ending rune, p *Head
 			break
 		}
 	}
-	parts, err := splitQuoted(s[:n], byte(separator))
-	if err != nil {
-		return n, err
+	// Detect unfinished quotes before updating caller-owned parameters.
+	if quoted {
+		return n, fmt.Errorf("unterminated quoted string")
+	}
+	var existing HeaderParams
+	if p != nil {
+		existing = *p
 	}
 	count := 0
 	seen := make(map[string]bool)
 	duplicate := false
-	for i, part := range parts {
-		part = trimSWS(part)
+	for rest := s[:n]; rest != ""; {
+		i, err := quotedBoundary(rest, byte(separator))
+		if err != nil {
+			return n, err
+		}
+		part := trimSWS(rest[:i])
 		if part == "" {
-			if i == len(parts)-1 {
-				continue
+			if i == len(rest) {
+				break
 			}
 			return n, fmt.Errorf("empty parameter")
 		}
+		rest = rest[min(i+1, len(rest)):]
 		count++
 		if limit > 0 && count > limit {
 			return n, ErrTooManyHeaderParams
@@ -86,7 +98,14 @@ func unmarshalHeaderParamsContext(s string, separator rune, ending rune, p *Head
 		if seen[lower] {
 			duplicate = true
 		} else if p != nil {
-			p.set(headerParam(key, value, isQuoted))
+			// New names are unique in this section. Only entries supplied
+			// by the caller can need an in-place update.
+			kv := headerParam(key, value, isQuoted)
+			if i := existing.index(key); i >= 0 {
+				(*p)[i].V = kv.V
+			} else {
+				*p = append(*p, kv)
+			}
 		}
 		seen[lower] = true
 	}

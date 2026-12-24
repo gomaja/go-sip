@@ -68,7 +68,7 @@ func parseViaHeader(text string, h *ViaHeader) error {
 		h.Host, port, hasPort = strings.Cut(sentBy, ":")
 		h.Host = trimSWS(h.Host)
 		port = trimSWS(port)
-		if !validViaHost(h.Host) {
+		if !validURIHost(h.Host) {
 			return fmt.Errorf("invalid Via host %q", h.Host)
 		}
 		if hasPort && port == "" {
@@ -94,32 +94,6 @@ func parseViaHeader(text string, h *ViaHeader) error {
 		return errComaDetected(boundary)
 	}
 	return nil
-}
-
-func validViaHost(host string) bool {
-	if host == "" {
-		return false
-	}
-	if addr, err := netip.ParseAddr(host); err == nil {
-		return addr.Is4()
-	}
-	// RFC 3261 §25.1 hostname: dot-separated labels, with a final top label
-	// beginning with an alphabetic character. A single trailing dot is allowed.
-	host = strings.TrimSuffix(host, ".")
-	labels := strings.Split(host, ".")
-	for _, label := range labels {
-		if label == "" || label[0] == '-' || label[len(label)-1] == '-' {
-			return false
-		}
-		for i := 0; i < len(label); i++ {
-			c := label[i]
-			if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9') && c != '-' {
-				return false
-			}
-		}
-	}
-	c := labels[len(labels)-1][0]
-	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
 }
 
 func viaToken(s string) bool {

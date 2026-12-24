@@ -508,3 +508,66 @@ func TestSessionTimerReinviteRejectedAtRespond(t *testing.T) {
 	require.NoError(t, s.Context().Err())
 	require.Equal(t, sip.DialogStateConfirmed, s.LoadState())
 }
+
+func TestSessionTimerWireMinimum(t *testing.T) {
+	req := timerInvite(t)
+	req.AppendHeader(sip.NewHeader("Supported", "timer"))
+	req.AppendHeader(sip.NewHeader("x", "60"))
+	cfg := SessionTimerConfig{MinSE: time.Millisecond, SessionExpires: time.Second}
+	_, res := NegotiateSessionTimer(req, cfg)
+	require.NotNil(t, res)
+	require.Equal(t, 422, res.StatusCode)
+	require.EqualValues(t, 90, res.MinSE().DeltaSeconds)
+	res.ReplaceHeader(sip.NewHeader("Min-SE", "89"))
+	retry, err := RetrySessionTimer(req, res)
+	require.NoError(t, err)
+	require.EqualValues(t, 90, retry.MinSE().DeltaSeconds)
+	require.EqualValues(t, 90, retry.SessionExpires().DeltaSeconds)
+	req.RemoveHeader("x")
+	n, rejected := NegotiateSessionTimer(req, cfg)
+	require.Nil(t, rejected)
+	require.Equal(t, 90*time.Second, n.SessionExpires)
+	ok := sip.NewResponseFromRequest(req, 200, "OK", nil)
+	ok.AppendHeader(sip.NewHeader("Min-SE", "120"))
+	n.Apply(ok)
+	require.Nil(t, ok.GetHeader("Min-SE"))
+	require.EqualValues(t, 90, ok.SessionExpires().DeltaSeconds)
+	req.AppendHeader(sip.NewHeader("Min-SE", "89"))
+	n, rejected = NegotiateSessionTimer(req, cfg)
+	require.Nil(t, rejected)
+	require.Equal(t, 90*time.Second, n.MinSE)
+	require.Equal(t, 90*time.Second, n.SessionExpires)
+}
+
+func TestSessionTimerResponseRefresherChoice(t *testing.T) {
+	d := testTimerDialog(t)
+	c, err := NewSessionTimerController(d, SessionTimerNegotiation{Enabled: true, SessionExpires: 180 * time.Second, Refresher: "uas"}, "uac", nil, func(context.Context) error { return nil })
+	require.NoError(t, err)
+	defer func() { c.Stop(); waitTimerDone(t, c) }()
+	for _, tc := range []struct {
+		support           bool
+		request, response string
+		allowed           bool
+	}{
+		{true, "uac", "uas", false}, {true, "uas", "uac", false},
+		{false, "", "uac", false}, {true, "", "uas", true},
+		{true, "", "uac", true}, {true, "uac", "uac", true},
+	} {
+		req := timerInvite(t)
+		req.Method = sip.UPDATE
+		if tc.support {
+			req.AppendHeader(sip.NewHeader("Supported", "timer"))
+		}
+		req.AppendHeader(&sip.SessionExpiresHeader{DeltaSeconds: 180, Refresher: tc.request})
+		res := sip.NewResponseFromRequest(req, 200, "OK", nil)
+		res.AppendHeader(&sip.SessionExpiresHeader{DeltaSeconds: 120, Refresher: tc.response})
+		got, err := d.prepareSessionTimerResponse(req, res)
+		if !tc.allowed {
+			require.Error(t, err, "%+v", tc)
+			require.Nil(t, got)
+			continue
+		}
+		require.NoError(t, err)
+		require.Equal(t, tc.response, got.SessionExpires().Refresher)
+	}
+}

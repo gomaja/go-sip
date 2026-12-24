@@ -58,7 +58,7 @@ func (t *TransportWSS) CreateConnection(ctx context.Context, laddr Addr, raddr A
 		return nil, fmt.Errorf("remote address IP not resolved")
 	}
 
-	conn, err := t.pool.addSingleflightContext(ctx, raddr, laddr, t.connectionReuse, false, func() (Connection, error) {
+	conn, err := t.pool.addSingleflightContext(ctx, raddr, laddr, t.connectionReuse, false, func(ctx context.Context) (Connection, error) {
 		release, ok := t.reserve()
 		if !ok {
 			return nil, ErrStreamAdmission

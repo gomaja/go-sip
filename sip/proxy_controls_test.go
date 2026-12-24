@@ -54,3 +54,16 @@ func TestProxyLoopAndMaxForwards(t *testing.T) {
 	*req.MaxForwards() = 0
 	require.ErrorIs(t, DecrementMaxForwards(req), ErrTooManyHops)
 }
+
+func TestProxyLoopIPv6SentBy(t *testing.T) {
+	req := testCreateNonInvite(t, "INVITE", "TCP", "loop-v6")
+	req.Via().Host = "2001:0db8:0:0:0:0:0:1"
+	branch, err := NewProxyBranch(req, "target")
+	require.NoError(t, err)
+	req.Via().Params.Add("branch", branch)
+	for _, host := range []string{"2001:db8::1", "[2001:db8::1]", "2001:db8::2"} {
+		loop, err := ProxyLoopDetected(req, host, req.Via().Port, "target")
+		require.NoError(t, err)
+		require.Equal(t, host != "2001:db8::2", loop, host)
+	}
+}

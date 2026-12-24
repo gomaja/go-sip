@@ -109,7 +109,7 @@ func (t *TransportUDP) createConnection(ctx context.Context, laddr Addr, raddr A
 	laddrStr := laddr.String()
 	addr := raddr.String()
 
-	conn, err := t.pool.addSingleflightContext(ctx, raddr, laddr, t.connectionReuse, true, func() (Connection, error) {
+	conn, err := t.pool.addSingleflightContext(ctx, raddr, laddr, t.connectionReuse, true, func(ctx context.Context) (Connection, error) {
 		udpconn, err := lc.ListenPacket(ctx, protocol, laddrStr)
 		if err != nil {
 			return nil, err

@@ -191,7 +191,9 @@ func ProxyLoopDetected(req *Request, ownHost string, ownPort int, routingInputs 
 	}
 	for _, header := range req.GetHeaders("Via") {
 		via, ok := header.(*ViaHeader)
-		if !ok || !strings.EqualFold(via.Host, ownHost) {
+		// RFC 5393 §4.2.2: identify our sent-by even if a peer used
+		// another spelling of the same IPv6 address (RFC 5954 §4.2).
+		if !ok || !equalURIHost(via.Host, ownHost) {
 			continue
 		}
 		port := via.Port

@@ -473,3 +473,43 @@ func m1UpgradeSIP(conn net.Conn) (ws.Handshake, error) {
 	upgrader := ws.Upgrader{Protocol: func(protocol []byte) bool { return bytes.Equal(protocol, []byte("sip")) }}
 	return upgrader.Upgrade(conn)
 }
+
+func TestWSCloseCancelsPendingDial(t *testing.T) {
+	for _, reuse := range []bool{false, true} {
+		t.Run(map[bool]string{false: "direct", true: "shared"}[reuse], func(t *testing.T) {
+			tr := &TransportWS{connectionReuse: reuse}
+			tr.init(NewParser())
+			entered := make(chan struct{})
+			tr.DialerCreate = func(net.Addr) ws.Dialer {
+				return ws.Dialer{NetDial: func(ctx context.Context, _, _ string) (net.Conn, error) {
+					close(entered)
+					<-ctx.Done()
+					return nil, ctx.Err()
+				}}
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			done := make(chan error, 1)
+			go func() {
+				_, err := tr.CreateConnection(ctx, Addr{}, Addr{IP: net.IPv4(127, 0, 0, 1), Port: 5060}, nil)
+				done <- err
+			}()
+			select {
+			case <-entered:
+			case <-time.After(time.Second):
+				t.Fatal("dial never started")
+			}
+			if err := tr.Close(); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case err := <-done:
+				if !errors.Is(err, net.ErrClosed) || ctx.Err() != nil || tr.pool.Size() != 0 {
+					t.Fatalf("dial returned %v, caller %v, pool size %d", err, ctx.Err(), tr.pool.Size())
+				}
+			case <-time.After(time.Second):
+				t.Fatal("dial outlived transport shutdown")
+			}
+		})
+	}
+}

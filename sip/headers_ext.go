@@ -249,7 +249,10 @@ func parseMinSE(s string) (*MinSEHeader, error) {
 		return nil, err
 	}
 	n, err := extUint(main, 1<<32-1)
-	return &MinSEHeader{DeltaSeconds: n, Params: p}, err
+	if err != nil {
+		return nil, err
+	}
+	return &MinSEHeader{DeltaSeconds: n, Params: p}, nil
 }
 func parseRSeq(s string) (*RSeqHeader, error) {
 	n, err := extUint(trimSWS(s), maxCseq)
@@ -651,18 +654,22 @@ func (h *RecvInfoHeader) recvInfoValue() string {
 	return strings.Join(out, ", ")
 }
 func (h *FeatureCapsHeader) featureCapsValue() string {
-	out := make([]string, 0, len(h.Values))
-	for _, v := range h.Values {
-		s := "*"
+	var out strings.Builder
+	for i, v := range h.Values {
+		if i > 0 {
+			out.WriteString(", ")
+		}
+		out.WriteByte('*')
 		for _, kv := range v {
-			s += ";" + kv.K
+			out.WriteByte(';')
+			out.WriteString(kv.K)
 			if kv.HasValue() {
-				s += "=" + extFeatureQuote(kv.Value())
+				out.WriteByte('=')
+				out.WriteString(extFeatureQuote(kv.Value()))
 			}
 		}
-		out = append(out, s)
 	}
-	return strings.Join(out, ", ")
+	return out.String()
 }
 
 func extISUPLocation(s string) bool {
@@ -734,7 +741,7 @@ func extFeatureValue(raw, decoded string) bool {
 		}
 		return true
 	}
-	for _, v := range strings.Split(decoded, ",") {
+	for v := range strings.SplitSeq(decoded, ",") {
 		v = trimSWS(v)
 		v = strings.TrimPrefix(v, "!")
 		if v == "" {

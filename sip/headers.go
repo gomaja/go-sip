@@ -7,8 +7,6 @@ import (
 	"strings"
 )
 
-const ()
-
 // Header is a single SIP header.
 type Header interface {
 	// Name returns underlying header name.
@@ -53,6 +51,7 @@ type headers struct {
 
 	// CompactHeaders
 	CompactHeaders bool
+	seenRefs       uint16
 }
 
 func (hs *headers) String() string {
@@ -89,10 +88,21 @@ func (hs *headers) StringWrite(buffer io.StringWriter) {
 	_, _ = buffer.WriteString("\r\n")
 }
 
-// setHeaderRef should be always called when new header is added
-// it should point to TOPMOST header value
-// it creates fast access to header
+// RFC 3261 §§7.3.1, 7.3.3: the first occurrence wins, even when it
+// is a generic compact header waiting for lazy parsing. Track only the
+// names with cached pointers so append never scans the previous headers.
+var headerRefBits = map[string]uint16{
+	"via": 1 << 0, "from": 1 << 1, "to": 1 << 2, "call-id": 1 << 3,
+	"cseq": 1 << 4, "contact": 1 << 5, "route": 1 << 6, "record-route": 1 << 7,
+	"content-length": 1 << 8, "content-type": 1 << 9, "max-forwards": 1 << 10,
+}
+
 func (hs *headers) setHeaderRef(header Header) {
+	bit := headerRefBits[CanonicalHeaderName(header.Name())]
+	if bit == 0 || hs.seenRefs&bit != 0 {
+		return
+	}
+	hs.seenRefs |= bit
 	switch m := header.(type) {
 	case *ViaHeader:
 		hs.via = m
@@ -122,43 +132,25 @@ func (hs *headers) setHeaderRef(header Header) {
 // rebuildHeaderRefs makes every cached pointer follow the first wire occurrence,
 // including a generic compact-form header preceding a typed long-form header.
 func (hs *headers) rebuildHeaderRefs() {
-	hs.via = nil
-	hs.from = nil
-	hs.to = nil
-	hs.callid = nil
-	hs.contact = nil
-	hs.cseq = nil
-	hs.contentLength = nil
-	hs.contentType = nil
-	hs.route = nil
-	hs.recordRoute = nil
-	hs.maxForwards = nil
-	seen := make(map[string]bool)
+	*hs = headers{headerOrder: hs.headerOrder, CompactHeaders: hs.CompactHeaders}
 	for _, h := range hs.headerOrder {
-		name := CanonicalHeaderName(h.Name())
-		if seen[name] {
-			continue
-		}
-		seen[name] = true
 		hs.setHeaderRef(h)
 	}
 }
 
 // AppendHeader adds header at end of header list
 func (hs *headers) AppendHeader(header Header) {
-	first := hs.getHeader(CanonicalHeaderName(header.Name())) == nil
+	hs.setHeaderRef(header)
 	hs.headerOrder = append(hs.headerOrder, header)
-	if first {
-		hs.setHeaderRef(header)
-	}
 }
 
 // AppendHeaderAfter adds header after specified header. In case header does not exist normal AppendHeader is called
 // Use it only if you need it
 func (hs *headers) AppendHeaderAfter(header Header, name string) {
 	ind := -1
+	name = CanonicalHeaderName(name)
 	for i, h := range hs.headerOrder {
-		if CanonicalHeaderName(h.Name()) == CanonicalHeaderName(name) {
+		if CanonicalHeaderName(h.Name()) == name {
 			ind = i
 		}
 	}
@@ -194,8 +186,9 @@ func (hs *headers) PrependHeader(headers ...Header) {
 
 // ReplaceHeader replaces first header with same name
 func (hs *headers) ReplaceHeader(header Header) {
+	name := CanonicalHeaderName(header.Name())
 	for i, h := range hs.headerOrder {
-		if CanonicalHeaderName(h.Name()) == CanonicalHeaderName(header.Name()) {
+		if CanonicalHeaderName(h.Name()) == name {
 			hs.headerOrder[i] = header
 			hs.rebuildHeaderRefs()
 			break
@@ -227,7 +220,6 @@ func (hs *headers) GetHeaders(name string) []Header {
 // Use lower case to avoid allocs
 // Headers are pointers, always Clone them for change
 func (hs *headers) GetHeader(name string) Header {
-	name = CanonicalHeaderName(name)
 	return hs.getHeader(name)
 }
 
@@ -261,7 +253,7 @@ func (hs *headers) RemoveHeader(name string) bool {
 
 // CloneHeaders returns all cloned headers in slice.
 func (hs *headers) CloneHeaders() []Header {
-	hdrs := make([]Header, 0)
+	hdrs := make([]Header, 0, len(hs.headerOrder))
 	for _, h := range hs.headerOrder {
 		hdrs = append(hdrs, h.headerClone())
 	}
@@ -1226,6 +1218,9 @@ func parseHeaderLazy[T any, HP headerPointerReceiver[T]](hs *headers, f func(hea
 // and RFC 3515 §7, RFC 3841 §12, RFC 3892 §8, RFC 4028 §12.1,
 // RFC 6665 §7.3 and RFC 8224 §13.1 compact-form registrations.
 func CanonicalHeaderName(name string) string {
+	if lower := commonHeaderLower(name); lower != "" {
+		return lower
+	}
 	name = strings.ToLower(name)
 	switch name {
 	case "f":

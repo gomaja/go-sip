@@ -286,17 +286,18 @@ func BenchmarkIntegrationClientServer(t *testing.B) {
 
 	for i := range testCases {
 		tc := &testCases[i]
-		ua, _ := NewUA()
+		ua, err := NewUA()
+		require.NoError(t, err)
+		t.Cleanup(func() { testClose(t, ua) })
 		srv, err := NewServer(ua)
 		require.NoError(t, err)
 
 		srv.OnInvite(func(ctx context.Context, req *sip.Request, tx sip.ServerTransaction) error {
-			res := sip.NewResponseFromRequest(req, 200, "OK", nil)
-			if err := tx.Respond(res); err != nil {
-				t.Fatal(err)
-			}
-			<-tx.Done()
-			return nil
+			// This benchmark measures the first final response. Release the
+			// fixture's transaction instead of accumulating 64*T1 of accepted
+			// INVITEs (RFC 6026 §7.1) across benchmark calibration runs.
+			defer tx.Terminate()
+			return tx.Respond(sip.NewResponseFromRequest(req, 200, "OK", nil))
 		})
 
 		// Trick to make sure we are listening
@@ -366,9 +367,17 @@ func BenchmarkIntegrationClientServer(t *testing.B) {
 
 			t.RunParallel(func(p *testing.PB) {
 				// Build UAC
-				ua, _ := NewUA(WithTLSConfig(clientTLS))
+				ua, err := NewUA(WithTLSConfig(clientTLS))
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				defer testClose(t, ua)
 				client, err := NewClient(ua)
-				require.NoError(t, err)
+				if err != nil {
+					t.Error(err)
+					return
+				}
 
 				for p.Next() {
 					// If we are running in limit mode
@@ -378,33 +387,23 @@ func BenchmarkIntegrationClientServer(t *testing.B) {
 					req := sip.NewRequest(sip.INVITE, sip.Uri{User: "bob", Host: shost, Port: sport, Scheme: proto})
 					req.SetTransport(tc.transport)
 					tx, err := client.TransactionRequest(ctx, req)
-					require.NoError(t, err)
-
-					res := <-tx.Responses()
-					assert.Equal(t, 200, res.StatusCode)
-
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					select {
+					case res := <-tx.Responses():
+						assert.Equal(t, 200, res.StatusCode)
+					case <-tx.Done():
+						t.Errorf("INVITE ended before response: %v", tx.Err())
+						return
+					}
 					tx.Terminate()
 				}
 
 			})
 
 			t.ReportMetric(float64(t.N)/t.Elapsed().Seconds(), "req/s")
-
-			// ua, _ := NewUA(WithTLSConfig(clientTLS))
-			// 		client, err := NewClient(ua)
-			// 		require.NoError(t, err)
-
-			// for i := 0; i < t.N; i++ {
-			// 	req, _, _ := createTestInvite(t, proto+":bob@"+tc.serverAddr, tc.transport, client.ip.String())
-			// 	tx, err := client.TransactionRequest(ctx, req)
-			// 	require.NoError(t, err)
-
-			// 	res := <-tx.Responses()
-			// 	assert.Equal(t, sip.StatusCode(200), res.StatusCode)
-
-			// 	tx.Terminate()
-			// }
-			// t.ReportMetric(float64(t.N)/max(t.Elapsed().Seconds(), 1), "req/s")
 		})
 	}
 }

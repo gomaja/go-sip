@@ -58,6 +58,14 @@ adding a body to an existing request or response, and `Extract` to recognize
 direct or multipart payloads. SMS user data stays binary and opaque; interpret
 the TPDU in the application. USSI decoding defaults to a 64 KiB XML limit.
 
+Register `g.3gpp.ussd` in the receiving `DialogUA.InfoPackages` registry.
+Send USSI INFO only after the peer advertises the package in `Recv-Info`
+(RFC 6086 §§4.2–4.3). For an initial USSI INVITE, combine the XML with your
+SDP offer in `multipart/mixed` and set the part dispositions for your role
+(3GPP TS 24.390 §§4.5.4.1, 4.5.5.1). For SMS delivery and submit reports,
+supply the gateway identity in `P-Asserted-Identity`. The builders preserve
+explicit gateway routing directives (3GPP TS 24.341 §§5.3.3.4.2–5.3.3.4.4).
+
 ## Quick Start
 
 ```go

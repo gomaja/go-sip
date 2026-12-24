@@ -61,7 +61,11 @@ func (uri Uri) Equal(other Uri) bool {
 	return equalURIHeaders(uri.Headers, other.Headers)
 }
 func normalizeURIUnreserved(s string) string {
+	if !strings.Contains(s, "%") {
+		return s
+	}
 	var b strings.Builder
+	b.Grow(len(s))
 	for i := 0; i < len(s); i++ {
 		if s[i] == '%' && i+2 < len(s) && uriHex(s[i+1]) && uriHex(s[i+2]) {
 			raw := s[i : i+3]
@@ -81,6 +85,9 @@ func normalizeURIUnreserved(s string) string {
 func equalURIHost(a, b string) bool {
 	a = strings.Trim(a, "[]")
 	b = strings.Trim(b, "[]")
+	if a == b {
+		return true
+	}
 	x, e := netip.ParseAddr(a)
 	y, f := netip.ParseAddr(b)
 	if e == nil || f == nil {

@@ -162,17 +162,33 @@ func NewSubmitMessage(recipient sip.Uri, rpdu RPDU, headers ...sip.Header) (*sip
 	return req, nil
 }
 
+// Gateway messages require an explicit feature match. Preserve caller-supplied
+// directives such as "fork, parallel" (TS 24.341 §§5.3.3.4.2–5.3.3.4.4).
+func gatewayRouting(req *sip.Request, disposition string) {
+	if req.GetHeader("Accept-Contact") == nil {
+		req.AppendHeader(sip.NewHeader("Accept-Contact", "*;"+FeatureTag+";require;explicit"))
+	}
+	if req.GetHeader("Request-Disposition") == nil {
+		req.AppendHeader(sip.NewHeader("Request-Disposition", disposition))
+	}
+}
+
 // NewDeliveryMessage constructs a mobile-terminated RP-DATA request
-// (TS 24.341 §5.3.2).
+// (TS 24.341 §§5.3.3.4.2, 5.3.3.4.4).
 func NewDeliveryMessage(recipient sip.Uri, rpdu RPDU, headers ...sip.Header) (*sip.Request, error) {
 	if rpdu.MTI != MTIRPDataMT {
 		return nil, fmt.Errorf("delivery requires MT RP-DATA")
 	}
-	return message(recipient, rpdu, headers)
+	req, err := message(recipient, rpdu, headers)
+	if err != nil {
+		return nil, err
+	}
+	gatewayRouting(req, "no-fork")
+	return req, nil
 }
 
 // NewReportMessage correlates an RP-ACK or RP-ERROR to the original MESSAGE
-// Call-ID through In-Reply-To (TS 24.341 §5.3.2).
+// Call-ID through In-Reply-To (TS 24.341 §§5.3.2.4, 5.3.3.4.3).
 func NewReportMessage(recipient sip.Uri, inReplyToCallID string, rpdu RPDU, headers ...sip.Header) (*sip.Request, error) {
 	if rpdu.MTI < MTIRPAckMO || rpdu.MTI > MTIRPErrorMT {
 		return nil, fmt.Errorf("report requires RP-ACK or RP-ERROR")
@@ -187,6 +203,9 @@ func NewReportMessage(recipient sip.Uri, inReplyToCallID string, rpdu RPDU, head
 	for req.RemoveHeader("In-Reply-To") {
 	}
 	req.AppendHeader(sip.NewHeader("In-Reply-To", inReplyToCallID))
+	if rpdu.MTI == MTIRPAckMT || rpdu.MTI == MTIRPErrorMT {
+		gatewayRouting(req, "fork")
+	}
 	return req, nil
 }
 

@@ -99,3 +99,26 @@ func BenchmarkSIPHeader(b *testing.B) {
 	})
 
 }
+
+// Exercise the actual parser and validation registry as used by a sender.
+func BenchmarkMarshalExtensions(b *testing.B) {
+	req := NewRequest(OPTIONS, Uri{Host: "example.org"})
+	p := HeadersParser(DefaultHeadersParser())
+	for _, line := range []string{
+		`P-Access-Network-Info: WLAN;local-time-zone="UTC";vendor="a;b";network-provided, IEEE-802.11;vendor=other`,
+		`Feature-Caps: *;+g.example="foo,bar";+sip.example, *;+g.other`,
+		`Supported: timer, 100rel`,
+	} {
+		h, err := p.ParseHeader(nil, []byte(line))
+		if err != nil {
+			b.Fatal(err)
+		}
+		req.AppendHeader(h[0])
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := req.Marshal(); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

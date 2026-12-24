@@ -91,6 +91,9 @@ func TestMessageIntegration(t *testing.T) {
 	require.Equal(t, "render", req.ContentDisposition().Type)
 	require.Equal(t, "required", req.ContentDisposition().Handling)
 	require.Contains(t, req.GetHeader("Accept-Contact").Value(), ussi.ICSIRef)
+	require.NotNil(t, req.RecvInfo())
+	require.Equal(t, "g.3gpp.ussd", req.RecvInfo().Value())
+	require.Equal(t, ussi.ContentType+", application/sdp, multipart/mixed", req.GetHeader("Accept").Value())
 	got, found, err := ussi.Extract(req)
 	require.NoError(t, err)
 	require.True(t, found)
@@ -142,6 +145,27 @@ func TestMessageIntegration(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestPackageHeaders(t *testing.T) {
+	uri := sip.Uri{Scheme: "sip", Host: "example.com"}
+	d := ussi.USSDData{USSDString: "*123#"}
+	invite, err := ussi.NewInviteRequest(uri, d, sip.NewHeader("Recv-Info", "other, g.3gpp.ussd"), sip.NewHeader("Accept", "*/*"))
+	require.NoError(t, err)
+	require.Len(t, invite.GetHeaders("Recv-Info"), 1)
+	require.Equal(t, "other, g.3gpp.ussd", invite.GetHeader("Recv-Info").Value())
+	require.Len(t, invite.GetHeaders("Accept"), 1)
+	require.Equal(t, "*/*", invite.GetHeader("Accept").Value())
+
+	info, err := ussi.NewInfoRequest(uri, d, sip.NewHeader("Info-Package", "other"), sip.NewHeader("Info-Package", "duplicate"))
+	require.NoError(t, err)
+	require.NoError(t, ussi.Attach(info, d))
+	msg, err := sip.ParseMessage([]byte(info.String()))
+	require.NoError(t, err)
+	req := msg.(*sip.Request)
+	require.Len(t, req.GetHeaders("Info-Package"), 1)
+	require.Equal(t, "g.3gpp.ussd", req.InfoPackage().Package.Name)
+	require.Equal(t, "Info-Package", req.ContentDisposition().Type)
+}
+
 // Both originating roles exercise the actual UAS dialog and transaction recorder
 // without opening a socket. Direction changes only which peer starts the dialog.
 func TestDialogFlows(t *testing.T) {
@@ -160,7 +184,9 @@ func TestDialogFlows(t *testing.T) {
 			defer func() { require.NoError(t, ua.Close()) }()
 			client, err := gosip.NewClient(ua)
 			require.NoError(t, err)
-			dua := &gosip.DialogUA{Client: client, ContactHDR: sip.ContactHeader{Address: peer}}
+			registry := &gosip.InfoPackageRegistry{}
+			require.NoError(t, registry.Register("g.3gpp.ussd"))
+			dua := &gosip.DialogUA{Client: client, ContactHDR: sip.ContactHeader{Address: peer}, InfoPackages: registry}
 			session, err := dua.ReadInvite(invite, inviteTx)
 			require.NoError(t, err)
 			defer func() { require.NoError(t, session.Close()) }()

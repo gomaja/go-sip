@@ -110,18 +110,22 @@ func (headersParser HeadersParser) parseHeader(out []Header, line []byte, remain
 
 	// NOTE: This line is a must and this conversion must here to stay
 	fieldText := string(fieldValue)
+	start := len(out)
 	// Support comma separated values
 	for {
 		// We have a registered parser for this header type - use it.
 		// headerParser should detect comma (,) and return as error
 		h, err := headerParser(lowerFieldName, fieldText)
+		// RFC 3261 §25.1: STAR is an alternative to the entire Contact list.
+		if c, ok := h.(*ContactHeader); ok && c != nil && c.Address.Wildcard && (len(out) != start || err != nil) {
+			return out, errors.New("wildcard Contact must stand alone")
+		}
 		if err == nil {
 			out = append(out, h)
 			return out, nil
 		}
 
-		var commaErr errComaDetected
-		ok := errors.As(err, &commaErr)
+		commaErr, ok := errors.AsType[errComaDetected](err)
 		if !ok {
 			return out, err
 		}

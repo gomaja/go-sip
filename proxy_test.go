@@ -272,3 +272,16 @@ func TestStatefulProxyRoutePreprocessing(t *testing.T) {
 	require.Equal(t, self.String(), strict.Recipient.String())
 	require.Len(t, strict.GetHeaders("Route"), 2)
 }
+
+func TestStatefulProxyIPv6Route(t *testing.T) {
+	p, req := proxyTestSetup(t)
+	p.Client.host = "2001:db8::1"
+	route := &sip.RouteHeader{Address: sip.Uri{Host: "[2001:0db8:0:0:0:0:0:1]", Port: p.Client.port, UriParams: sip.HeaderParams{{K: "lr"}}}}
+	req.AppendHeader(route)
+	require.Empty(t, p.preprocess(req).GetHeaders("Route"))
+	route.Address.Port++
+	require.Len(t, p.preprocess(req).GetHeaders("Route"), 1)
+	p.RecordRoute = &sip.Uri{Host: "2001:db8::1", Port: route.Address.Port}
+	require.Empty(t, p.preprocess(req).GetHeaders("Route"))
+	require.Len(t, req.GetHeaders("Route"), 1)
+}

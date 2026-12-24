@@ -145,11 +145,11 @@ func TestSIPMessageFlows(t *testing.T) {
 		if err != nil || !ok || !reflect.DeepEqual(got, r) {
 			t.Fatalf("extract %+v %v %v", got, ok, err)
 		}
-		if mti != MTIRPDataMT {
-			if req.GetHeader("Accept-Contact").Value() != "*;+g.3gpp.smsip" || req.GetHeader("Request-Disposition").Value() != "no-fork" {
-				t.Fatal("routing headers missing")
-			}
+		want := "*;+g.3gpp.smsip"
+		if mti == MTIRPDataMT {
+			want += ";require;explicit"
 		}
+		checkRouting(t, req, want, "no-fork")
 		accepted := NewAcceptedResponse(req)
 		if accepted.StatusCode != 202 || accepted.CallID() == nil || *accepted.CallID() != callID {
 			t.Fatal("bad acceptance response")
@@ -166,6 +166,11 @@ func TestSIPMessageFlows(t *testing.T) {
 			if response.GetHeader("In-Reply-To").Value() != string(callID) {
 				t.Fatal("missing correlation")
 			}
+			if reportMTI == MTIRPAckMT || reportMTI == MTIRPErrorMT {
+				checkRouting(t, response, "*;+g.3gpp.smsip;require;explicit", "fork")
+			} else if response.GetHeader("Request-Disposition") != nil || response.GetHeader("Accept-Contact") != nil {
+				t.Fatal("gateway routing added to UE delivery report")
+			}
 			got, ok, err := Extract(response)
 			if err != nil || !ok || !reflect.DeepEqual(got, report) {
 				t.Fatalf("report %+v %v %v", got, ok, err)
@@ -175,6 +180,25 @@ func TestSIPMessageFlows(t *testing.T) {
 			}
 		}
 	}
+}
+
+func checkRouting(t *testing.T, req *sip.Request, contact, disposition string) {
+	t.Helper()
+	for name, want := range map[string]string{"Accept-Contact": contact, "Request-Disposition": disposition} {
+		got := req.GetHeaders(name)
+		if len(got) != 1 || got[0].Value() != want {
+			t.Fatalf("%s = %v, want %q", name, got, want)
+		}
+	}
+}
+
+func TestReportExplicitRouting(t *testing.T) {
+	req, err := NewReportMessage(sip.Uri{Host: "example.test"}, "call", RPDU{MTI: MTIRPAckMT},
+		sip.NewHeader("Request-Disposition", "fork, parallel"), sip.NewHeader("Accept-Contact", "*;+g.3gpp.smsip;explicit;require"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkRouting(t, req, "*;+g.3gpp.smsip;explicit;require", "fork, parallel")
 }
 
 func TestMIMEExtraction(t *testing.T) {

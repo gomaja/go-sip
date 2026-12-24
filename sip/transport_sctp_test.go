@@ -311,3 +311,54 @@ func TestSCTPAssociationNotifications(t *testing.T) {
 		}
 	}
 }
+
+func TestSCTPLocalWriteRefusals(t *testing.T) {
+	socket := &sctpTestSocket{}
+	tr, c := sctpTestConnection(t, socket)
+	var observed []error
+	tr.writePolicy = &outboundPolicy{observer: func(_ TransportWriteProps, _ []byte, err error) {
+		observed = append(observed, err)
+	}}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := c.WriteMsgContext(ctx, sctpTestRequest(nil)); !errors.Is(err, context.Canceled) {
+		t.Errorf("canceled write returned %v", err)
+	}
+	tr.Config.MaxMessageSize = 1
+	if err := c.WriteMsg(sctpTestRequest(nil)); !errors.Is(err, ErrMessageTooLarge) {
+		t.Errorf("oversized write returned %v", err)
+	}
+	if len(observed) != 2 || !errors.Is(observed[0], context.Canceled) || !errors.Is(observed[1], ErrMessageTooLarge) {
+		t.Errorf("write results %v", observed)
+	}
+	if len(socket.sent) != 0 || c.IsClosed() || tr.pool.Size() != 1 {
+		t.Fatal("local refusal changed the association")
+	}
+}
+
+func TestSCTPZeroByteCancellationDuringSend(t *testing.T) {
+	socket := &sctpTestSocket{writeErr: context.Canceled}
+	tr, c := sctpTestConnection(t, socket)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	tr.Config.StreamSelector = func(Message) uint16 { cancel(); return 0 }
+	if err := c.WriteMsgContext(ctx, sctpTestRequest(nil)); !errors.Is(err, context.Canceled) {
+		t.Fatalf("write returned %v", err)
+	}
+	if c.IsClosed() || tr.pool.Size() != 1 {
+		t.Fatal("canceled writer closed the shared association")
+	}
+}
+
+func TestSCTPWriteTimeoutEvicts(t *testing.T) {
+	socket := &sctpTestSocket{writeErr: context.DeadlineExceeded}
+	tr, c := sctpTestConnection(t, socket)
+	tr.Config.WriteTimeout = time.Millisecond
+	tr.Config.StreamSelector = func(Message) uint16 { time.Sleep(20 * time.Millisecond); return 0 }
+	if err := c.WriteMsg(sctpTestRequest(nil)); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("write returned %v", err)
+	}
+	if !c.IsClosed() || tr.pool.Size() != 0 {
+		t.Fatal("stalled association stayed in the pool")
+	}
+}

@@ -122,7 +122,7 @@ func TestM3PoolWaitUsesCallersContext(t *testing.T) {
 	<-entered
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
 	defer cancel()
-	_, err := p.addSingleflightContext(ctx, remote, Addr{}, true, false, func() (Connection, error) { t.Error("unexpected second dial"); return nil, nil })
+	_, err := p.addSingleflightContext(ctx, remote, Addr{}, true, false, func(context.Context) (Connection, error) { t.Error("unexpected second dial"); return nil, nil })
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	close(release)
 	require.NoError(t, <-completed)
@@ -137,7 +137,7 @@ func TestM3PoolLiveWaiterRetriesCanceledOwner(t *testing.T) {
 	defer cancel()
 	ownerDone := make(chan error, 1)
 	go func() {
-		_, err := p.addSingleflightContext(ownerCtx, remote, Addr{}, true, false, func() (Connection, error) { close(entered); <-release; return nil, context.Canceled })
+		_, err := p.addSingleflightContext(ownerCtx, remote, Addr{}, true, false, func(context.Context) (Connection, error) { close(entered); <-release; return nil, context.Canceled })
 		ownerDone <- err
 	}()
 	<-entered
@@ -147,7 +147,7 @@ func TestM3PoolLiveWaiterRetriesCanceledOwner(t *testing.T) {
 	defer timer.Stop()
 	socket := newPoolCleanupStream()
 	want := &TCPConnection{Conn: socket, refcount: 2}
-	got, err := p.addSingleflightContext(context.Background(), remote, Addr{}, true, false, func() (Connection, error) { return want, nil })
+	got, err := p.addSingleflightContext(context.Background(), remote, Addr{}, true, false, func(context.Context) (Connection, error) { return want, nil })
 	require.NoError(t, err)
 	require.Same(t, want, got)
 	require.NoError(t, p.Clear())
