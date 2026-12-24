@@ -467,16 +467,20 @@ func TestM4CancelAndAckDispatch(t *testing.T) {
 		tp := NewTransportLayer(nil, nil, nil)
 		layer := NewTransactionLayer(tp)
 		defer layer.Close()
-		invite, _ := m4Server(t, "INVITE", "TCP")
-		res := NewResponseFromRequest(invite.origin, 200, "OK", nil)
-		require.NoError(t, invite.Respond(res))
-		key, err := ServerTxKeyMake(invite.origin)
-		require.NoError(t, err)
-		layer.serverTransactions.lock()
-		layer.serverTransactions.items[key] = invite
-		layer.serverTransactions.unlock()
+		req := testCreateNonInvite(t, "INVITE", "TCP", "matrix")
+		req.receivedConnection = &m4Connection{}
 		var count atomic.Int32
-		layer.OnRequest(func(_ *Request, tx *ServerTx) { require.Nil(t, tx); count.Add(1) })
+		layer.OnRequest(func(r *Request, tx *ServerTx) {
+			if r.IsAck() {
+				require.Nil(t, tx)
+				count.Add(1)
+			}
+		})
+		require.NoError(t, layer.handleRequest(req))
+		res := NewResponseFromRequest(req, 200, "OK", nil)
+		invite, err := layer.Respond(res)
+		require.NoError(t, err)
+
 		ack := m4Ack(invite.origin)
 		ack.To().Params = res.To().Params.Clone()
 		ack.Via().Params.Add("branch", GenerateBranch())

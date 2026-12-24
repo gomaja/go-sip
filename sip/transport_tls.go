@@ -42,7 +42,7 @@ func (t *TransportTLS) CreateConnection(ctx context.Context, laddr Addr, raddr A
 	}
 	raddr.poolDomain = raddr.Hostname
 	conn, err := t.pool.addSingleflightContext(ctx, raddr, laddr, t.connectionReuse, false, func() (Connection, error) {
-		release, ok := t.reserve()
+		release, ok := t.reserveDial(raddr)
 		if !ok {
 			return nil, ErrStreamAdmission
 		}

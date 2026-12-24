@@ -318,6 +318,8 @@ func (g *prackGroup) stop() {
 	g.wg.Wait()
 }
 
+type prackSequence struct{ invite, rseq uint32 }
+
 func (s *DialogClientSession) prack(ctx context.Context, res *sip.Response, body []byte, onSent func(), headers ...sip.Header) (*sip.Response, error) {
 	if res == nil || res.StatusCode < 101 || res.StatusCode > 199 || !headerHasToken(res.GetHeaders("Require"), "100rel") || res.RSeq() == nil || *res.RSeq() == 0 || res.CSeq() == nil || res.CSeq().MethodName != sip.INVITE {
 		return nil, ErrReliableProvisional
@@ -340,19 +342,25 @@ func (s *DialogClientSession) prack(ctx context.Context, res *sip.Response, body
 	if res.CSeq().SeqNo == s.InviteRequest.CSeq().SeqNo && s.recordLeg(res) == nil {
 		return nil, ErrReliableProvisional
 	}
-	key := fmt.Sprintf("%s/%d", id, res.CSeq().SeqNo)
-	n := uint32(*res.RSeq())
-	s.prackMu.Lock()
-	last, seen := s.prackSequences[key]
-	if seen && (n <= last || n != last+1) {
-		s.prackMu.Unlock()
+	seq, n := res.CSeq().SeqNo, uint32(*res.RSeq())
+	s.legsMu.Lock()
+	// Initial forks must still be retained. An in-dialog re-INVITE
+	// cannot create another dialog or a new sequence map per CSeq.
+	initial := seq == s.InviteRequest.CSeq().SeqNo
+	if s.LoadState() == sip.DialogStateEnded || initial && s.legs[id] == nil || !initial && id != s.ID {
+		s.legsMu.Unlock()
+		return nil, ErrReliableProvisional
+	}
+	last, seen := s.prackSequences[id]
+	if seen && (seq < last.invite || seq == last.invite && n != last.rseq+1) {
+		s.legsMu.Unlock()
 		return nil, nil
 	}
 	if s.prackSequences == nil {
-		s.prackSequences = make(map[string]uint32)
+		s.prackSequences = make(map[string]prackSequence)
 	}
-	s.prackSequences[key] = n // RFC 3262 §4: receipt is remembered even if PRACK fails.
-	s.prackMu.Unlock()
+	s.prackSequences[id] = prackSequence{seq, n} // Remember receipt even if PRACK fails.
+	s.legsMu.Unlock()
 	req := sip.NewRequest(sip.PRACK, s.InviteRequest.Recipient)
 	req.SetBody(body)
 	req.AppendHeader(sip.HeaderClone(s.InviteRequest.From()))

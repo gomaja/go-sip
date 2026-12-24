@@ -2,8 +2,10 @@ package sip
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"net/netip"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -29,6 +31,14 @@ type TransactionLayer struct {
 	tpl                 *TransportLayer
 	reqHandler          TransactionRequestHandler
 	unRespHandler       UnhandledResponseHandler
+
+	// Admission and the pre-transaction challenge hook share serverTransactions.mu.
+	maxServer, maxPerIP int
+	pendingServer       map[ServerTxKey]struct{}
+	serverByIP          map[netip.Addr]int
+	sourceWarning       limitWarning
+	challenge           func(*Request) (*Response, error)
+	acks                ackIndex
 
 	clientTransactions      *transactionStore[ClientTxKey, *ClientTx]
 	serverTransactions      *transactionStore[ServerTxKey, *ServerTx]
@@ -88,6 +98,11 @@ func WithTransactionLayerTerminateOnConnClose() TransactionLayerOption {
 func NewTransactionLayer(tpl *TransportLayer, options ...TransactionLayerOption) *TransactionLayer {
 	txl := &TransactionLayer{
 		tpl:                  tpl,
+		maxServer:            8192,
+		maxPerIP:             512,
+		serverByIP:           make(map[netip.Addr]int),
+		pendingServer:        make(map[ServerTxKey]struct{}),
+		acks:                 ackIndex{refs: make(map[ackKey]int)},
 		timers:               DefaultTimers(),
 		terminateOnConnClose: true,
 		clientTransactions:   newTransactionStore[ClientTxKey, *ClientTx](),
@@ -108,15 +123,19 @@ func NewTransactionLayer(tpl *TransportLayer, options ...TransactionLayerOption)
 	notify := func(conn Connection) { txl.OnConnectionClose(conn) }
 	if tpl.tcp != nil {
 		tpl.tcp.onConnClose = notify
+		tpl.tcp.rejectMalformed = txl.rejectMalformedRequest
 	}
 	if tpl.tls != nil {
 		tpl.tls.onConnClose = notify
+		tpl.tls.rejectMalformed = txl.rejectMalformedRequest
 	}
 	if tpl.ws != nil {
 		tpl.ws.onConnClose = notify
+		tpl.ws.rejectMalformed = txl.rejectMalformedRequest
 	}
 	if tpl.wss != nil {
 		tpl.wss.onConnClose = notify
+		tpl.wss.rejectMalformed = txl.rejectMalformedRequest
 	}
 	if tpl.sctp != nil {
 		tpl.sctp.onConnClose = notify
@@ -130,7 +149,8 @@ func (txl *TransactionLayer) OnRequest(h TransactionRequestHandler) {
 }
 
 // OnUnmatchedCancel opts into stateless CANCEL processing (RFC 3261 §16.10).
-// With no hook, the layer answers unmatched CANCELs with 481 (§9.2).
+// With no hook, the layer answers unmatched CANCELs with 481 (§9.2)
+// or ignores them in stateless authentication mode (§8.2.7).
 func (txl *TransactionLayer) OnUnmatchedCancel(h func(*Request)) {
 	txl.serverTransactions.lock()
 	txl.unmatchedCancel = h
@@ -245,8 +265,21 @@ func (txl *TransactionLayer) dispatchRequest(req *Request, tx *ServerTx) {
 func (txl *TransactionLayer) handleRequestBackground(req *Request) {
 	if err := txl.handleRequest(req); err != nil {
 		// Parser and transport errors may include a URI or raw headers.
-		txl.log.Error("Server tx failed to handle request", "req", req.Short())
+		txl.log.Error("Server tx failed to handle request", "method", methodForLog(req.Method))
 	}
+}
+
+// On malformed input even the method token can contain arbitrary wire data.
+func methodForLog(method RequestMethod) RequestMethod {
+	for _, known := range [...]RequestMethod{
+		INVITE, ACK, CANCEL, BYE, REGISTER, OPTIONS, SUBSCRIBE, NOTIFY,
+		REFER, INFO, MESSAGE, PRACK, UPDATE, PUBLISH,
+	} {
+		if known == method {
+			return known
+		}
+	}
+	return "unknown"
 }
 
 func (txl *TransactionLayer) handleRequest(req *Request) error {
@@ -277,29 +310,48 @@ func (txl *TransactionLayer) rejectMalformedRequest(req *Request, reason string)
 	if !req.hasReplyVia() {
 		return
 	}
+	// A frame rejected before normal ingress still needs Via normalization.
+	txl.tpl.normalizeRequestVia(req)
 	// Build a minimal 400 response from whatever headers the request has.
 	// NewResponseFromRequest safely skips nil CSeq, From, To, Call-ID.
 	res := NewResponseFromRequest(req, StatusBadRequest, "Bad Request", nil)
 
-	hook, err := txl.newResponseHook(req, nil)
-	if err == nil && hook != nil {
-		err = callResponseHook(txl.log, hook, res)
+	if err := txl.writeStateless(req, res); err != nil {
+		txl.log.Error("Failed to send stateless 400 for malformed request", "reason", reason, "method", methodForLog(req.Method))
 	}
+}
+
+// SetStatelessChallenge installs an optional authentication gate after
+// retransmission matching and before server transaction creation. A nil
+// response admits the request. The callback runs on the transport reader
+// and must return promptly. ACK and CANCEL are never challenged.
+func (txl *TransactionLayer) SetStatelessChallenge(f func(*Request) (*Response, error)) {
+	txl.serverTransactions.lock()
+	txl.challenge = f
+	txl.serverTransactions.unlock()
+}
+
+func (txl *TransactionLayer) writeStateless(req *Request, res *Response) error {
+	// RFC 3261 §§8.2.7, 19.3. Repeated requests get the same opaque tag.
+	if res.To() != nil && req.hasTransactionHeaders() && !req.To().Params.Has("tag") && !req.IsCancel() {
+		res.To().Params.Add("tag", txl.tpl.returnPathMAC("stateless-tag", req.Via(), req))
+	}
+	hook, err := txl.newResponseHook(req, nil)
 	if err != nil {
-		txl.log.Error("Stateless response middleware failed", "method", req.Method)
-		return
+		return err
+	}
+	if hook != nil {
+		if err := callResponseHook(txl.log, hook, res); err != nil {
+			return err
+		}
+	}
+	if udp, ok := req.receivedConnection.(*UDPConnection); ok {
+		return udp.writeMsg(res, 10*time.Second)
 	}
 	if req.receivedConnection != nil {
-		err = req.receivedConnection.WriteMsg(res)
-	} else {
-		err = txl.tpl.WriteMsg(res)
+		return req.receivedConnection.WriteMsg(res)
 	}
-	if err != nil {
-		txl.log.Error("Failed to send stateless 400 for malformed request",
-			"reason", reason,
-			"req", req.Short(),
-		)
-	}
+	return txl.tpl.WriteMsg(res)
 }
 
 func (txl *TransactionLayer) serverTxRequest(req *Request, key ServerTxKey) error {
@@ -308,17 +360,57 @@ func (txl *TransactionLayer) serverTxRequest(req *Request, key ServerTxKey) erro
 	store := txl.serverTransactions
 	inviteKey := key
 	inviteKey.Method = INVITE
-	store.mu.RLock()
-	existing := store.items[key]
-	unmatched := txl.unmatchedCancel
-	stateless := req.IsCancel() && unmatched != nil && store.items[inviteKey] == nil
-	store.mu.RUnlock()
-	if existing != nil {
+	ip := sourceIP(req.MessageData.Source())
+	store.lock()
+	if existing := store.items[key]; existing != nil {
+		store.unlock()
 		return existing.Receive(req)
 	}
-	if stateless {
-		go txl.dispatchUnmatchedCancel(req, unmatched)
+	if txl.stopping.Load() {
+		store.unlock()
+		return ErrTransactionTerminated
+	}
+	// A retransmission during setup shares the original response.
+	if _, pending := txl.pendingServer[key]; pending {
+		store.unlock()
 		return nil
+	}
+	unmatched, challenge := txl.unmatchedCancel, txl.challenge
+	target := store.items[inviteKey]
+	if req.IsCancel() && target == nil && (unmatched != nil || challenge != nil) {
+		store.unlock()
+		if unmatched != nil {
+			go txl.dispatchUnmatchedCancel(req, unmatched)
+		}
+		return nil
+	}
+	perIP := txl.maxPerIP > 0 && txl.serverByIP[ip] >= txl.maxPerIP
+	if perIP || txl.maxServer > 0 && len(store.items)+len(txl.pendingServer) >= txl.maxServer {
+		store.unlock()
+		return txl.atCapacity(req, target, perIP)
+	}
+	txl.pendingServer[key] = struct{}{}
+	txl.serverByIP[ip]++
+	store.unlock()
+	published := false
+	defer func() {
+		if !published {
+			store.lock()
+			delete(txl.pendingServer, key)
+			txl.releaseServerSlot(ip)
+			store.unlock()
+		}
+	}()
+
+	if challenge != nil && !req.IsCancel() {
+		var res *Response
+		var err error
+		if failure := callHandler(txl.log, "stateless challenge", func() { res, err = challenge(req) }); failure != nil || err != nil {
+			res = NewResponseFromRequest(req, 500, "Server Internal Error", nil)
+		}
+		if res != nil {
+			return txl.writeStateless(req, res)
+		}
 	}
 
 	// Connections are singleflight operations
@@ -338,22 +430,20 @@ func (txl *TransactionLayer) serverTxRequest(req *Request, key ServerTxKey) erro
 	}
 
 	// Application middleware may re-enter the layer. Prepare it without
-	// owning the store, then check for a concurrent winner before publishing.
+	// owning the store. The reservation protects the key until publication.
 	tx := NewServerTx(key.String(), req, conn, txl.log, txl.timers)
 	tx.allowNonInviteProvisional = txl.allowNonInviteProvisional
+	tx.retryWrite = txl.tpl.inviteReconnect(req)
 	hook, err := txl.newResponseHook(req, tx)
 	if err != nil {
+		// No handler will own this transaction if middleware setup fails.
+		replyErr := tx.RespondInternalError()
 		tx.Terminate()
-		return err
+		return errors.Join(err, replyErr)
 	}
 	tx.SetResponseHook(hook)
 
 	store.lock()
-	if existing, exists := store.items[key]; exists {
-		store.unlock()
-		tx.Terminate()
-		return existing.Receive(req)
-	}
 	if txl.stopping.Load() {
 		store.unlock()
 		tx.Terminate()
@@ -377,19 +467,38 @@ func (txl *TransactionLayer) serverTxRequest(req *Request, key ServerTxKey) erro
 			return nil
 		}
 	}
-	tx.onClosed = func() { store.drop(key) }
 	if err := tx.Init(); err != nil {
 		store.unlock()
-		// Init failed: this tx never reaches delete(), so release the connection
-		// reference serverRequestConnection took here (mirrors the conn.TryClose
-		// the client path does when it discards a transaction).
-		if _, closeErr := conn.TryClose(); closeErr != nil {
-			txl.log.Debug("Failed to release connection", "error", closeErr)
-		}
+		tx.Terminate()
 		return err
 	}
-
+	tx.mu.Lock()
+	if tx.closed {
+		tx.mu.Unlock()
+		store.unlock()
+		return ErrTransactionTerminated
+	}
+	tx.onClosed = func() {
+		store.lock()
+		delete(store.items, key)
+		txl.releaseServerSlot(ip)
+		store.unlock()
+	}
+	delete(txl.pendingServer, key)
 	store.items[key] = tx
+	published = true
+	if req.IsInvite() {
+		tx.ackIndex = &txl.acks
+		// A response hook factory may already have used the transaction.
+		if len(tx.acceptedAcks) > 0 {
+			txl.acks.mu.Lock()
+			for k := range tx.acceptedAcks {
+				txl.acks.refs[k]++
+			}
+			txl.acks.mu.Unlock()
+		}
+	}
+	tx.mu.Unlock()
 	store.unlock()
 
 	// RFC 3261 §9.2: a locally answered CANCEL owns a non-INVITE transaction.
@@ -409,8 +518,9 @@ func (txl *TransactionLayer) serverTxRequest(req *Request, key ServerTxKey) erro
 		}
 		return err
 	}
-	// Request handlers execute outside transaction and store ownership.
-	go txl.dispatchRequest(req, tx)
+	// Keep the ingress headers for transaction-generated responses.
+	// The handler's clone shares the local To tag (RFC 3261 §8.2.6.2).
+	go txl.dispatchRequest(req.Clone(), tx)
 	return nil
 }
 
@@ -559,36 +669,6 @@ func (txl *TransactionLayer) Transport() *TransportLayer {
 // Timers returns an independent value copy.
 func (txl *TransactionLayer) Timers() TimerConfig { return txl.timers }
 
-// RFC 3261 §13.2.2.4: a 2xx ACK has a new branch; match its dialog identity.
-func (txl *TransactionLayer) matchesAcceptedAck(req *Request) bool {
-	txl.serverTransactions.mu.RLock()
-	items := make([]*ServerTx, 0, len(txl.serverTransactions.items))
-	for _, tx := range txl.serverTransactions.items {
-		items = append(items, tx)
-	}
-	txl.serverTransactions.mu.RUnlock()
-	for _, tx := range items {
-		tx.mu.Lock()
-		matched := tx.matchesAcceptedAckUnsafe(req)
-		tx.mu.Unlock()
-		if matched {
-			return true
-		}
-	}
-	return false
-}
-
-func sameAckDialog(req *Request, res *Response) bool {
-	if req.CallID() == nil || res.CallID() == nil || req.CSeq() == nil || res.CSeq() == nil || req.To() == nil || res.To() == nil || req.From() == nil || res.From() == nil {
-		return false
-	}
-	to, ok := req.To().Params.Get("tag")
-	remote, remoteOK := req.From().Params.Get("tag")
-	resTo, _ := res.To().Params.Get("tag")
-	resFrom, _ := res.From().Params.Get("tag")
-	return ok && remoteOK && to != "" && remote != "" && to == resTo && remote == resFrom && req.CallID().Value() == res.CallID().Value() && req.CSeq().SeqNo == res.CSeq().SeqNo
-}
-
 // Shutdown prevents new transactions and waits for existing transactions to finish.
 // A deadline forces termination of the remaining transactions.
 func (txl *TransactionLayer) Shutdown(ctx context.Context) error {
@@ -617,7 +697,7 @@ func (txl *TransactionLayer) Shutdown(ctx context.Context) error {
 
 // SetServerResponseHook configures a per-transaction hook before Init, including
 // automatically generated responses and retransmissions. The transaction is nil
-// for stateless malformed-request responses. A nil factory disables it.
+// for stateless responses. A nil factory disables it.
 func (txl *TransactionLayer) SetServerResponseHook(factory func(*Request, *ServerTx) (func(*Response) error, error)) {
 	txl.responseHookMu.Lock()
 	txl.responseHookFactory = factory

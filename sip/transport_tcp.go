@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"net/netip"
 	"sync"
 	"time"
 )
@@ -29,7 +30,20 @@ type TransportTCP struct {
 	// Negative timeout or connection limits disable the corresponding budget.
 	HandshakeTimeout time.Duration
 	HeaderTimeout    time.Duration
-	MaxConnections   int
+	// BodyTimeout is an absolute budget from the end of the headers,
+	// independent of idle reads. Zero selects 30 seconds, negative disables it.
+	BodyTimeout    time.Duration
+	MaxConnections int
+	// MaxConnectionsPerIP limits inbound sockets per IPv4 /32 or IPv6 /64
+	// (default 64). ReservedOutbound keeps a share of MaxConnections for
+	// dials (default one eighth, at least one when the limit exceeds one).
+	// Negative values disable the respective limit.
+	MaxConnectionsPerIP int
+	ReservedOutbound    int
+	// MaxBadMessages closes the connection after this many malformed SIP
+	// messages. Zero selects eight. A negative value disables the budget.
+	MaxBadMessages  int
+	rejectMalformed func(*Request, string)
 	// KeepaliveInterval optionally schedules RFC 5626 §3.5.1 double-CRLF pings.
 	KeepaliveInterval time.Duration
 	// KeepaliveHandler observes a received ping (true) or pong (false).
@@ -85,8 +99,20 @@ func (t *TransportTCP) init(par *Parser) {
 	if t.HeaderTimeout == 0 {
 		t.HeaderTimeout = 10 * time.Second
 	}
+	if t.BodyTimeout == 0 {
+		t.BodyTimeout = 30 * time.Second
+	}
 	if t.MaxConnections == 0 {
 		t.MaxConnections = 1024
+	}
+	if t.MaxConnectionsPerIP == 0 {
+		t.MaxConnectionsPerIP = 64
+	}
+	if t.ReservedOutbound == 0 && t.MaxConnections > 1 {
+		t.ReservedOutbound = max(1, t.MaxConnections/8)
+	}
+	if t.MaxBadMessages == 0 {
+		t.MaxBadMessages = 8
 	}
 	if t.log == nil {
 		t.log = DefaultLogger()
@@ -127,7 +153,7 @@ func (t *TransportTCP) Serve(l net.Listener, handler MessageHandler) error {
 		if err != nil {
 			return err
 		}
-		release, ok := t.reserve()
+		release, ok := t.reserveInbound(conn.RemoteAddr())
 		if !ok {
 			_ = conn.Close()
 			continue
@@ -166,7 +192,7 @@ func (t *TransportTCP) CreateConnection(ctx context.Context, laddr Addr, raddr A
 	// }
 	// We do singleflight if laddr is required or connection reuse
 	conn, err := t.pool.addSingleflightContext(ctx, raddr, laddr, t.connectionReuse, false, func() (Connection, error) {
-		release, ok := t.reserve()
+		release, ok := t.reserveDial(raddr)
 		if !ok {
 			return nil, ErrStreamAdmission
 		}
@@ -238,10 +264,8 @@ func (t *TransportTCP) readConnection(conn *TCPConnection, laddr string, raddr s
 	buf := make([]byte, TransportBufferReadSize)
 	defer func() {
 		if err := t.pool.CloseAndDelete(conn, raddr); err != nil {
-			t.log.Warn("connection pool not clean cleanup", "error", err)
+			t.log.Warn("connection pool cleanup failed")
 		}
-	}()
-	defer func() {
 		if t.onConnClose != nil {
 			t.onConnClose(conn)
 		}
@@ -254,7 +278,9 @@ func (t *TransportTCP) readConnection(conn *TCPConnection, laddr string, raddr s
 
 	for {
 		conn.absoluteReadDeadline = time.Time{}
-		if !headerStart.IsZero() && par.state != stateContent && t.HeaderTimeout > 0 {
+		if conn.frame.size > 0 {
+			conn.absoluteReadDeadline = conn.frame.deadline
+		} else if !headerStart.IsZero() && t.HeaderTimeout > 0 {
 			conn.absoluteReadDeadline = headerStart.Add(t.HeaderTimeout)
 		}
 		num, err := conn.Read(buf)
@@ -264,7 +290,7 @@ func (t *TransportTCP) readConnection(conn *TCPConnection, laddr string, raddr s
 				return
 			}
 
-			t.log.Error("Read error", "error", err)
+			t.log.Error("Read error", "error", fmt.Sprintf("%T", err))
 			return
 		}
 
@@ -277,7 +303,7 @@ func (t *TransportTCP) readConnection(conn *TCPConnection, laddr string, raddr s
 				RemoteAddr: conn.RemoteAddr(),
 			}, data)
 			if err != nil {
-				t.log.Error("Read filter error", "laddr", laddr, "raddr", raddr, "error", err)
+				t.log.Error("Read filter error", "laddr", laddr, "raddr", raddr, "error", fmt.Sprintf("%T", err))
 				return
 			}
 			if len(filtered) == 0 {
@@ -290,18 +316,16 @@ func (t *TransportTCP) readConnection(conn *TCPConnection, laddr string, raddr s
 		if len(data) > 0 && headerStart.IsZero() {
 			headerStart = readAt
 		}
-		if err := t.consumeStream(par, data, conn, raddr, func(msg Message) {
-			// RFC 3261 §7.5. A pipelined next header can already be in this
-			// read. Charge it from arrival, independently of the previous header.
-			headerStart = readAt
-			handler(msg)
-		}); err != nil {
+		if err := t.consumeStream(par, data, conn, raddr, handler); err != nil {
 			return
 		}
 		pending := par.Buffer().Bytes()
-		betweenMessages := par.state == stateStartLine && (len(pending) == 0 || bytes.Equal(pending, []byte("\r\n")) || bytes.Equal(pending, []byte("\r\n\r")))
-		if par.state == stateContent || betweenMessages {
+		switch {
+		case conn.frame.size > 0, len(pending) == 0, bytes.Equal(pending, []byte("\r\n")), bytes.Equal(pending, []byte("\r\n\r")):
 			headerStart = time.Time{}
+		case len(pending) <= len(data):
+			// RFC 3261 §7.5. A pipelined header begins in this read.
+			headerStart = readAt
 		}
 		if err != nil {
 			return
@@ -331,20 +355,71 @@ func (t *TransportTCP) parseStream(par *ParserStream, data []byte, src string, h
 var ErrStreamAdmission = errors.New("stream connection budget exhausted")
 
 type streamAdmission struct {
-	mu     sync.Mutex
-	active int
+	mu              sync.Mutex
+	active, inbound int
+	byIP            map[netip.Addr]int
+	warning         limitWarning
 }
 
-func (a *streamAdmission) reserve(limit int) (func(), bool) {
+func (a *streamAdmission) reserve(limit, perIP, reserved int, peer net.Addr) (func(), bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if limit > 0 && a.active >= limit {
 		return nil, false
 	}
+	var ip netip.Addr
+	if peer != nil {
+		ip = sourceIP(peer.String())
+		if limit > 0 && a.inbound >= limit-max(0, reserved) || perIP > 0 && a.byIP[ip] >= perIP {
+			return nil, false
+		}
+		if a.byIP == nil {
+			a.byIP = make(map[netip.Addr]int)
+		}
+		a.inbound++
+		a.byIP[ip]++
+	}
 	a.active++
-	return sync.OnceFunc(func() { a.mu.Lock(); a.active--; a.mu.Unlock() }), true
+	return sync.OnceFunc(func() {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		a.active--
+		if peer != nil {
+			a.inbound--
+			a.byIP[ip]--
+			if a.byIP[ip] == 0 {
+				delete(a.byIP, ip)
+			}
+		}
+	}), true
 }
-func (t *TransportTCP) reserve() (func(), bool) { return t.admission.reserve(t.MaxConnections) }
+func (t *TransportTCP) reserve() (func(), bool) {
+	return t.admission.reserve(t.MaxConnections, 0, 0, nil)
+}
+
+func (t *TransportTCP) reserveDial(raddr Addr) (func(), bool) {
+	if raddr.chargeTo != nil {
+		return t.reserveInbound(raddr.chargeTo)
+	}
+	return t.reserve()
+}
+
+func (t *TransportTCP) reserveInbound(peer net.Addr) (func(), bool) {
+	release, ok := t.admission.reserve(t.MaxConnections, t.MaxConnectionsPerIP, t.ReservedOutbound, peer)
+	if !ok {
+		t.admission.warn(t.log, t.Network())
+	}
+	return release, ok
+}
+
+func (a *streamAdmission) warn(log *slog.Logger, network string) {
+	if count := a.warning.record(); count > 0 {
+		if log == nil {
+			log = DefaultLogger()
+		}
+		log.Warn("SIP inbound connection limit reached", "transport", network, "count", count)
+	}
+}
 
 type admittedConn struct {
 	net.Conn
@@ -369,7 +444,7 @@ func (t *TransportTCP) consumeStream(par *ParserStream, data []byte, c *TCPConne
 		return err
 	}
 	for par.Buffer().Len() > 0 {
-		if par.state == stateStartLine {
+		if c.frame.size == 0 {
 			b := par.Buffer().Bytes()
 			if b[0] == '\r' {
 				if len(b) < 2 {
@@ -403,19 +478,38 @@ func (t *TransportTCP) consumeStream(par *ParserStream, data []byte, c *TCPConne
 				}
 			}
 		}
-		msg, _, err := par.ParseNext()
-		if errors.Is(err, io.ErrUnexpectedEOF) {
-			return nil
-		}
-		if err != nil {
+		frame, err := c.frame.next(par.Buffer().Bytes(), par.p, t.BodyTimeout)
+		if err != nil || frame == nil {
 			return err
 		}
-		msg.SetTransport(t.Network())
-		msg.SetSource(src)
-		if req, ok := msg.(*Request); ok {
-			req.receivedConnection = c
+		// Only header bytes belong to the parser's header budget, even
+		// when a syntax error occurs before a large, complete body.
+		msg, _, err := par.p.ParseHeaders(frame[:c.frame.headerEnd], true)
+		bad := err != nil || invalidTransactionMessage(msg, t.rejectMalformed != nil)
+		if errors.Is(err, ErrHeaderBudget) || errors.Is(err, ErrMessageTooLarge) {
+			return err
 		}
-		handler(msg)
+		if err != nil {
+			rejectFrame(frame, par.p, t.Network(), src, c, t.rejectMalformed)
+		} else {
+			if len(frame) > c.frame.headerEnd {
+				msg.SetBody(frame[c.frame.headerEnd:])
+			}
+			msg.SetTransport(t.Network())
+			msg.SetSource(src)
+			if req, ok := msg.(*Request); ok {
+				req.receivedConnection = c
+			}
+			handler(msg)
+		}
+		par.Discard(len(frame))
+		c.frame = tcpFrame{}
+		if bad {
+			c.badMessages++
+			if t.MaxBadMessages > 0 && c.badMessages >= t.MaxBadMessages {
+				return errBadMessageLimit
+			}
+		}
 	}
 	return nil
 }
@@ -428,6 +522,8 @@ type TCPConnection struct {
 	writePolicy          *outboundPolicy
 	readTimeout          time.Duration
 	writeTimeout         time.Duration
+	frame                tcpFrame
+	badMessages          int
 	absoluteReadDeadline time.Time
 	readDeadlineSet      bool
 	mu                   sync.RWMutex

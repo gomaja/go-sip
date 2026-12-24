@@ -73,6 +73,7 @@ type Addr struct {
 	Port       int
 	Hostname   string // Original hostname before resolved to IP
 	poolDomain string
+	chargeTo   net.Addr // Ingress peer responsible for a response dial.
 	Zone       string
 }
 
@@ -91,6 +92,7 @@ func (a *Addr) String() string {
 func (a *Addr) Copy(d *Addr) {
 	d.Zone = a.Zone
 	d.poolDomain = a.poolDomain
+	d.chargeTo = a.chargeTo
 	d.Hostname = a.Hostname
 	d.Port = a.Port
 	if a.IP != nil {

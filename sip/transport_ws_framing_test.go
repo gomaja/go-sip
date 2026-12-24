@@ -2,7 +2,6 @@ package sip
 
 import (
 	"errors"
-	"io"
 	"net"
 	"testing"
 	"testing/synctest"
@@ -13,7 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestTransportLayerWSParseErrorClosesConnection(t *testing.T) {
+func TestTransportLayerWSParseErrorKeepsConnection(t *testing.T) {
 	for _, transport := range []string{"WS", "WSS"} {
 		for _, test := range []struct {
 			name string
@@ -62,18 +61,17 @@ func TestTransportLayerWSParseErrorClosesConnection(t *testing.T) {
 				}
 
 				require.NoError(t, wsutil.WriteClientText(client, []byte(test.data)))
-				select {
-				case <-done:
-				case <-time.After(2 * time.Second):
-					t.Fatal("expected SIP parse error to stop the WebSocket read connection")
-				}
+				require.NoError(t, wsutil.WriteClientText(client, testRawOptions("after-error")))
 				select {
 				case msg := <-msgs:
-					t.Fatalf("handler called with invalid message: %s", msg.String())
-				default:
+					require.Equal(t, "after-error", msg.CallID().Value())
+				case <-done:
+					t.Fatal("SIP parse error closed a framed WebSocket connection")
+				case <-time.After(2 * time.Second):
+					t.Fatal("missing message after SIP parse error")
 				}
-				_, err := client.Read(make([]byte, 1))
-				require.ErrorIs(t, err, io.EOF)
+				require.NoError(t, client.Close())
+				<-done
 			})
 		}
 	}

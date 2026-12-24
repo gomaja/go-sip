@@ -2,6 +2,7 @@ package gosip
 
 import (
 	"bytes"
+	"container/list"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -33,14 +34,42 @@ var (
 
 // DigestClient selects challenges and serializes nonce-count allocation. Its zero
 // value is ready for use; MD5 requires explicit permission on each credential.
-// Counts are retained for this client's lifetime to avoid reuse with long-lived
-// server nonces. RFC 8760 §2.4 and RFC 7616 §§3.4, 3.7.
+// The 4096 most recently used scopes retain counts. An evicted nonce
+// starts over with a fresh cnonce (RFC 7616 §§3.4, 3.7).
 type DigestClient struct {
 	mu     sync.Mutex
-	counts map[digestScope]uint32
+	counts map[digestScope]*list.Element
+	recent list.List
 }
 
 type digestScope struct{ authority, realm, nonce, algorithm string }
+type nonceCount struct {
+	scope digestScope
+	count uint32
+}
+
+func (d *DigestClient) nextCount(key digestScope) (uint32, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.counts == nil {
+		d.counts = make(map[digestScope]*list.Element)
+	}
+	if e := d.counts[key]; e != nil {
+		state := e.Value.(*nonceCount)
+		if state.count == math.MaxUint32 {
+			return 0, fmt.Errorf("%w: nonce-count storage exhausted", ErrAuthRetriesExhausted)
+		}
+		d.recent.MoveToFront(e)
+		state.count++
+		return state.count, nil
+	}
+	if len(d.counts) >= 4096 {
+		oldest := d.recent.Remove(d.recent.Back()).(*nonceCount)
+		delete(d.counts, oldest.scope)
+	}
+	d.counts[key] = d.recent.PushFront(&nonceCount{scope: key, count: 1})
+	return 1, nil
+}
 
 // Apply authenticates the exact finalized wire Request-URI (RFC 3261 §25.1,
 // Errata 316). Route planning must precede this call. The returned flag identifies
@@ -49,42 +78,83 @@ func (d *DigestClient) Apply(req *sip.Request, res *sip.Response, auth DigestAut
 	if auth.Username == "" {
 		return false, ErrAuthMissingCredentials
 	}
-	chal, proxy, err := selectDigestChallenge(res, auth.AllowMD5)
+	challenges, proxy, err := digestChallenges(res, auth.AllowMD5)
 	if err != nil {
 		return false, err
-	}
-	authority := req.Recipient.HostPort()
-	if proxy && req.Route() != nil {
-		authority = req.Route().Address.HostPort()
-	}
-	key := digestScope{authority, chal.Realm, chal.Nonce, chal.Algorithm}
-	d.mu.Lock()
-	if d.counts == nil {
-		d.counts = make(map[digestScope]uint32)
-	}
-	count := d.counts[key]
-	if count == ^uint32(0) {
-		d.mu.Unlock()
-		return chal.Stale, fmt.Errorf("%w: nonce-count storage exhausted", ErrAuthRetriesExhausted)
-	}
-	count++
-	d.counts[key] = count
-	d.mu.Unlock()
-	// Snapshot before handing a repeatable body reader to the hash implementation.
-	body := slices.Clone(req.Body())
-	cred, err := digest.Digest(chal, digest.Options{Username: auth.Username, Password: auth.Password, Method: req.Method.String(), URI: req.Recipient.String(), Count: int(count), GetBody: func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(body)), nil }})
-	if err != nil {
-		return chal.Stale, fmt.Errorf("%w: %w", ErrAuthMalformedChallenge, err)
 	}
 	header := "Authorization"
 	if proxy {
 		header = "Proxy-Authorization"
 	}
-	for req.RemoveHeader(header) {
+	// RFC 3261 §22.3 and RFC 8760 §§2.4–2.5. A proxy and a UAS
+	// can challenge independently, even when their realm names match.
+	type scope struct{ header, realm string }
+	seen := make(map[scope]bool, len(challenges))
+	signed := make([]sip.Header, 0, len(challenges))
+	for _, chal := range challenges {
+		h, err := d.sign(req, header, chal, auth)
+		if err != nil {
+			return chal.Stale, err
+		}
+		signed = append(signed, h)
+		seen[scope{header, chal.Realm}] = true
 	}
-	req.AppendHeader(sip.NewHeader(header, cred.String()))
+	// RFC 7616 §3.4. A retry also consumes a nonce count at each
+	// previously authenticated hop, including the other header type.
+	for _, name := range []string{"Authorization", "Proxy-Authorization"} {
+		for _, h := range req.GetHeaders(name) {
+			if !digest.IsDigest(h.Value()) {
+				signed = append(signed, h)
+				continue
+			}
+			normalized, valid := normalizeDigestParams(h.Value())
+			c, err := digest.ParseCredentials(normalized)
+			if !valid || err != nil || seen[scope{name, c.Realm}] {
+				continue
+			}
+			seen[scope{name, c.Realm}] = true
+			if c.QOP != "" && c.Username == auth.Username && digestRank(c.Algorithm, auth.AllowMD5) > 0 {
+				chal := &digest.Challenge{
+					Realm: c.Realm, Nonce: c.Nonce, Algorithm: c.Algorithm,
+					QOP: []string{c.QOP}, Opaque: c.Opaque, Userhash: c.Userhash,
+				}
+				h, err = d.sign(req, name, chal, auth)
+				if err != nil {
+					return challenges[0].Stale, err
+				}
+			}
+			signed = append(signed, h)
+		}
+	}
+	for req.RemoveHeader("Authorization") {
+	}
+	for req.RemoveHeader("Proxy-Authorization") {
+	}
+	for _, h := range signed {
+		req.AppendHeader(h)
+	}
 	req.KeepRoute()
-	return chal.Stale, nil
+	return challenges[0].Stale, nil
+}
+
+func (d *DigestClient) sign(req *sip.Request, header string, chal *digest.Challenge, auth DigestAuth) (sip.Header, error) {
+	authority := req.Recipient.HostPort()
+	if header == "Proxy-Authorization" && req.Route() != nil {
+		authority = req.Route().Address.HostPort()
+	}
+	count, err := d.nextCount(digestScope{authority, chal.Realm, chal.Nonce, chal.Algorithm})
+	if err != nil {
+		return nil, err
+	}
+	cred, err := digest.Digest(chal, digest.Options{
+		Username: auth.Username, Password: auth.Password, Method: req.Method.String(),
+		URI: req.Recipient.String(), Count: int(count),
+		GetBody: func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(req.Body())), nil },
+	})
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrAuthMalformedChallenge, err)
+	}
+	return sip.NewHeader(header, cred.String()), nil
 }
 
 func digestRank(algorithm string, allowMD5 bool) int {
@@ -102,12 +172,21 @@ func digestRank(algorithm string, allowMD5 bool) int {
 }
 
 func selectDigestChallenge(res *sip.Response, allowMD5 bool) (*digest.Challenge, bool, error) {
+	challenges, proxy, err := digestChallenges(res, allowMD5)
+	if err != nil {
+		return nil, proxy, err
+	}
+	return challenges[0], proxy, nil
+}
+
+func digestChallenges(res *sip.Response, allowMD5 bool) ([]*digest.Challenge, bool, error) {
 	proxy := res.StatusCode == sip.StatusProxyAuthRequired
 	name := "WWW-Authenticate"
 	if proxy {
 		name = "Proxy-Authenticate"
 	}
-	var best *digest.Challenge
+	var best []*digest.Challenge
+	positions := make(map[string]int)
 	malformed := false
 	headers := res.GetHeaders(name)
 	for _, h := range headers {
@@ -131,11 +210,14 @@ func selectDigestChallenge(res *sip.Response, allowMD5 bool) (*digest.Challenge,
 		if digestRank(c.Algorithm, allowMD5) == 0 || !digest.CanDigest(c) {
 			continue
 		}
-		if best == nil || digestRank(c.Algorithm, allowMD5) > digestRank(best.Algorithm, allowMD5) {
-			best = c
+		if i, found := positions[c.Realm]; !found {
+			positions[c.Realm] = len(best)
+			best = append(best, c)
+		} else if digestRank(c.Algorithm, allowMD5) > digestRank(best[i].Algorithm, allowMD5) {
+			best[i] = c
 		}
 	}
-	if best != nil {
+	if len(best) > 0 {
 		return best, proxy, nil
 	}
 	if len(headers) == 0 || malformed {
@@ -231,9 +313,20 @@ func digestParams(value string) ([]string, bool) {
 }
 
 func parseDigestCredentials(value string) (*digest.Credentials, error) {
+	return parseDigestCredentialsForRealm(value, "")
+}
+
+func parseDigestCredentialsForRealm(value, realm string) (*digest.Credentials, error) {
 	parts, ok := digestParams(value)
 	if !ok {
 		return nil, ErrAuthRejected
+	}
+	c, err := digest.ParseCredentials("Digest " + strings.Join(parts, ", "))
+	if err != nil {
+		return nil, ErrAuthRejected
+	}
+	if realm != "" && c.Realm != realm {
+		return nil, nil
 	}
 	// RFC 7616 §3.4 requires nc-value to be exactly 8 unquoted hex digits (8LHEX).
 	found := false
@@ -247,10 +340,6 @@ func parseDigestCredentials(value string) (*digest.Credentials, error) {
 		}
 	}
 	if !found {
-		return nil, ErrAuthRejected
-	}
-	c, err := digest.ParseCredentials("Digest " + strings.Join(parts, ", "))
-	if err != nil {
 		return nil, ErrAuthRejected
 	}
 	return c, nil
@@ -398,18 +487,32 @@ func (v *DigestVerifier) Verify(req *sip.Request, lookup func(username string) (
 	if len(headers) == 0 || lookup == nil {
 		return ErrAuthMissingCredentials
 	}
-	if len(headers) != 1 {
-		return ErrAuthRejected
+	// RFC 3261 §22.3. Only this realm's credentials are authoritative.
+	var c *digest.Credentials
+	for _, h := range headers {
+		if !digest.IsDigest(h.Value()) {
+			continue
+		}
+		candidate, err := parseDigestCredentialsForRealm(h.Value(), v.config.Realm)
+		if err != nil {
+			return ErrAuthRejected
+		}
+		if candidate == nil {
+			continue
+		}
+		if c != nil {
+			return ErrAuthRejected
+		}
+		c = candidate
 	}
-	c, err := parseDigestCredentials(headers[0].Value())
-	if err != nil {
-		return ErrAuthRejected
+	if c == nil {
+		return ErrAuthMissingCredentials
 	}
 	c.Algorithm = strings.ToUpper(c.Algorithm)
 	if c.Algorithm == "" {
 		c.Algorithm = "MD5"
 	}
-	if c.Realm != v.config.Realm || c.URI != req.Recipient.String() || c.Userhash || c.Opaque != "" || c.Nc <= 0 || c.Cnonce == "" || !slices.Contains(v.config.QOP, c.QOP) {
+	if c.URI != req.Recipient.String() || c.Userhash || c.Opaque != "" || c.Nc <= 0 || c.Cnonce == "" || !slices.Contains(v.config.QOP, c.QOP) {
 		return ErrAuthRejected
 	}
 	expires, err := v.verifyNonce(c.Nonce, c.Algorithm)
@@ -463,4 +566,26 @@ func (v *DigestVerifier) Verify(req *sip.Request, lookup func(username string) (
 	}
 	state.counts[key] = c.Nc
 	return nil
+}
+
+// RFC 3261 §§8.2.7, 26.3.2.4. No server transaction or retransmission
+// timer is needed for an authentication challenge.
+func (v *DigestVerifier) challengeRequest(req *sip.Request, lookup func(string) (string, bool)) (*sip.Response, error) {
+	err := v.Verify(req, lookup)
+	if err == nil {
+		return nil, nil
+	}
+	headers, err := v.Challenge(errors.Is(err, ErrAuthStaleNonce))
+	if err != nil {
+		return nil, err
+	}
+	code, reason := sip.StatusUnauthorized, "Unauthorized"
+	if v.config.Proxy {
+		code, reason = sip.StatusProxyAuthRequired, "Proxy Authentication Required"
+	}
+	res := sip.NewResponseFromRequest(req, code, reason, nil)
+	for _, h := range headers {
+		res.AppendHeader(h)
+	}
+	return res, nil
 }

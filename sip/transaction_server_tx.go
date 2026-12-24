@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -19,6 +20,7 @@ type ServerTx struct {
 	onCancel                  func(r *Request)
 	cancelDelegated           bool
 	cancelProcessed           bool
+	cancelReplyPending        atomic.Bool
 	timer_g                   *time.Timer
 	timer_g_time              time.Duration
 	timer_h                   *time.Timer
@@ -31,8 +33,10 @@ type ServerTx struct {
 	reliable                  bool
 	allowNonInviteProvisional bool
 	finalResponse             bool
+	bareFinal                 bool
 	accepted                  bool
-	acceptedResponses         map[string]*Response
+	acceptedAcks              map[ackKey]struct{}
+	ackIndex                  *ackIndex
 	lastResponse              *Response
 	created                   time.Time
 }
@@ -141,6 +145,23 @@ func (tx *ServerTx) respondCancel(res *Response) error {
 }
 
 func (tx *ServerTx) Respond(res *Response) error {
+	return tx.respond(res, false)
+}
+
+// RespondInternalError completes an unfinished request after a handler
+// failure (RFC 3261 §§8.2.6, 21.5.1). Never overwrite a final, including
+// an automatic 487. A broken response hook cannot suppress the minimal 500.
+func (tx *ServerTx) RespondInternalError() error {
+	tx.mu.Lock()
+	finished := tx.closed || tx.finalResponse
+	tx.mu.Unlock()
+	if finished || tx.origin.IsAck() {
+		return nil
+	}
+	return tx.respond(NewResponseFromRequest(tx.origin, 500, "Server Internal Error", nil), true)
+}
+
+func (tx *ServerTx) respond(res *Response, fallback bool) error {
 	tx.mu.Lock()
 	closed := tx.closed
 	tx.mu.Unlock()
@@ -148,14 +169,20 @@ func (tx *ServerTx) Respond(res *Response) error {
 		return ErrTransactionTerminated
 	}
 	original := res.Clone()
-	var err error
-	res, err = tx.prepareResponse(res)
+	prepared, err := tx.prepareResponse(res)
+	if err == nil {
+		err = prepared.Validate()
+	}
+	bare := false
+	if fallback && (err != nil || prepared.StatusCode != 500) {
+		prepared = original
+		bare = true
+		err = prepared.Validate()
+	}
 	if err != nil {
 		return err
 	}
-	if err := res.Validate(); err != nil {
-		return err
-	}
+	res = prepared
 	// RFC 4320 §§4.1–4.2: no non-INVITE 408 or provisional except 100.
 	if !tx.origin.IsInvite() {
 		if res.StatusCode == 408 {
@@ -174,7 +201,7 @@ func (tx *ServerTx) Respond(res *Response) error {
 	tx.mu.Lock()
 	tx.ioReserved = true
 	tx.awaitWrite = true
-	if tx.closed {
+	if tx.closed || fallback && tx.finalResponse {
 		<-tx.ioSlots
 		tx.ioReserved = false
 		tx.mu.Unlock()
@@ -189,6 +216,9 @@ func (tx *ServerTx) Respond(res *Response) error {
 		input = server_input_user_2xx
 	default:
 		input = server_input_user_300_plus
+	}
+	if bare {
+		tx.bareFinal = true
 	}
 	tx.fsmResp = res
 	tx.responseTemplate = original
@@ -284,6 +314,7 @@ func (tx *ServerTx) delete(err error) bool {
 		return false
 	}
 	tx.closed = true
+	tx.removeDialogs()
 	close(tx.protocolDone)
 	tx.fsmErr = err
 	for _, p := range []**time.Timer{&tx.timer_g, &tx.timer_h, &tx.timer_i, &tx.timer_j, &tx.timer_l, &tx.timer_1xx} {
@@ -320,12 +351,9 @@ func (tx *ServerTx) matchesAcceptedAckUnsafe(req *Request) bool {
 	if !tx.accepted || tx.closed {
 		return false
 	}
-	for _, res := range tx.acceptedResponses {
-		if sameAckDialog(req, res) {
-			return true
-		}
-	}
-	return false
+	k, ok := dialogAckKey(req)
+	_, found := tx.acceptedAcks[k]
+	return ok && found
 }
 
 // nonInviteTryingDelay is when Timer E is first reset to T2 (RFC 4320 §4.1).

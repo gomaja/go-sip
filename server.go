@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"runtime/debug"
 	"sort"
 	"strings"
 	"sync"
@@ -52,6 +53,7 @@ type Server struct {
 
 	log *slog.Logger
 
+	challenge           func(*sip.Request) (*sip.Response, error)
 	requestMiddlewares  []func(context.Context, *sip.Request) error
 	responseMiddlewares []func(context.Context, *sip.Request, *sip.Response) error
 	allow               []sip.RequestMethod
@@ -76,6 +78,21 @@ func WithServerLogger(logger *slog.Logger) ServerOption {
 	}
 }
 
+// WithStatelessDigest authenticates new requests before allocating server
+// transactions (RFC 3261 §§8.2.7, 26.3.2.4). Only accepted requests reach
+// request middleware. Response middleware also runs for 401/407 responses.
+// The lookup runs on the transport reader and must be fast and concurrent.
+// ACK and CANCEL are handled by the transaction layer without a challenge.
+func WithStatelessDigest(v *DigestVerifier, lookup func(username string) (password string, ok bool)) ServerOption {
+	return func(s *Server) error {
+		if v == nil || lookup == nil {
+			return errors.New("stateless digest requires a verifier and a credential lookup")
+		}
+		s.challenge = func(req *sip.Request) (*sip.Response, error) { return v.challengeRequest(req, lookup) }
+		return nil
+	}
+}
+
 // NewServer creates new instance of SIP server handle.
 // Allows creating server transaction handlers
 // It uses User Agent transport and transaction layer
@@ -87,6 +104,7 @@ func NewServer(ua *UserAgent, options ...ServerOption) (*Server, error) {
 
 	// Handle our transaction layer requests
 	s.tx.SetServerResponseHook(s.newResponseHook)
+	s.tx.SetStatelessChallenge(s.challenge)
 	s.tx.OnRequest(s.handleRequest)
 	return s, nil
 }
@@ -360,7 +378,8 @@ func (srv *Server) handleRequest(req *sip.Request, tx *sip.ServerTx) {
 func (srv *Server) dispatchRequest(req *sip.Request, tx *sip.ServerTx, handler RequestHandler) {
 	if !srv.admit() {
 		if tx != nil {
-			tx.Terminate()
+			_ = tx.Respond(sip.NewResponseFromRequest(req, 503, "Service Unavailable", nil))
+			tx.TerminateGracefully()
 		}
 		return
 	}
@@ -383,16 +402,28 @@ func (srv *Server) dispatchRequest(req *sip.Request, tx *sip.ServerTx, handler R
 		defer tx.TerminateGracefully()
 		serverTx = &responseTransaction{ServerTransaction: tx, server: srv, ctx: ctx, req: req}
 	}
+	// Middleware and handlers run outside transaction locks. The FSM
+	// decides whether a final (including a racing CANCEL) already won.
+	failed := false
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			srv.log.Error("SIP request handler panicked", "method", req.Method,
+				"panic_type", fmt.Sprintf("%T", recovered), "stack", string(debug.Stack()))
+			failed = true
+		}
+		if failed && tx != nil {
+			if err := tx.RespondInternalError(); err != nil {
+				srv.log.Error("Failed to send final error response")
+			}
+		}
+	}()
 	srv.configMu.RLock()
 	middlewares := append([]func(context.Context, *sip.Request) error(nil), srv.requestMiddlewares...)
 	srv.configMu.RUnlock()
 	for _, mid := range middlewares {
 		if err := mid(ctx, req); err != nil {
-			if req.IsCancel() {
-				srv.log.Error("CANCEL middleware failed")
-				return
-			}
-			srv.log.Error("Request middleware failed", "error", err)
+			srv.log.Error("SIP request middleware failed", "method", req.Method, "error", fmt.Sprintf("%T", err))
+			failed = true
 			return
 		}
 	}
@@ -400,12 +431,10 @@ func (srv *Server) dispatchRequest(req *sip.Request, tx *sip.ServerTx, handler R
 		handler = srv.getHandler(req.Method)
 	}
 	if err := handler(ctx, req, serverTx); err != nil {
-		// Stateless CANCEL routing errors may include the complete Request-URI.
-		if req.IsCancel() {
-			srv.log.Error("CANCEL handler failed", "transport", errors.Is(err, sip.ErrTransactionTransport))
-			return
-		}
-		srv.log.Error("Request handler failed", "error", err)
+		srv.log.Error("SIP request handler failed", "method", req.Method, "error", fmt.Sprintf("%T", err))
+		// RFC 4320 §4.2. A non-INVITE proxy must not send a late
+		// final response after the downstream Timer F has expired.
+		failed = req.IsInvite() || !errors.Is(err, sip.ErrTransactionTimeout)
 	}
 }
 

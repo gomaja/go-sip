@@ -68,7 +68,11 @@ func (s *DialogClientSession) recordLeg(r *sip.Response) *clientLeg {
 	}
 	s.legsMu.Lock()
 	defer s.legsMu.Unlock()
-	if s.legs == nil {
+	ended := s.LoadState() == sip.DialogStateEnded
+	if ended && r.IsProvisional() {
+		return nil
+	}
+	if !ended && s.legs == nil {
 		s.legs = make(map[string]*clientLeg)
 	}
 	leg := s.legs[id]
@@ -80,7 +84,7 @@ func (s *DialogClientSession) recordLeg(r *sip.Response) *clientLeg {
 			return nil
 		}
 		leg = &clientLeg{id: id, localSeq: s.InviteRequest.CSeq().SeqNo}
-		if len(s.legs) < s.maxLegs() {
+		if !ended && len(s.legs) < s.maxLegs() {
 			s.legs[id] = leg
 		}
 	}
@@ -113,6 +117,9 @@ func (s *DialogClientSession) selectPrimary(leg *clientLeg, r *sip.Response) {
 	defer s.prepareMu.Unlock()
 	s.legsMu.Lock()
 	defer s.legsMu.Unlock()
+	if s.LoadState() == sip.DialogStateEnded {
+		return
+	}
 	// Even a full set of provisional dialogs cannot displace the first 2xx.
 	if s.legs[leg.id] == nil {
 		for id := range s.legs {
@@ -120,6 +127,7 @@ func (s *DialogClientSession) selectPrimary(leg *clientLeg, r *sip.Response) {
 				s.cache.dialogs.CompareAndDelete(id, s)
 			}
 			delete(s.legs, id)
+			delete(s.prackSequences, id)
 			break
 		}
 		s.legs[leg.id] = leg
@@ -178,6 +186,18 @@ func (s *DialogClientSession) Legs() []DialogLeg {
 // for this INVITE, independent of the application's call context.
 func (s *DialogClientSession) installForkHandler(tx sip.ClientTransaction, primary string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 64*s.UA.Client.Timers().T1)
+	replay := make(map[string]*sip.Request)
+	s.legsMu.Lock()
+	if s.LoadState() != sip.DialogStateEnded {
+		s.forkReplay = replay
+	}
+	s.legsMu.Unlock()
+	context.AfterFunc(ctx, func() {
+		s.legsMu.Lock()
+		clear(replay)
+		s.forkReplay = nil
+		s.legsMu.Unlock()
+	})
 	var start sync.Once
 	queue := make(chan *sip.Response, 16)
 	if !tx.OnRetransmission(func(r *sip.Response) {
@@ -193,6 +213,17 @@ func (s *DialogClientSession) installForkHandler(tx sip.ClientTransaction, prima
 					case res := <-queue:
 						if ctx.Err() != nil {
 							return
+						}
+						id, err := sip.DialogIDFromResponse(res)
+						if err != nil {
+							continue
+						}
+						s.legsMu.Lock()
+						ack := replay[id]
+						s.legsMu.Unlock()
+						if ack != nil {
+							_ = s.UA.Client.WriteRequest(ack.Clone(), s.requestValidate)
+							continue
 						}
 						s.handleFork(ctx, res, primary, true)
 					}
@@ -346,7 +377,7 @@ func (s *DialogClientSession) handleFork(ctx context.Context, r *sip.Response, p
 			s.legsMu.Lock()
 			leg.session = other
 			leg.cleaned = !keep
-			if s.cache != nil {
+			if s.cache != nil && s.legs[leg.id] == leg && s.LoadState() != sip.DialogStateEnded {
 				s.cache.dialogs.Store(leg.id, other)
 			}
 			s.legsMu.Unlock()

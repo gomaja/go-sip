@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gomaja/go-sip/sip"
@@ -93,6 +94,42 @@ func (c *B2BUACall) close() {
 // HandleRequest creates a new call or dispatches a request by its complete
 // dialog identity (RFC 3261 §§12–15). Unknown dialogs receive 481.
 func (b *B2BUA) HandleRequest(ctx context.Context, req *sip.Request, tx sip.ServerTransaction) error {
+	if tx == nil || req.IsAck() {
+		return b.handleRequest(ctx, req, tx)
+	}
+	upstream := &bridgeTransaction{ServerTransaction: tx}
+	err := b.handleRequest(ctx, req, upstream)
+	if err == nil || upstream.final.Load() || errors.Is(tx.Err(), sip.ErrTransactionCanceled) {
+		return err
+	}
+	// RFC 3261 §§9.2, 21.4.1, 21.5.3. Failures before a final
+	// must also answer when the bridge is used directly as a handler.
+	code, reason := 502, "Bad Gateway"
+	switch {
+	case errors.Is(err, ErrDialogInviteNoContact), errors.Is(err, ErrDialogInvalidCseq):
+		code, reason = 400, "Bad Request"
+	case req.IsInvite() && (errors.Is(err, context.Canceled) || errors.Is(err, sip.ErrTransactionCanceled)):
+		code, reason = 487, "Request Terminated"
+	}
+	return errors.Join(err, tx.Respond(sip.NewResponseFromRequest(req, code, reason, nil)))
+}
+
+// Dialog operations can return an error after answering (for example
+// a rejected session refresh or a failed BYE on the opposite leg).
+type bridgeTransaction struct {
+	sip.ServerTransaction
+	final atomic.Bool
+}
+
+func (tx *bridgeTransaction) Respond(res *sip.Response) error {
+	err := tx.ServerTransaction.Respond(res)
+	if err == nil && !res.IsProvisional() {
+		tx.final.Store(true)
+	}
+	return err
+}
+
+func (b *B2BUA) handleRequest(ctx context.Context, req *sip.Request, tx sip.ServerTransaction) error {
 	if req.IsInvite() && (req.To() == nil || !req.To().Params.Has("tag")) {
 		return b.invite(ctx, req, tx)
 	}

@@ -383,3 +383,63 @@ func TestDialogForkEarlyLegCannotAffectWinner(t *testing.T) {
 		require.Equal(t, 200, bye.result()[0].StatusCode)
 	})
 }
+
+func TestEarlyForkLimitAndFinish(t *testing.T) {
+	p, inv := proxyTestSetup(t)
+	tx := newDialogM5ATx()
+	defer tx.Terminate()
+	p.Client.TxRequester = dialogM5ARequester(func(_ context.Context, r *sip.Request) (sip.ClientTransaction, error) {
+		if r.IsInvite() {
+			return tx, nil
+		}
+		reply := newDialogM5ATx()
+		reply.responses <- sip.NewResponseFromRequest(r, 200, "OK", nil)
+		return reply, nil
+	})
+	cache := NewDialogClientCache(p.Client, sip.ContactHeader{Address: sip.Uri{Host: "local"}})
+	s, err := cache.WriteInvite(t.Context(), inv)
+	require.NoError(t, err)
+	s.forkPolicy.MaxLegs = 4
+	var r *sip.Response
+	for i := range 1000 {
+		r = forkResponse(inv, fmt.Sprintf("early%d", i))
+		r.StatusCode = 180
+		r.AppendHeader(sip.NewHeader("Require", "100rel"))
+		seq := sip.RSeqHeader(1)
+		r.AppendHeader(&seq)
+		_, err = s.Prack(t.Context(), r, nil)
+		if i < 4 {
+			require.NoError(t, err)
+		} else {
+			require.ErrorIs(t, err, ErrReliableProvisional)
+		}
+	}
+	require.Len(t, s.Legs(), 4)
+	require.Equal(t, 4, cache.dialogsLen())
+	require.Len(t, s.prackSequences, 4)
+	require.NoError(t, s.Close())
+	require.Zero(t, cache.dialogsLen())
+	require.Empty(t, s.Legs())
+	require.Empty(t, s.prackSequences)
+	require.Nil(t, s.recordLeg(r))
+}
+
+func TestForkFinishRetainsOnlyTransactionACK(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, tx, sent, cache := forkedDialog(t, AnswerOptions{}, "")
+		ack := sip.NewRequest(sip.ACK, sip.Uri{})
+		ack.SetBody([]byte("answer"))
+		require.NoError(t, s.WriteAck(t.Context(), ack))
+		first := <-sent
+		require.NoError(t, s.Close())
+		require.Empty(t, s.Legs())
+		require.Zero(t, cache.dialogsLen())
+		tx.hook(s.InviteResponse.Clone())
+		synctest.Wait()
+		require.Len(t, sent, 1)
+		replay := <-sent
+		require.Equal(t, first.Body(), replay.Body())
+		require.Equal(t, first.Via().Value(), replay.Via().Value())
+		require.Empty(t, s.Legs())
+	})
+}

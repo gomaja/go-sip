@@ -110,6 +110,41 @@ server transactions. Call `UserAgent.Shutdown(ctx)` to drain the entire user age
 including client transactions, and release its transports. A deadline forces
 remaining resources to close. `Close` provides immediate cleanup.
 
+## Resource limits
+
+Source limits use the observed peer address, ignoring the port and IPv6 zone.
+Each IPv4 address (including IPv4-mapped IPv6) has its own bucket. IPv6
+addresses share a bucket within each /64.
+
+| Resource | Default |
+| --- | --- |
+| Server transactions, including setup | 8,192 total and 512 per source |
+| TCP, TLS, WS and WSS connections | 1,024 per transport, including handshakes, with 64 inbound per source and 128 slots reserved for outbound dials |
+| SCTP associations | 1,024 |
+| SIP parser | 65,535 bytes per message, 16,384 header bytes, 128 headers and 64 parameters per field |
+| TCP and TLS framing | 10 seconds for headers and a separate 30 seconds for the body, starting when headers finish |
+| WS and WSS framing | 65,535 bytes and 10 seconds for a complete message across all fragments |
+| Stream and WebSocket connections | 10 seconds for a handshake, 2 minutes for idle reads, 10 seconds for writes and 8 malformed messages per connection |
+
+Use `sip.WithServerTransactionLimits(total, perIP)` to tune admission. New
+requests over the source limit are dropped. Global exhaustion normally returns
+503 with `Retry-After: 1`. Retransmissions and matching CANCELs still reach
+existing transactions. Limit warnings report aggregate drop counts at most
+once per minute per transaction layer or transport.
+
+Configure `MaxConnections`, `MaxConnectionsPerIP`, `ReservedOutbound` and
+`MaxBadMessages` on each stream or WebSocket transport. The default reserve
+is one eighth of the connection limit, with at least one slot for limits
+above one. TCP and TLS INVITE response reconnects use the inbound budget and
+only dial the observed IP at the Via port or transport default. This deliberately
+omits the DNS fallback recommended by RFC 3261 §18.2.2.
+
+Set `HeaderTimeout` and, for TCP and TLS, `BodyTimeout` to change the absolute
+deadlines. Partial reads do not extend them. Zero selects defaults and negative
+values disable the corresponding transaction, stream or WebSocket admission
+limit or timeout. Set parser limits with `sip.WithMaxMessageSize`,
+`sip.WithMaxHeaderBytes`, `sip.WithMaxHeaders` and `sip.WithMaxHeaderParams`.
+
 ## Dialog extensions
 
 Use `DialogServerSession.RespondReliable` for reliable 101–199 responses and
