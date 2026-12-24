@@ -5,10 +5,10 @@ github.com/gobwas/httphead v0.1.0 h1:exrUm0f4YX0L7EBwZHuCF4GDp8aJfVeBrlLQrs6NqWU
 github.com/gobwas/httphead v0.1.0/go.mod h1:O/RXo79gxV8G+RqlR/otEwx4Q36zl9rqC5u12GKvMCM=
 github.com/gobwas/ws v1.6.0 h1:xleyKxpyLbTkVLZiKE/J8yYrUCWNaQCfyb+B0ji0/fo=
 github.com/gobwas/ws v1.6.0/go.mod h1:q9xc6wHP8xO4NsQjTN1y7E37A9+fV/Xz2LgNcyeRbyE=
-github.com/gomaja/go-ctxsync v0.0.0-20261015170731-23c9cb67b19b h1:uZUS8FpD0aJfzLwz4sVXuZy7QeBkNr2S0w6yMfNJGa0=
-github.com/gomaja/go-ctxsync v0.0.0-20261015170731-23c9cb67b19b/go.mod h1:DHmXkdnCX0SXFMVg+lQy+VX3T+8wOl9pyHL59VMzcPw=
-github.com/gomaja/go-sctp v0.0.0-20261223001921-d2fae01e1388 h1:JYjmsOqK6C5eICEQbmnc3OTxSkFRmDYAxo4QXsdnW/I=
-github.com/gomaja/go-sctp v0.0.0-20261223001921-d2fae01e1388/go.mod h1:jPq4cFMuSmF6x0UB4yExAJqEDOkfxLYwWzyFSRLQfR8=
+github.com/gomaja/go-ctxsync v0.0.0-20261223062723-79a9e45dd342 h1:D0lr0JbyPrq9gzWHK1qBhyn4yyltHcus2fP+oDQZXfo=
+github.com/gomaja/go-ctxsync v0.0.0-20261223062723-79a9e45dd342/go.mod h1:DHmXkdnCX0SXFMVg+lQy+VX3T+8wOl9pyHL59VMzcPw=
+github.com/gomaja/go-sctp v0.0.0-20261223064617-7f657bb482d7 h1:6GO3752fJCynIOmilceSlj7/fXooiI1eTWIxQTZnIWE=
+github.com/gomaja/go-sctp v0.0.0-20261223064617-7f657bb482d7/go.mod h1:noatwMPSojoOTwB2WIMuVQGnRIeQnJIynphkFOxyKh4=
 github.com/google/go-cmp v0.6.0 h1:ofyhxvXcZhMsU5ulbFiLKl/XBFqE1GSq7atu8tAmTRI=
 github.com/google/go-cmp v0.6.0/go.mod h1:17dUlkBOakJ0+DkrSSNjCkIjxS6bF9zb3elmeNGIjoY=
 github.com/google/uuid v1.6.0 h1:NIvaJDMOsjHA8n1jAhLSgzrAzy1Hgr+hNrb57e+94F0=
