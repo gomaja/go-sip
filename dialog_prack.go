@@ -6,12 +6,30 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gomaja/go-sip/sip"
 )
 
-var ErrReliableProvisional = errors.New("invalid reliable provisional response")
+var (
+	ErrReliableProvisional = errors.New("invalid reliable provisional response")
+	ErrReliableSuperseded  = fmt.Errorf("%w: superseded by final response", ErrReliableProvisional)
+	ErrReliableTimeout     = fmt.Errorf("%w: PRACK timeout", ErrReliableProvisional)
+)
+
+// ReliableSupersededError identifies the outstanding response when a
+// final response stopped its retransmissions before PRACK (RFC 3262 §3).
+type ReliableSupersededError struct{ CSeq, RSeq uint32 }
+
+func (*ReliableSupersededError) Error() string { return ErrReliableSuperseded.Error() }
+func (*ReliableSupersededError) Unwrap() error { return ErrReliableSuperseded }
+
+// ReliableTimeoutError identifies the response still awaiting PRACK at 64*T1.
+type ReliableTimeoutError struct{ CSeq, RSeq uint32 }
+
+func (*ReliableTimeoutError) Error() string { return ErrReliableTimeout.Error() }
+func (*ReliableTimeoutError) Unwrap() error { return ErrReliableTimeout }
 
 func headerHasToken(headers []sip.Header, token string) bool {
 	for _, h := range headers {
@@ -25,9 +43,32 @@ func headerHasToken(headers []sip.Header, token string) bool {
 }
 
 type reliableProvisional struct {
-	rseq, cseq   uint32
-	hasSDP       bool
-	acknowledged chan struct{}
+	rseq, cseq uint32
+	hasSDP     bool
+	done       chan struct{}
+	result     error // immutable after done closes
+}
+
+// Under reliableMu, stop retransmissions without discarding the RAck match.
+func (p *reliableProvisional) complete(err error) {
+	select {
+	case <-p.done:
+	default:
+		p.result = err
+		close(p.done)
+	}
+}
+
+// RFC 3262 §3: an outstanding response can still be acknowledged after
+// the final response, until its own INVITE transaction ends.
+func (s *DialogServerSession) forgetReliable(seq uint32) {
+	s.reliableMu.Lock()
+	defer s.reliableMu.Unlock()
+	if p := s.reliablePending[seq]; p != nil {
+		p.complete(sip.ErrTransactionTerminated)
+		delete(s.reliablePending, seq)
+	}
+	delete(s.reliableFinal, seq)
 }
 
 // RespondReliable sends one reliable 101..199 and waits for PRACK. Only one
@@ -77,7 +118,7 @@ func (s *DialogServerSession) RespondReliable(ctx context.Context, statusCode in
 		return ErrReliableProvisional
 	}
 	s.reliableMu.Lock()
-	if s.reliableFinal[req.CSeq().SeqNo] {
+	if s.reliableFinal[req.CSeq().SeqNo] || s.reliablePending[req.CSeq().SeqNo] != nil {
 		s.reliableMu.Unlock()
 		return ErrReliableProvisional
 	}
@@ -96,16 +137,12 @@ func (s *DialogServerSession) RespondReliable(ctx context.Context, statusCode in
 			hasSDP = false
 		}
 	}
-	pending := &reliableProvisional{hasSDP: hasSDP, rseq: s.reliableSequence, cseq: req.CSeq().SeqNo, acknowledged: make(chan struct{})}
-	s.reliablePending = pending
+	pending := &reliableProvisional{hasSDP: hasSDP, rseq: s.reliableSequence, cseq: req.CSeq().SeqNo, done: make(chan struct{})}
+	if s.reliablePending == nil {
+		s.reliablePending = make(map[uint32]*reliableProvisional)
+	}
+	s.reliablePending[pending.cseq] = pending
 	s.reliableMu.Unlock()
-	defer func() {
-		s.reliableMu.Lock()
-		if s.reliablePending == pending {
-			s.reliablePending = nil
-		}
-		s.reliableMu.Unlock()
-	}()
 	res := sip.NewResponseFromRequest(req, statusCode, reason, body)
 	for _, h := range headers {
 		res.AppendHeader(sip.HeaderClone(h))
@@ -120,7 +157,12 @@ func (s *DialogServerSession) RespondReliable(ctx context.Context, statusCode in
 	timers := s.ua.Client.Timers()
 	deadline := time.NewTimer(64 * timers.T1)
 	defer deadline.Stop()
-	if err := s.WriteResponse(res); err != nil {
+	if err := s.writeProvisional(res, pending); err != nil {
+		s.reliableMu.Lock()
+		if s.reliablePending[pending.cseq] == pending {
+			delete(s.reliablePending, pending.cseq)
+		}
+		s.reliableMu.Unlock()
 		return err
 	}
 	interval := timers.T1
@@ -128,34 +170,59 @@ func (s *DialogServerSession) RespondReliable(ctx context.Context, statusCode in
 	defer retransmit.Stop()
 	for {
 		select {
-		case <-pending.acknowledged:
-			return nil
+		case <-pending.done:
+			return pending.result
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-stop:
-			return context.Canceled
-		case <-s.Context().Done():
-			return context.Cause(s.Context())
-		case <-deadline.C:
-			return fmt.Errorf("%w: PRACK timeout", ErrReliableProvisional)
-		case <-retransmit.C:
 			select {
-			case <-pending.acknowledged:
-				return nil
+			case <-pending.done:
+				return pending.result
 			default:
+				return context.Canceled
 			}
-			if err := s.WriteResponse(res.Clone()); err != nil {
-				select {
-				case <-pending.acknowledged:
-					return nil
-				default:
-					return err
-				}
+		case <-deadline.C:
+			return s.timeoutReliable(req, pending)
+		case <-retransmit.C:
+			if err := s.writeProvisional(res.Clone(), pending); err != nil {
+				return err
 			}
-			interval = min(2*interval, timers.T2)
+			// RFC 3262 §3: unlike 2xx, the interval is not capped at T2.
+			interval *= 2
 			retransmit.Reset(interval)
 		}
 	}
+}
+
+// RFC 3262 §3: reject the INVITE at 64*T1. The server transaction owns
+// retransmissions of the 504 and the non-2xx ACK, so do not wait for it.
+func (s *DialogServerSession) timeoutReliable(req *sip.Request, p *reliableProvisional) error {
+	res := sip.NewResponseFromRequest(req, 504, "Server Time-out", nil)
+	s.reliableWriteMu.Lock()
+	s.reliableMu.Lock()
+	select {
+	case <-p.done:
+		s.reliableMu.Unlock()
+		s.reliableWriteMu.Unlock()
+		return p.result
+	default:
+	}
+	timeout := &ReliableTimeoutError{CSeq: p.cseq, RSeq: p.rseq}
+	s.markFinal(p.cseq, timeout)
+	s.reliableMu.Unlock()
+	s.reliableWriteMu.Unlock()
+	_, tx, reinvite := s.responseExchange(res)
+	if !reinvite {
+		if req != s.InviteRequest {
+			return timeout
+		}
+		s.prepareMu.Lock()
+		s.InviteResponse = res
+		s.prepareMu.Unlock()
+	} else {
+		defer s.clearExchange(p.cseq)
+	}
+	return errors.Join(timeout, s.RespondRequest(req, tx, res))
 }
 
 // ReadPrack matches the complete RAck triple on this dialog (RFC 3262 §3).
@@ -169,8 +236,8 @@ func (s *DialogServerSession) ReadPrack(req *sip.Request, tx sip.ServerTransacti
 		return rejectPrack(req, tx)
 	}
 	s.reliableMu.Lock()
-	p := s.reliablePending
-	matched := !s.reliableClosed && p != nil && rack.RSeq == p.rseq && rack.CSeq == p.cseq && rack.Method == sip.INVITE
+	p := s.reliablePending[rack.CSeq]
+	matched := p != nil && rack.RSeq == p.rseq && rack.Method == sip.INVITE
 	s.reliableMu.Unlock()
 	if !matched {
 		return rejectPrack(req, tx)
@@ -179,12 +246,12 @@ func (s *DialogServerSession) ReadPrack(req *sip.Request, tx sip.ServerTransacti
 		return err
 	}
 	s.reliableMu.Lock()
-	if s.reliablePending != p {
+	if s.reliablePending[rack.CSeq] != p {
 		s.reliableMu.Unlock()
 		return rejectPrack(req, tx)
 	}
-	s.reliablePending = nil
-	close(p.acknowledged)
+	delete(s.reliablePending, rack.CSeq)
+	p.complete(nil)
 	s.reliableMu.Unlock()
 	res := sip.NewResponseFromRequest(req, 200, "OK", nil)
 	res.AppendHeader(s.RecvInfo())
@@ -209,6 +276,49 @@ func (s *DialogServerCache) ReadPrack(req *sip.Request, tx sip.ServerTransaction
 // strictly consecutive RSeqs (RFC 3262 §4, Errata 315,4603,4604). Ignored
 // duplicates and out-of-order responses return (nil,nil).
 func (s *DialogClientSession) Prack(ctx context.Context, res *sip.Response, body []byte, headers ...sip.Header) (*sip.Response, error) {
+	return s.prack(ctx, res, body, func() {}, headers...)
+}
+
+// prackGroup runs the automatic PRACKs of one INVITE attempt. Each belongs to
+// one early dialog, so neither its failure nor its silence may hold or end the
+// INVITE that another branch can still answer (RFC 3261 §13.2.2.4).
+type prackGroup struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+	slots  chan struct{}
+	wg     sync.WaitGroup
+}
+
+func newPrackGroup(ctx context.Context) *prackGroup {
+	g := &prackGroup{slots: make(chan struct{}, 64)}
+	g.ctx, g.cancel = context.WithCancel(ctx)
+	return g
+}
+
+// send returns once the PRACK is on the wire. With every slot taken, the
+// callee's own retransmission of the provisional response retries it.
+func (g *prackGroup) send(s *DialogClientSession, res *sip.Response) {
+	select {
+	case g.slots <- struct{}{}:
+	default:
+		return
+	}
+	sent := make(chan struct{})
+	onSent := sync.OnceFunc(func() { close(sent) })
+	g.wg.Go(func() {
+		defer func() { <-g.slots }()
+		defer onSent()
+		_, _ = s.prack(g.ctx, res, nil, onSent)
+	})
+	<-sent
+}
+
+func (g *prackGroup) stop() {
+	g.cancel()
+	g.wg.Wait()
+}
+
+func (s *DialogClientSession) prack(ctx context.Context, res *sip.Response, body []byte, onSent func(), headers ...sip.Header) (*sip.Response, error) {
 	if res == nil || res.StatusCode < 101 || res.StatusCode > 199 || !headerHasToken(res.GetHeaders("Require"), "100rel") || res.RSeq() == nil || *res.RSeq() == 0 || res.CSeq() == nil || res.CSeq().MethodName != sip.INVITE {
 		return nil, ErrReliableProvisional
 	}
@@ -225,14 +335,24 @@ func (s *DialogClientSession) Prack(ctx context.Context, res *sip.Response, body
 	if res.From() == nil || s.InviteRequest.From() == nil || res.From().Params.GetOr("tag", "") != s.InviteRequest.From().Params.GetOr("tag", "") || res.CallID() == nil || s.InviteRequest.CallID() == nil || res.CallID().Value() != s.InviteRequest.CallID().Value() || (res.CSeq().SeqNo != s.InviteRequest.CSeq().SeqNo && (currentInvite == 0 || res.CSeq().SeqNo != currentInvite)) {
 		return nil, ErrReliableProvisional
 	}
+	// RFC 3262 §§3–4, verified errata 4600, 4603, 4604. Forks
+	// sequence their reliable responses and their PRACKs independently.
+	if res.CSeq().SeqNo == s.InviteRequest.CSeq().SeqNo && s.recordLeg(res) == nil {
+		return nil, ErrReliableProvisional
+	}
 	key := fmt.Sprintf("%s/%d", id, res.CSeq().SeqNo)
-	s.prackMu.Lock()
-	defer s.prackMu.Unlock()
 	n := uint32(*res.RSeq())
+	s.prackMu.Lock()
 	last, seen := s.prackSequences[key]
 	if seen && (n <= last || n != last+1) {
+		s.prackMu.Unlock()
 		return nil, nil
 	}
+	if s.prackSequences == nil {
+		s.prackSequences = make(map[string]uint32)
+	}
+	s.prackSequences[key] = n // RFC 3262 §4: receipt is remembered even if PRACK fails.
+	s.prackMu.Unlock()
 	req := sip.NewRequest(sip.PRACK, s.InviteRequest.Recipient)
 	req.SetBody(body)
 	req.AppendHeader(sip.HeaderClone(s.InviteRequest.From()))
@@ -249,11 +369,10 @@ func (s *DialogClientSession) Prack(ctx context.Context, res *sip.Response, body
 		target = h.Address
 	}
 	routes := dialogRouteSet(res.GetHeaders("Record-Route"), true)
-	if s.prackSequences == nil {
-		s.prackSequences = make(map[string]uint32)
-	}
-	s.prackSequences[key] = n // RFC 3262 §4: receipt is remembered even if PRACK fails.
-	response, err := s.Do(ctx, req, func(r *sip.Request) { applyDialogRoute(r, target, routes) })
+	response, err := s.doRequest(ctx, req, s.UA.Client, s.auth, true, s.UA.GlareRetryScale, func(ctx context.Context, req *sip.Request, challenge *sip.Response) (sip.ClientTransaction, error) {
+		defer onSent()
+		return s.transactionRequest(ctx, req, challenge, func(r *sip.Request) { applyDialogRoute(r, target, routes) })
+	}, s.buildDialogACK)
 	if err != nil {
 		return response, err
 	}
@@ -269,6 +388,9 @@ func (s *DialogServerSession) stopReliable() {
 	defer s.reliableMu.Unlock()
 	if !s.reliableClosed {
 		s.reliableClosed = true
+		for _, p := range s.reliablePending {
+			p.complete(context.Canceled)
+		}
 		if s.reliableStop != nil {
 			close(s.reliableStop)
 		}

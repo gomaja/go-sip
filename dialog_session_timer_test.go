@@ -170,7 +170,7 @@ func TestSessionTimerExpiryAndStop(t *testing.T) {
 	var byes atomic.Int32
 	c, err := NewSessionTimerController(d, SessionTimerNegotiation{Enabled: true, SessionExpires: time.Hour, Refresher: "uas"}, "uac", nil, func(context.Context) error { byes.Add(1); return nil })
 	require.NoError(t, err)
-	d.endWithCause(nil)
+	d.finish(nil)
 	waitTimerDone(t, c)
 	require.Zero(t, byes.Load())
 }
@@ -438,4 +438,73 @@ func TestSessionTimerControllerMinimumConfiguration(t *testing.T) {
 	require.NoError(t, err)
 	c.Stop()
 	waitTimerDone(t, c)
+}
+
+func TestSessionTimerRejectRefreshOnArrival(t *testing.T) {
+	for _, method := range []sip.RequestMethod{sip.UPDATE, sip.INVITE} {
+		t.Run(string(method), func(t *testing.T) {
+			p, _ := proxyTestSetup(t)
+			s, cache, _ := confirmedServer(t, p.Client)
+			called := false
+			s.ua.UpdateHandler = func(req *sip.Request) (*sip.Response, error) {
+				called = true
+				return sip.NewResponseFromRequest(req, 200, "OK", nil), nil
+			}
+			c, err := s.StartSessionTimer(SessionTimerNegotiation{Enabled: true, SessionExpires: 180 * time.Second, MinSE: 90 * time.Second, Refresher: "uac"})
+			require.NoError(t, err)
+			defer c.Stop()
+			req := shortRefresh(s, method)
+			tx := newBridgeTestTx()
+			defer tx.Terminate()
+			if method == sip.INVITE {
+				err = s.ReadInvite(req, tx)
+			} else {
+				err = s.ReadUpdate(req, tx)
+			}
+			var failure *ErrDialogResponse
+			require.ErrorAs(t, err, &failure)
+			require.False(t, called)
+			require.Len(t, tx.result(), 1)
+			require.Equal(t, 422, tx.result()[0].StatusCode)
+			require.Equal(t, "90", tx.result()[0].GetHeader("Min-SE").Value())
+			require.Same(t, s, cache.loadDialog(s.ID))
+			require.Same(t, s.InviteRequest, s.responseRequest())
+			require.Equal(t, sip.DialogStateConfirmed, s.LoadState())
+			require.NoError(t, s.Context().Err())
+			require.Nil(t, s.remoteTarget)
+			require.NoError(t, s.beginLocalInvite(sip.NewRequest(sip.INVITE, sip.Uri{})))
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			require.Zero(t, c.generation)
+		})
+	}
+}
+
+func shortRefresh(s *DialogServerSession, method sip.RequestMethod) *sip.Request {
+	req := bridgeRequest(s.InviteRequest, s.InviteResponse, method, 11, true)
+	req.AppendHeader(sip.NewHeader("Supported", "timer"))
+	req.AppendHeader(&sip.SessionExpiresHeader{DeltaSeconds: 89})
+	req.AppendHeader(&sip.ContactHeader{Address: sip.Uri{Host: "changed"}})
+	req.SetBody([]byte("new offer"))
+	return req
+}
+
+func TestSessionTimerReinviteRejectedAtRespond(t *testing.T) {
+	p, _ := proxyTestSetup(t)
+	s, cache, _ := confirmedServer(t, p.Client)
+	tx := newBridgeTestTx()
+	defer tx.Terminate()
+	req := shortRefresh(s, sip.INVITE)
+	require.NoError(t, s.ReadInvite(req, tx))
+	// The application enables the timer between arrival and Respond.
+	c, err := s.StartSessionTimer(SessionTimerNegotiation{Enabled: true, SessionExpires: 180 * time.Second, MinSE: 90 * time.Second, Refresher: "uac"})
+	require.NoError(t, err)
+	defer c.Stop()
+	var failure *ErrDialogResponse
+	require.ErrorAs(t, s.Respond(200, "OK", nil), &failure)
+	require.Equal(t, 422, tx.result()[0].StatusCode)
+	require.Same(t, s.InviteRequest, s.responseRequest())
+	require.Same(t, s, cache.loadDialog(s.ID))
+	require.NoError(t, s.Context().Err())
+	require.Equal(t, sip.DialogStateConfirmed, s.LoadState())
 }

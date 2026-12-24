@@ -76,9 +76,9 @@ func (b *B2BUA) FindCall(req *sip.Request) (*B2BUACall, bool) {
 func (c *B2BUACall) close() {
 	c.closeOnce.Do(func() {
 		c.cancel()
-		c.LegA.endWithCause(context.Canceled)
+		c.LegA.finish(context.Canceled)
 		if c.LegB != nil {
-			c.LegB.endWithCause(context.Canceled)
+			c.LegB.finish(context.Canceled)
 		}
 		c.bridge.mu.Lock()
 		for id, call := range c.bridge.calls {
@@ -87,10 +87,6 @@ func (c *B2BUACall) close() {
 			}
 		}
 		c.bridge.mu.Unlock()
-		_ = c.LegA.Close()
-		if c.LegB != nil {
-			_ = c.LegB.Close()
-		}
 	})
 }
 
@@ -155,6 +151,13 @@ func (b *B2BUA) HandleRequest(ctx context.Context, req *sip.Request, tx sip.Serv
 func (b *B2BUA) invite(ctx context.Context, req *sip.Request, tx sip.ServerTransaction) error {
 	if tx == nil {
 		return errors.New("B2BUA INVITE requires server transaction")
+	}
+	// RFC 3262 §3, RFC 3261 §8.2.2.3: PRACK is not bridged, so an INVITE
+	// that requires reliable provisional responses is refused.
+	if headerHasToken(req.GetHeaders("Require"), "100rel") {
+		res := sip.NewResponseFromRequest(req, 420, "Bad Extension", nil)
+		res.AppendHeader(sip.NewHeader("Unsupported", "100rel"))
+		return tx.Respond(res)
 	}
 	target, err := b.Route(ctx, req)
 	if err != nil {
@@ -225,7 +228,14 @@ func (b *B2BUA) invite(ctx context.Context, req *sip.Request, tx sip.ServerTrans
 		call.close()
 		return err
 	}
+	// RFC 3261 §13.2.2.4: a later BYE on an unselected early
+	// branch must never be bridged to the caller.
 	b.mu.Lock()
+	for id, registered := range b.calls {
+		if registered == call && id != a.ID && id != leg.ID {
+			delete(b.calls, id)
+		}
+	}
 	b.calls[leg.ID] = call
 	b.mu.Unlock()
 	res := leg.InviteResponse
@@ -274,6 +284,9 @@ func (c *B2BUACall) forward(ctx context.Context, req *sip.Request, tx sip.Server
 		return ErrDialogInvalidCseq
 	}
 	if req.Method == sip.BYE {
+		if !fromA && c.LegB.LoadState() < sip.DialogStateEstablished {
+			return c.LegB.ReadBye(req, tx) // one early branch cannot end the call
+		}
 		var readErr, byeErr error
 		if fromA {
 			readErr = c.LegA.ReadBye(req, tx)
@@ -304,10 +317,26 @@ func (c *B2BUACall) forward(ctx context.Context, req *sip.Request, tx sip.Server
 			return err
 		}
 	} else {
-		if err := incoming.ReadRequest(req, tx); err != nil {
+		if err := incoming.readRefresh(req, tx); err != nil {
 			return err
 		}
 	}
+	// Both directions use the same terminal response policy. Relay the
+	// failure before removing the call's two lookup keys.
+	defer func() {
+		endedA, endedB := c.LegA.LoadState() == sip.DialogStateEnded, c.LegB.LoadState() == sip.DialogStateEnded
+		if !endedA && !endedB {
+			return
+		}
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 64*c.bridge.Client.Timers().T1)
+		defer cancel()
+		if !endedA {
+			_ = c.LegA.Bye(cleanupCtx)
+		} else if !endedB {
+			_ = c.LegB.Bye(cleanupCtx)
+		}
+		c.close()
+	}()
 	outbound := sip.NewRequest(req.Method, sip.Uri{})
 	outbound.SetBody(append([]byte(nil), req.Body()...))
 	copyBridgeHeaders(req, outbound)
@@ -417,6 +446,7 @@ func (c *B2BUACall) forwardInvite(ctx context.Context, incoming *sip.Request, up
 		}
 		final, finalSeen, err := c.waitInviteResponse(ctx, incoming, outgoing, upstream, downstream, fromA)
 		peer.finishLocalInvite(outgoing)
+		peer.requestResult(outgoing.Method, requestLeg(outgoing), final, err)
 		if err != nil {
 			if finalSeen {
 				downstream.Release()

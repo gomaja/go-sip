@@ -221,7 +221,7 @@ func (d *Dialog) readUpdate(req *sip.Request, tx sip.ServerTransaction, handlers
 	if err := d.matchMethodDialog(req, tx); err != nil {
 		return err
 	}
-	if err := d.ReadRequest(req, tx); err != nil {
+	if err := d.readRefresh(req, tx); err != nil {
 		return err
 	}
 	res := sip.NewResponseFromRequest(req, 200, "OK", nil)

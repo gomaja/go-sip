@@ -33,3 +33,17 @@ func TestNon2xxACKTopViaAndRoutes(t *testing.T) {
 	require.NotEqual(t, invite.Via().Value(), ack.Via().Value())
 	require.Len(t, invite.GetHeaders("Via"), 3)
 }
+
+func TestNon2xxACKCredentials(t *testing.T) {
+	inv := testCreateNonInvite(t, "INVITE", "UDP", "authenticated")
+	for _, name := range []string{"Authorization", "Proxy-Authorization"} {
+		inv.AppendHeader(NewHeader(name, "first"))
+		inv.AppendHeader(NewHeader(name, "second"))
+	}
+	ack := newAckRequestNon2xx(inv, NewResponseFromRequest(inv, 486, "Busy Here", nil), nil)
+	for _, name := range []string{"Authorization", "Proxy-Authorization"} {
+		require.Len(t, ack.GetHeaders(name), 2)
+		require.Equal(t, "first", ack.GetHeaders(name)[0].Value())
+		require.Equal(t, "second", ack.GetHeaders(name)[1].Value())
+	}
+}

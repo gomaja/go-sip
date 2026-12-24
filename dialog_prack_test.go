@@ -5,6 +5,7 @@ import (
 	"errors"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gomaja/go-sip/sip"
@@ -45,6 +46,9 @@ func TestM5BPrackOrderDuplicatesAndForks(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, sent, 4)
 	require.Equal(t, "two", sent[3].Recipient.Host)
+	require.Equal(t, uint32(11), sent[0].CSeq().SeqNo)
+	require.Equal(t, uint32(13), sent[2].CSeq().SeqNo)
+	require.Equal(t, uint32(11), sent[3].CSeq().SeqNo)
 }
 func TestM5BReliableResponsePrackAndUnmatched(t *testing.T) {
 	timers := sip.NewTimers(2*time.Millisecond, 8*time.Millisecond, time.Millisecond)
@@ -241,7 +245,7 @@ func TestM5BReliableFinalResponseOrdering(t *testing.T) {
 			}
 			return false
 		}, time.Second, time.Millisecond)
-		require.NoError(t, <-done)
+		require.ErrorIs(t, <-done, ErrReliableSuperseded)
 		ack := s.InviteRequest.Clone()
 		ack.Method = sip.ACK
 		ack.CSeq().MethodName = sip.ACK
@@ -260,4 +264,169 @@ func TestM5BReliableFinalResponseOrdering(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestDialogReliableDoublingAndTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p, inv := proxyTestSetup(t, WithUserAgentTimers(sip.NewTimers(time.Millisecond, 4*time.Millisecond, time.Millisecond)))
+		inv.AppendHeader(sip.NewHeader("Supported", "100rel"))
+		inv.AppendHeader(&sip.ContactHeader{Address: sip.Uri{Host: "caller"}})
+		tx := newBridgeTestTx()
+		defer tx.Terminate()
+		ua := DialogUA{Client: p.Client}
+		s, err := ua.ReadInvite(inv, tx)
+		require.NoError(t, err)
+		start := time.Now()
+		var times []int64
+		tx.onResponse = func(*sip.Response) { times = append(times, time.Since(start).Milliseconds()) }
+		err = s.RespondReliable(t.Context(), 183, "Progress", nil)
+		require.ErrorIs(t, err, ErrReliableTimeout)
+		var timeout *ReliableTimeoutError
+		require.ErrorAs(t, err, &timeout)
+		require.Equal(t, uint32(*tx.result()[0].RSeq()), timeout.RSeq)
+		require.ErrorIs(t, err, ErrReliableProvisional)
+		require.Equal(t, []int64{0, 1, 3, 7, 15, 31, 63, 64}, times)
+		require.Equal(t, 504, tx.result()[7].StatusCode)
+	})
+}
+
+func TestDialogReliableLatePRACK(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, tx := newM5BReliableSession(t)
+		done := make(chan error, 1)
+		go func() { done <- s.RespondReliable(t.Context(), 180, "Ringing", nil) }()
+		synctest.Wait()
+		first := tx.Result()[0]
+		final := make(chan error, 1)
+		go func() { final <- s.Respond(200, "OK", nil) }()
+		synctest.Wait()
+		ack := bridgeRequest(s.InviteRequest, first, sip.ACK, 10, true)
+		require.NoError(t, s.ReadAck(ack, nil))
+		require.NoError(t, <-final)
+		req := bridgeRequest(s.InviteRequest, first, sip.PRACK, 11, true)
+		req.AppendHeader(&sip.RAckHeader{RSeq: uint32(*first.RSeq()), CSeq: 10, Method: sip.INVITE})
+		prack := newBridgeTestTx()
+		require.NoError(t, s.ReadPrack(req, prack))
+		require.Equal(t, 200, prack.result()[0].StatusCode)
+		err := <-done
+		require.ErrorIs(t, err, ErrReliableSuperseded)
+		var superseded *ReliableSupersededError
+		require.ErrorAs(t, err, &superseded)
+		require.Equal(t, uint32(*first.RSeq()), superseded.RSeq)
+		require.ErrorIs(t, s.ReadPrack(req, newBridgeTestTx()), ErrReliableProvisional)
+	})
+}
+
+func TestDialogRequire100rel(t *testing.T) {
+	s, tx := newM5BReliableSession(t)
+	s.InviteRequest.AppendHeader(sip.NewHeader("Require", "100rel"))
+	require.NoError(t, s.Respond(100, "Trying", nil))
+	require.ErrorIs(t, s.Respond(180, "Ringing", nil), ErrReliableProvisional)
+	require.Len(t, tx.Result(), 1)
+}
+
+func TestDialogLatePrackAfterNonSuccess(t *testing.T) {
+	for _, final := range []string{"busy", "cancel"} {
+		t.Run(final, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				p, inv := proxyTestSetup(t)
+				inv.AppendHeader(&sip.ContactHeader{Address: sip.Uri{Host: "remote"}})
+				inv.AppendHeader(sip.NewHeader("Supported", "100rel"))
+				tx := newBridgeTestTx()
+				defer tx.Terminate()
+				cache := NewDialogServerCache(p.Client, sip.ContactHeader{})
+				s, err := cache.ReadInvite(inv, tx)
+				require.NoError(t, err)
+				done := make(chan error, 1)
+				go func() { done <- s.RespondReliable(t.Context(), 180, "Ringing", nil) }()
+				synctest.Wait()
+				first := tx.result()[0]
+				if final == "cancel" {
+					tx.cancel(sip.NewCancelRequest(inv))
+					require.ErrorIs(t, <-done, context.Canceled)
+					require.Equal(t, sip.DialogStateEnded, s.LoadState())
+				} else {
+					tx.acks <- inv
+					require.NoError(t, s.Respond(486, "Busy Here", nil))
+					require.ErrorIs(t, <-done, ErrReliableSuperseded)
+				}
+				require.Same(t, s, cache.loadDialog(s.ID))
+				req := bridgeRequest(inv, first, sip.PRACK, 11, true)
+				req.AppendHeader(&sip.RAckHeader{RSeq: uint32(*first.RSeq()), CSeq: 10, Method: sip.INVITE})
+				prack := newBridgeTestTx()
+				require.NoError(t, cache.ReadPrack(req, prack))
+				require.Equal(t, 200, prack.result()[0].StatusCode)
+				tx.Terminate()
+				require.Nil(t, cache.loadDialog(s.ID))
+			})
+		})
+	}
+}
+
+func TestDialogAutoPrackDoesNotBlockInvite(t *testing.T) {
+	for _, outcome := range []string{"winner", "cancel", "rejected"} {
+		t.Run(outcome, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				p, inv := proxyTestSetup(t)
+				tx, prack := newDialogM5ATx(), newDialogM5ATx()
+				defer tx.Terminate()
+				defer prack.Terminate()
+				sent := make(chan *sip.Request, 4)
+				p.Client.TxRequester = dialogM5ARequester(func(_ context.Context, req *sip.Request) (sip.ClientTransaction, error) {
+					sent <- req.Clone()
+					if req.IsCancel() {
+						tx.responses <- sip.NewResponseFromRequest(inv, 487, "Request Terminated", nil)
+						reply := newDialogM5ATx()
+						reply.responses <- sip.NewResponseFromRequest(req, 200, "OK", nil)
+						return reply, nil
+					}
+					return prack, nil
+				})
+				s := &DialogClientSession{Dialog: Dialog{InviteRequest: inv}, UA: &DialogUA{Client: p.Client}, inviteTx: tx}
+				s.Init()
+				early := forkResponse(inv, "early")
+				early.StatusCode = 183
+				early.AppendHeader(sip.NewHeader("Require", "100rel"))
+				n := sip.RSeqHeader(1)
+				early.AppendHeader(&n)
+				tx.responses <- early
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				done := make(chan error, 1)
+				go func() { done <- s.WaitAnswer(ctx, AnswerOptions{AutoPrack: true}) }()
+				synctest.Wait()
+				require.Len(t, sent, 1)
+				req := <-sent
+				require.Equal(t, sip.PRACK, req.Method)
+				require.Equal(t, "early", req.Recipient.Host)
+				if outcome == "rejected" {
+					prack.responses <- sip.NewResponseFromRequest(req, 481, "No Dialog", nil)
+					synctest.Wait()
+					require.Empty(t, done)
+				}
+				if outcome == "cancel" {
+					cancel()
+				} else {
+					tx.responses <- forkResponse(inv, "winner")
+				}
+				synctest.Wait()
+				require.Len(t, done, 1)
+				if outcome == "cancel" {
+					require.ErrorIs(t, <-done, context.Canceled)
+					require.Len(t, sent, 1)
+					require.True(t, (<-sent).IsCancel())
+				} else {
+					require.NoError(t, <-done)
+					require.Equal(t, "winner", s.InviteResponse.Contact().Address.Host)
+				}
+				if outcome != "rejected" {
+					select {
+					case <-prack.Done():
+					default:
+						t.Fatal("PRACK outlived the INVITE")
+					}
+				}
+			})
+		})
+	}
 }

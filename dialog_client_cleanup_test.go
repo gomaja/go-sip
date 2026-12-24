@@ -14,8 +14,12 @@ import (
 func TestProceedingInviteCleanup(t *testing.T) {
 	for _, mode := range []string{"callback", "PRACK", "Close"} {
 		t.Run(mode, func(t *testing.T) {
-			client := testClient(t, func(r *sip.Request) *sip.Response {
-				return sip.NewResponseFromRequest(r, 481, "No matching dialog", nil)
+			p, _ := proxyTestSetup(t)
+			prack := newDialogM5ATx()
+			defer prack.Terminate()
+			p.Client.TxRequester = dialogM5ARequester(func(_ context.Context, r *sip.Request) (sip.ClientTransaction, error) {
+				prack.responses <- sip.NewResponseFromRequest(r, 481, "No matching dialog", nil)
+				return prack, nil
 			})
 			inv, _, _ := createTestInvite(t, "sip:peer@example.com", "udp", "127.0.0.1")
 			proceeding := make(chan struct{})
@@ -31,16 +35,27 @@ func TestProceedingInviteCleanup(t *testing.T) {
 			require.NoError(t, err)
 			defer tx.Terminate()
 			<-proceeding
-			s := &DialogClientSession{Dialog: Dialog{InviteRequest: inv}, UA: &DialogUA{Client: client}, inviteTx: tx}
+			s := &DialogClientSession{Dialog: Dialog{InviteRequest: inv}, UA: &DialogUA{Client: p.Client}, inviteTx: tx}
 			s.Init()
 			switch mode {
 			case "callback":
 				rejected := errors.New("callback rejected provisional")
 				require.ErrorIs(t, s.WaitAnswer(t.Context(), AnswerOptions{OnResponse: func(*sip.Response) error { return rejected }}), rejected)
 			case "PRACK":
-				var failure *ErrDialogResponse
-				require.ErrorAs(t, s.WaitAnswer(t.Context(), AnswerOptions{AutoPrack: true}), &failure)
-				require.Equal(t, 481, failure.Res.StatusCode)
+				// A rejected PRACK ends only its own branch. The INVITE waits
+				// for another answer, or until the caller gives up.
+				ctx, giveUp := context.WithCancelCause(t.Context())
+				stopped := make(chan error, 1)
+				go func() { stopped <- s.WaitAnswer(ctx, AnswerOptions{AutoPrack: true}) }()
+				select {
+				case err := <-stopped:
+					t.Fatalf("a rejected PRACK ended the INVITE: %v", err)
+				case <-prack.released:
+				case <-time.After(time.Second):
+					t.Fatal("PRACK response was not processed")
+				}
+				giveUp(ErrWaitAnswerForceCancel)
+				require.ErrorIs(t, <-stopped, context.Canceled)
 			case "Close":
 				require.NoError(t, s.Close())
 			}
@@ -75,4 +90,38 @@ func TestClientDoRetainsCompletedTransaction(t *testing.T) {
 			require.True(t, tx.OnTerminate(func(string, error) {}), "Do aborted completed transaction")
 		})
 	}
+}
+
+func TestDialogRejectedAnswerCleanup(t *testing.T) {
+	p, inv := proxyTestSetup(t)
+	inv.SetBody([]byte("offer"))
+	tx := newDialogM5ATx()
+	defer tx.Terminate()
+	sent := make(chan sip.RequestMethod, 4)
+	p.Client.TxRequester = dialogM5ARequester(func(_ context.Context, req *sip.Request) (sip.ClientTransaction, error) {
+		sent <- req.Method
+		reply := newDialogM5ATx()
+		reply.responses <- sip.NewResponseFromRequest(req, 200, "OK", nil)
+		return reply, nil
+	})
+	s := &DialogClientSession{Dialog: Dialog{InviteRequest: inv}, UA: &DialogUA{Client: p.Client}, inviteTx: tx}
+	s.Init()
+	tx.responses <- forkResponse(inv, "callee")
+	rejected := errors.New("unusable answer")
+	err := s.WaitAnswer(t.Context(), AnswerOptions{OnResponse: func(*sip.Response) error { return rejected }})
+	require.ErrorIs(t, err, rejected)
+	require.ErrorIs(t, s.err(), rejected)
+	require.Eventually(t, func() bool { return len(sent) == 2 }, time.Second, time.Millisecond)
+	require.Equal(t, sip.ACK, <-sent)
+	require.Equal(t, sip.BYE, <-sent)
+}
+
+func TestDialogReleasedByeEndsSession(t *testing.T) {
+	s, _, sent, cache := forkedDialog(t, AnswerOptions{}, "")
+	tx, err := s.TransactionRequest(t.Context(), sip.NewRequest(sip.BYE, sip.Uri{}))
+	require.NoError(t, err)
+	tx.Release()
+	require.Equal(t, sip.BYE, (<-sent).Method)
+	require.Equal(t, sip.DialogStateEnded, s.LoadState())
+	require.Nil(t, cache.loadDialog(s.ID))
 }
