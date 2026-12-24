@@ -204,6 +204,7 @@ func TestRoutingStrictTLSIdentity(t *testing.T) {
 		server := tls.Server(c, &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{fixture.pair}})
 		if server.HandshakeContext(ctx) == nil {
 			name <- server.ConnectionState().ServerName
+			<-ctx.Done()
 		}
 	}()
 	resolver := m3ResolverFunc(func(_ context.Context, target ResolveTarget) ([]ResolvedCandidate, error) {
