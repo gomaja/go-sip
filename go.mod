@@ -4,7 +4,7 @@ go 1.27.0
 
 require (
 	github.com/gobwas/ws v1.6.0
-	github.com/gomaja/go-sctp v0.0.0-20261223001921-d2fae01e1388
+	github.com/gomaja/go-sctp v0.0.0-20261223064617-7f657bb482d7
 	github.com/google/uuid v1.6.0
 	github.com/icholy/digest v1.2.1
 	github.com/stretchr/testify v1.9.0
@@ -14,7 +14,7 @@ require (
 require (
 	github.com/davecgh/go-spew v1.1.1 // indirect
 	github.com/gobwas/httphead v0.1.0 // indirect
-	github.com/gomaja/go-ctxsync v0.0.0-20261015170731-23c9cb67b19b // indirect
+	github.com/gomaja/go-ctxsync v0.0.0-20261223062723-79a9e45dd342 // indirect
 	github.com/google/go-cmp v0.6.0 // indirect
 	github.com/kr/pretty v0.3.1 // indirect
 	github.com/pmezard/go-difflib v1.0.0 // indirect
