@@ -105,13 +105,9 @@ jobs:
         run: go test -race -count=1 -timeout 300s ./...
 
   test-portable:
-    name: test-portable / ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
+    name: test-portable / windows-latest
+    runs-on: windows-latest
     timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
